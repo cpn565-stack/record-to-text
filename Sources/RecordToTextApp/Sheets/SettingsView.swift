@@ -470,7 +470,7 @@ struct SettingsView: View {
                     .monospacedDigit()
             }
 
-            Text("雲端最終稿會經本機 OpenCC（s2tw）統一為台灣繁體字形，保留講者原始用詞。")
+            Text("雲端最終稿會經本機 OpenCC 校正為台灣繁體字形（自動保護既有繁體選字、僅轉換混入之簡體片段，並保留講者原始用詞）。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }

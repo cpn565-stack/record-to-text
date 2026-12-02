@@ -2394,12 +2394,13 @@ public final class TranscriptionEngine {
         update(
             .log(
                 level: "info",
-                message: "正在以 OpenCC s2tw 統一轉為繁體字形（保留原始用詞）。"
+                message: "正在以 OpenCC 校正台灣繁體字形（保護既有繁體選字並保留原始用詞）。"
             )
         )
         try await openCCService.convert(
             sourceURL: cloudRawURL,
-            destinationURL: cloudTraditionalURL
+            destinationURL: cloudTraditionalURL,
+            mode: .traditionalAwareTaiwan
         )
         let finalTranscribedText = try OutputContractValidator.readTranscript(
             at: cloudTraditionalURL,

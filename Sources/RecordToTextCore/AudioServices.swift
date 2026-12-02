@@ -483,26 +483,174 @@ public final class OpenCCService {
 
     public func convert(
         sourceURL: URL,
+        destinationURL: URL,
+        mode: OpenCCConversionMode = .simplifiedToTaiwan
+    ) async throws {
+        switch mode {
+        case .simplifiedToTaiwan:
+            try await runOpenCC(
+                sourceURL: sourceURL,
+                destinationURL: destinationURL,
+                config: "s2tw.json"
+            )
+            let converted = try readValidatedOutput(at: destinationURL)
+            let repaired = OpenCCOrthographyGuard.repairGreedyMisconversions(converted)
+            if repaired != converted {
+                try AtomicFileWriter.writeText(repaired, to: destinationURL)
+            }
+
+        case .traditionalAwareTaiwan:
+            guard let sourceText = try? TextFileValidator.readNonEmptyUTF8(at: sourceURL) else {
+                try await runOpenCC(
+                    sourceURL: sourceURL,
+                    destinationURL: destinationURL,
+                    config: "t2tw.json"
+                )
+                _ = try readValidatedOutput(at: destinationURL)
+                return
+            }
+
+            if !OpenCCOrthographyGuard.containsSimplifiedIndicators(sourceText) {
+                try await runOpenCC(
+                    sourceURL: sourceURL,
+                    destinationURL: destinationURL,
+                    config: "t2tw.json"
+                )
+                let converted = try readValidatedOutput(at: destinationURL)
+                let repaired = OpenCCOrthographyGuard.repairGreedyMisconversions(converted)
+                if repaired != converted {
+                    try AtomicFileWriter.writeText(repaired, to: destinationURL)
+                }
+                return
+            }
+
+            try await convertMixedTraditionalAndSimplified(
+                sourceText: sourceText,
+                fallbackSourceURL: sourceURL,
+                destinationURL: destinationURL
+            )
+        }
+    }
+
+    private func convertMixedTraditionalAndSimplified(
+        sourceText: String,
+        fallbackSourceURL: URL,
         destinationURL: URL
+    ) async throws {
+        let pieces = OpenCCOrthographyGuard.splitPreservingDelimiters(sourceText)
+        var tradIndices: [Int] = []
+        var simpIndices: [Int] = []
+        for (idx, piece) in pieces.enumerated() where !piece.clause.isEmpty {
+            if OpenCCOrthographyGuard.containsSimplifiedIndicators(piece.clause) {
+                simpIndices.append(idx)
+            } else {
+                tradIndices.append(idx)
+            }
+        }
+
+        var sentinel = "\n<<<RTT_OPENCC_SEG>>>\n"
+        while sourceText.contains(sentinel) {
+            sentinel = "\n<<<RTT_\(UUID().uuidString)>>>\n"
+        }
+
+        let parentDir = destinationURL.deletingLastPathComponent()
+        let scratchDir = parentDir.appendingPathComponent(
+            ".opencc-\(UUID().uuidString)",
+            isDirectory: true
+        )
+        try FileManager.default.createDirectory(
+            at: scratchDir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        defer {
+            try? FileManager.default.removeItem(at: scratchDir)
+        }
+
+        var updatedClauses = pieces.map(\.clause)
+
+        if !tradIndices.isEmpty {
+            let joinedTrad = tradIndices.map { pieces[$0].clause }.joined(separator: sentinel)
+            let tradIn = scratchDir.appendingPathComponent("trad-in.txt")
+            let tradOut = scratchDir.appendingPathComponent("trad-out.txt")
+            try AtomicFileWriter.writeText(joinedTrad, to: tradIn)
+            try await runOpenCC(sourceURL: tradIn, destinationURL: tradOut, config: "t2tw.json")
+            let convertedTrad = try readValidatedOutput(at: tradOut)
+            let parts = convertedTrad.components(separatedBy: sentinel)
+            guard parts.count == tradIndices.count else {
+                try await fallbackWholeFileT2TW(sourceURL: fallbackSourceURL, destinationURL: destinationURL)
+                return
+            }
+            for (offset, pieceIndex) in tradIndices.enumerated() {
+                updatedClauses[pieceIndex] = parts[offset]
+            }
+        }
+
+        if !simpIndices.isEmpty {
+            let joinedSimp = simpIndices.map { pieces[$0].clause }.joined(separator: sentinel)
+            let simpIn = scratchDir.appendingPathComponent("simp-in.txt")
+            let simpMid = scratchDir.appendingPathComponent("simp-t2s.txt")
+            let simpOut = scratchDir.appendingPathComponent("simp-s2tw.txt")
+            try AtomicFileWriter.writeText(joinedSimp, to: simpIn)
+            try await runOpenCC(sourceURL: simpIn, destinationURL: simpMid, config: "t2s.json")
+            try await runOpenCC(sourceURL: simpMid, destinationURL: simpOut, config: "s2tw.json")
+            let convertedSimp = try readValidatedOutput(at: simpOut)
+            let parts = convertedSimp.components(separatedBy: sentinel)
+            guard parts.count == simpIndices.count else {
+                try await fallbackWholeFileT2TW(sourceURL: fallbackSourceURL, destinationURL: destinationURL)
+                return
+            }
+            for (offset, pieceIndex) in simpIndices.enumerated() {
+                updatedClauses[pieceIndex] = parts[offset]
+            }
+        }
+
+        var reassembled = ""
+        reassembled.reserveCapacity(sourceText.utf8.count)
+        for (idx, piece) in pieces.enumerated() {
+            reassembled.append(updatedClauses[idx])
+            reassembled.append(piece.delimiter)
+        }
+
+        let repaired = OpenCCOrthographyGuard.repairGreedyMisconversions(reassembled)
+        try AtomicFileWriter.writeText(repaired, to: destinationURL)
+        _ = try readValidatedOutput(at: destinationURL)
+    }
+
+    private func fallbackWholeFileT2TW(sourceURL: URL, destinationURL: URL) async throws {
+        try await runOpenCC(sourceURL: sourceURL, destinationURL: destinationURL, config: "t2tw.json")
+        let converted = try readValidatedOutput(at: destinationURL)
+        let repaired = OpenCCOrthographyGuard.repairGreedyMisconversions(converted)
+        if repaired != converted {
+            try AtomicFileWriter.writeText(repaired, to: destinationURL)
+        }
+    }
+
+    private func runOpenCC(
+        sourceURL: URL,
+        destinationURL: URL,
+        config: String
     ) async throws {
         _ = try await runner.run(
             executableURL: executableURL,
             arguments: [
                 "-i", sourceURL.path,
                 "-o", destinationURL.path,
-                "-c", "s2tw.json"
+                "-c", config
             ],
             timeout: AudioProcessTimeouts.openCC
         )
+    }
 
+    private func readValidatedOutput(at url: URL) throws -> String {
         do {
-            try TextFileValidator.readNonEmptyUTF8(at: destinationURL)
+            return try TextFileValidator.readNonEmptyUTF8(at: url)
         } catch TextFileValidationError.missing {
-            throw AudioServiceError.outputMissing(destinationURL.path)
+            throw AudioServiceError.outputMissing(url.path)
         } catch TextFileValidationError.empty {
-            throw AudioServiceError.outputEmpty(destinationURL.path)
+            throw AudioServiceError.outputEmpty(url.path)
         } catch TextFileValidationError.invalidUTF8 {
-            throw AudioServiceError.outputInvalidUTF8(destinationURL.path)
+            throw AudioServiceError.outputInvalidUTF8(url.path)
         }
     }
 }
