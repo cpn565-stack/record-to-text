@@ -1414,6 +1414,42 @@ public final class TranscriptionEngine {
         }
     }
 
+    private final class VertexJobFailoverState: @unchecked Sendable {
+        enum ActiveRoute: Equatable {
+            case primaryVertex
+            case googleAIStudio(modelID: String)
+            case backupVertex(modelID: String)
+        }
+
+        private let lock = NSLock()
+        private var current: ActiveRoute = .primaryVertex
+
+        var route: ActiveRoute {
+            get { lock.withLock { current } }
+            set { lock.withLock { current = newValue } }
+        }
+    }
+
+    static func backupVertexModelID(for primaryModelID: String) -> String {
+        primaryModelID == "gemini-4-carbon" ? "gemini-4-neon" : "gemini-4-carbon"
+    }
+
+    static func isVertexRateLimitFailoverTrigger(_ error: Error) -> Bool {
+        if let exhausted = error as? CloudServiceRecoveryExhausted {
+            return exhausted.recovery.stopReason == .attemptsExhausted
+                || exhausted.recovery.stopReason == .dailyQuota
+        }
+        if let vertexError = error as? VertexAIError {
+            switch vertexError {
+            case .rateLimited, .quotaExceeded:
+                return true
+            default:
+                return false
+            }
+        }
+        return false
+    }
+
     private func runVertexAIPipeline(
         job: TranscriptionJob,
         startedAt: Date,
@@ -1443,10 +1479,12 @@ public final class TranscriptionEngine {
                 gcsBucket: job.snapshot.vertexAIGCSBucket,
                 includeSummary: job.snapshot.vertexAIIncludeSummary,
                 thinkingLevel: job.snapshot.geminiThinkingLevel,
-                fallbackPolicy: job.snapshot.cloudFallbackPolicy
+                fallbackPolicy: job.snapshot.cloudFallbackPolicy,
+                rateLimitFastFailover: job.snapshot.vertexFastRateLimitFailover
             )
         )
         let modelDisplay = job.snapshot.vertexAIModelID
+        let failoverState = VertexJobFailoverState()
         return try await runCloudPipeline(
             job: job,
             startedAt: startedAt,
@@ -1482,10 +1520,91 @@ public final class TranscriptionEngine {
                 )
             },
             transcribe: { audioFileURL, timeOffset, timeEnd, segmentLabel, speakerRoster in
-                try await self.transcribeVertexWithStatus(
+                try await self.transcribeVertexSegmentWithFailover(
                     audioFileURL: audioFileURL,
                     job: job,
-                    modelDisplay: "\(modelDisplay)\(segmentLabel)",
+                    resolvedLocation: resolvedLocation,
+                    failoverState: failoverState,
+                    timeOffset: timeOffset,
+                    timeEnd: timeEnd,
+                    segmentLabel: segmentLabel,
+                    speakerRoster: speakerRoster,
+                    workingDirectory: workingDirectory,
+                    update: update
+                )
+            }
+        )
+    }
+
+    private func transcribeVertexSegmentWithFailover(
+        audioFileURL: URL,
+        job: TranscriptionJob,
+        resolvedLocation: String,
+        failoverState: VertexJobFailoverState,
+        timeOffset: Double,
+        timeEnd: Double,
+        segmentLabel: String,
+        speakerRoster: SpeakerRoster,
+        workingDirectory: URL? = nil,
+        update: @escaping (PipelineUpdate) -> Void
+    ) async throws -> CloudTranscriptionResult {
+        let primaryModelID = job.snapshot.vertexAIModelID
+        guard job.snapshot.vertexFastRateLimitFailover else {
+            return try await transcribeVertexWithStatus(
+                audioFileURL: audioFileURL,
+                job: job,
+                modelDisplay: "\(primaryModelID)\(segmentLabel)",
+                timeOffset: timeOffset,
+                timeEnd: timeEnd,
+                speakerRoster: speakerRoster,
+                workingDirectory: workingDirectory,
+                update: update
+            )
+        }
+
+        let backupModelID = Self.backupVertexModelID(for: primaryModelID)
+        let resolvedAIStudioKey: String? = {
+            if let snapshotKey = job.snapshot.googleAIStudioAPIKey?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !snapshotKey.isEmpty {
+                return snapshotKey
+            }
+            if usesCustomGoogleAIStudioBackend,
+               let configuredKey = googleAIStudioBackend.getConfiguration().apiKey?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !configuredKey.isEmpty {
+                return configuredKey
+            }
+            return nil
+        }()
+
+        func runOnAIStudio(modelID: String) async throws -> CloudTranscriptionResult {
+            let currentUseFilesAPI = usesCustomGoogleAIStudioBackend
+                ? googleAIStudioBackend.getConfiguration().useFilesAPI
+                : true
+            let currentUseStreamingSSE = usesCustomGoogleAIStudioBackend
+                ? googleAIStudioBackend.getConfiguration().useStreamingSSE
+                : true
+            googleAIStudioBackend.updateConfiguration(
+                GoogleAIStudioBackend.Configuration(
+                    apiKey: resolvedAIStudioKey,
+                    modelID: modelID,
+                    useFilesAPI: currentUseFilesAPI,
+                    thinkingLevel: GeminiGenerationConfig.resolvedThinkingLevel(
+                        job.snapshot.geminiThinkingLevel,
+                        modelID: modelID
+                    ),
+                    fallbackPolicy: job.snapshot.cloudFallbackPolicy,
+                    useStreamingSSE: currentUseStreamingSSE,
+                    maxRateLimitSends: 2
+                )
+            )
+            CloudNetworkContext.current?.service.beginRouteFailover()
+            CloudDiagnosticContext.current?.retry(.modelFallback)
+            CloudDiagnosticContext.current?.setModel(modelID)
+            return try await CloudNetworkContext.$segmentAttempts.withValue(CloudModelAttempts()) {
+                try await self.transcribeGoogleAIStudioWithStatus(
+                    audioFileURL: audioFileURL,
+                    job: job,
+                    modelDisplay: "Google AI Studio · \(modelID)\(segmentLabel)",
                     timeOffset: timeOffset,
                     timeEnd: timeEnd,
                     speakerRoster: speakerRoster,
@@ -1493,7 +1612,141 @@ public final class TranscriptionEngine {
                     update: update
                 )
             }
-        )
+        }
+
+        func runOnBackupVertex(modelID: String) async throws -> CloudTranscriptionResult {
+            vertexAIBackend.updateConfiguration(
+                VertexAIGeminiBackend.Configuration(
+                    projectID: job.snapshot.vertexAIProjectID,
+                    location: resolvedLocation,
+                    modelID: modelID,
+                    gcsBucket: job.snapshot.vertexAIGCSBucket,
+                    includeSummary: job.snapshot.vertexAIIncludeSummary,
+                    thinkingLevel: GeminiGenerationConfig.resolvedThinkingLevel(
+                        job.snapshot.geminiThinkingLevel,
+                        modelID: modelID
+                    ),
+                    fallbackPolicy: job.snapshot.cloudFallbackPolicy,
+                    rateLimitFastFailover: false
+                )
+            )
+            CloudNetworkContext.current?.service.beginRouteFailover()
+            CloudDiagnosticContext.current?.retry(.modelFallback)
+            CloudDiagnosticContext.current?.setModel(modelID)
+            return try await CloudNetworkContext.$segmentAttempts.withValue(CloudModelAttempts()) {
+                try await self.transcribeVertexWithStatus(
+                    audioFileURL: audioFileURL,
+                    job: job,
+                    modelDisplay: "\(modelID)\(segmentLabel)",
+                    timeOffset: timeOffset,
+                    timeEnd: timeEnd,
+                    speakerRoster: speakerRoster,
+                    workingDirectory: workingDirectory,
+                    update: update
+                )
+            }
+        }
+
+        switch failoverState.route {
+        case .primaryVertex:
+            vertexAIBackend.updateConfiguration(
+                VertexAIGeminiBackend.Configuration(
+                    projectID: job.snapshot.vertexAIProjectID,
+                    location: resolvedLocation,
+                    modelID: primaryModelID,
+                    gcsBucket: job.snapshot.vertexAIGCSBucket,
+                    includeSummary: job.snapshot.vertexAIIncludeSummary,
+                    thinkingLevel: job.snapshot.geminiThinkingLevel,
+                    fallbackPolicy: job.snapshot.cloudFallbackPolicy,
+                    rateLimitFastFailover: true
+                )
+            )
+            do {
+                return try await transcribeVertexWithStatus(
+                    audioFileURL: audioFileURL,
+                    job: job,
+                    modelDisplay: "\(primaryModelID)\(segmentLabel)",
+                    timeOffset: timeOffset,
+                    timeEnd: timeEnd,
+                    speakerRoster: speakerRoster,
+                    workingDirectory: workingDirectory,
+                    update: update
+                )
+            } catch {
+                if error is CancellationError || Task.isCancelled {
+                    throw CancellationError()
+                }
+                guard Self.isVertexRateLimitFailoverTrigger(error) else {
+                    throw error
+                }
+                if resolvedAIStudioKey != nil {
+                    update(
+                        .log(
+                            level: "warning",
+                            message: "Vertex AI（\(primaryModelID)）連續回報 HTTP 429，自動切換至 Google AI Studio（\(primaryModelID)）接手轉錄\(segmentLabel)。"
+                        )
+                    )
+                    do {
+                        let aiStudioResult = try await runOnAIStudio(modelID: primaryModelID)
+                        failoverState.route = .googleAIStudio(modelID: primaryModelID)
+                        return aiStudioResult
+                    } catch {
+                        if error is CancellationError || Task.isCancelled {
+                            throw CancellationError()
+                        }
+                        update(
+                            .log(
+                                level: "warning",
+                                message: "Google AI Studio 備援無法完成（\(error.localizedDescription)），自動改用 Vertex AI 備援模型 \(backupModelID) 保底轉錄\(segmentLabel)。"
+                            )
+                        )
+                    }
+                } else {
+                    update(
+                        .log(
+                            level: "warning",
+                            message: "Vertex AI（\(primaryModelID)）連續回報 HTTP 429 且未設定 Google AI Studio API Key，自動改用 Vertex AI 備援模型 \(backupModelID) 保底轉錄\(segmentLabel)。"
+                        )
+                    )
+                }
+                let backupResult = try await runOnBackupVertex(modelID: backupModelID)
+                failoverState.route = .backupVertex(modelID: backupModelID)
+                return backupResult
+            }
+
+        case let .googleAIStudio(stickyModelID):
+            update(
+                .log(
+                    level: "info",
+                    message: "沿用本工作已切換的 Google AI Studio（\(stickyModelID)）轉錄\(segmentLabel)。"
+                )
+            )
+            do {
+                return try await runOnAIStudio(modelID: stickyModelID)
+            } catch {
+                if error is CancellationError || Task.isCancelled {
+                    throw CancellationError()
+                }
+                update(
+                    .log(
+                        level: "warning",
+                        message: "Google AI Studio 轉錄無法完成（\(error.localizedDescription)），自動改用 Vertex AI 備援模型 \(backupModelID) 保底轉錄\(segmentLabel)。"
+                    )
+                )
+                let backupResult = try await runOnBackupVertex(modelID: backupModelID)
+                failoverState.route = .backupVertex(modelID: backupModelID)
+                return backupResult
+            }
+
+        case let .backupVertex(stickyModelID):
+            update(
+                .log(
+                    level: "info",
+                    message: "沿用本工作已切換的 Vertex AI 備援模型（\(stickyModelID)）轉錄\(segmentLabel)。"
+                )
+            )
+            return try await runOnBackupVertex(modelID: stickyModelID)
+        }
     }
 
     private func transcribeVertexWithStatus(
@@ -1783,6 +2036,7 @@ public final class TranscriptionEngine {
                 sourceTimeOffset: sourceTimeOffset,
                 maximumSegmentDuration: segmentLimit,
                 paths: paths,
+                allowCrossCloudBackend: job.continuationParentJobID != nil,
                 fileManager: fileManager
             )
             resumeCheckpoint = loaded

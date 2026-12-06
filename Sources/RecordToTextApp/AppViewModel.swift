@@ -68,6 +68,7 @@ final class AppViewModel: ObservableObject {
     @Published private(set) var isGoogleAIStudioCredentialSaving = false { didSet { refreshQueueSleep() } }
     @Published private(set) var googleAIStudioCredentialStorageState:
         GoogleAIStudioCredentialStorageState = .absent
+    private var explicitCloudSelectionChangedSinceStartup = false
 
     /// Session-only draft, kept until the app quits so it need not be retyped
     /// for each batch; jobs persist their own immutable value.
@@ -90,6 +91,7 @@ final class AppViewModel: ObservableObject {
             settings.vertexAIIncludeSummary = current.vertexAIIncludeSummary
             settings.geminiThinkingLevelsByModel = current.geminiThinkingLevelsByModel
             settings.cloudFallbackPolicy = current.cloudFallbackPolicy
+            settings.vertexFastRateLimitFailover = current.vertexFastRateLimitFailover
             settings.silenceAwareCloudSegmentation = current.silenceAwareCloudSegmentation
             settings.localSilenceAwareSegmentation = current.localSilenceAwareSegmentation
         }
@@ -660,8 +662,16 @@ final class AppViewModel: ObservableObject {
             \AppSettings.vertexAIGCSBucket, \AppSettings.vertexAIIncludeSummary,
             \AppSettings.geminiThinkingLevel, \AppSettings.geminiThinkingLevelsByModel,
             \AppSettings.cloudFallbackPolicy,
+            \AppSettings.vertexFastRateLimitFailover,
             \AppSettings.silenceAwareCloudSegmentation,
             \AppSettings.localSilenceAwareSegmentation]
+        let cloudRouteKeys: [AnyKeyPath] = [\AppSettings.backendType,
+            \AppSettings.googleAIStudioModelID, \AppSettings.vertexAIModelID,
+            \AppSettings.vertexAIProjectID, \AppSettings.vertexAILocation,
+            \AppSettings.geminiThinkingLevel, \AppSettings.geminiThinkingLevelsByModel]
+        if cloudRouteKeys.contains(keyPath), settings.backendType != .localQwen {
+            explicitCloudSelectionChangedSinceStartup = true
+        }
         if engineKeys.contains(keyPath) { synchronizeQueuedEngineSettings() }
         if (keyPath as AnyKeyPath) == (\AppSettings.backendType as AnyKeyPath),
            settings.backendType != .localQwen,
@@ -897,6 +907,9 @@ final class AppViewModel: ObservableObject {
 
     func selectQuickTranscriptionChoice(_ choice: QuickTranscriptionChoice) {
         settings = choice.applying(to: settings)
+        if settings.backendType != .localQwen {
+            explicitCloudSelectionChangedSinceStartup = true
+        }
         synchronizeQueuedEngineSettings()
         if settings.backendType != .localQwen, activeJobID == nil {
             cancelIdleEngineRelease()
@@ -1866,11 +1879,21 @@ final class AppViewModel: ObservableObject {
         guard !continuationInFlight.contains(id), let index = jobs.firstIndex(where: { $0.id == id }),
               jobs[index].snapshot.backendType != .localQwen, jobs[index].stage.isTerminal else { return }
         let original = jobs[index]
+        let preferredCloudSettings: AppSettings? = (
+            settings.backendType != .localQwen
+                && (explicitCloudSelectionChangedSinceStartup || settings.backendType != original.snapshot.backendType)
+        ) ? settings : nil
         let continuation: TranscriptionJob
         do {
             if let existing = original.cloudContinuationID,
                let queued = jobs.first(where: { $0.id == existing && $0.stage == .queued }) { continuation = queued }
-            else { continuation = try CloudJobContinuation.make(from: original, paths: paths) }
+            else {
+                continuation = try CloudJobContinuation.make(
+                    from: original,
+                    paths: paths,
+                    preferredCloudSettings: preferredCloudSettings
+                )
+            }
         } catch {
             alert = UserFacingAlert(title: "無法重送這筆工作", message: error.localizedDescription)
             return
@@ -2423,6 +2446,7 @@ final class AppViewModel: ObservableObject {
                 vertexAIIncludeSummary: batchSettings.vertexAIIncludeSummary,
                 geminiThinkingLevel: batchSettings.geminiThinkingLevel,
                 cloudFallbackPolicy: batchSettings.cloudFallbackPolicy,
+                vertexFastRateLimitFailover: batchSettings.vertexFastRateLimitFailover,
                 silenceAwareCloudSegmentation:
                     batchSettings.silenceAwareCloudSegmentation,
                 localSilenceAwareSegmentation:
@@ -2558,7 +2582,7 @@ final class AppViewModel: ObservableObject {
             }
             activeEngine = engine
 
-            if currentJob.snapshot.backendType == .googleAIStudio {
+            if currentJob.snapshot.backendType != .localQwen {
                 currentJob.snapshot = currentJob.snapshot.withGoogleAIStudioAPIKey(
                     settings.googleAIStudioAPIKey
                 )

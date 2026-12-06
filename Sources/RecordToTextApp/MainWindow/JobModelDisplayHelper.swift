@@ -63,6 +63,43 @@ enum JobModelDisplayHelper {
         "\(shortBackendName(settings.backendType)) · \(currentModelShortName(settings))"
     }
 
+    static func supportedThinkingLevels(_ settings: AppSettings) -> [GeminiThinkingLevel] {
+        guard settings.backendType != .localQwen else {
+            return []
+        }
+        return GeminiGenerationConfig.supportedThinkingLevels(modelID: settings.selectedGeminiModelID)
+    }
+
+    static func currentThinkingBadgeText(_ settings: AppSettings) -> String? {
+        guard !supportedThinkingLevels(settings).isEmpty else {
+            return nil
+        }
+        return "思考：\(settings.geminiThinkingLevel.shortDisplayName)"
+    }
+
+    static func currentEngineWithThinkingSummary(_ settings: AppSettings) -> String {
+        let base = currentEngineSummary(settings)
+        guard let thinking = currentThinkingBadgeText(settings) else {
+            return base
+        }
+        return "\(base) · \(thinking)"
+    }
+
+    static func thinkingBadgeText(for snapshot: JobSnapshot) -> String? {
+        guard snapshot.backendType != .localQwen else {
+            return nil
+        }
+        let modelID = snapshot.requestedModelID
+        guard !GeminiGenerationConfig.supportedThinkingLevels(modelID: modelID).isEmpty else {
+            return nil
+        }
+        let resolved = GeminiGenerationConfig.resolvedThinkingLevel(
+            snapshot.geminiThinkingLevel,
+            modelID: modelID
+        )
+        return "思考：\(resolved.shortDisplayName)"
+    }
+
     static func choiceMenuTitle(_ choice: QuickTranscriptionChoice) -> String {
         switch choice {
         case .qwen3ASR1_7B8bit:

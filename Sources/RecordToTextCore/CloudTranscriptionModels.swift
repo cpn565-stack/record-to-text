@@ -15,7 +15,20 @@ public enum GeminiThinkingLevel: String, Codable, CaseIterable, Sendable {
         case .high:
             return "高"
         case .xhigh:
-            return "極高（較耗時）"
+            return "極高（⚠️ 長錄音易爆上限／超時）"
+        }
+    }
+
+    public var shortDisplayName: String {
+        switch self {
+        case .low:
+            return "低"
+        case .medium:
+            return "中"
+        case .high:
+            return "高"
+        case .xhigh:
+            return "極高"
         }
     }
 }

@@ -88,7 +88,8 @@ public enum CloudResumeCheckpointLoader {
               let checkpoint = try? load(recoveryDirectory: directory, job: job,
                   sourceDuration: manifest.sourceDurationSeconds,
                   sourceTimeOffset: job.sourceSlice?.startSeconds ?? 0,
-                  maximumSegmentDuration: manifest.maximumSegmentDurationSeconds, paths: paths)
+                  maximumSegmentDuration: manifest.maximumSegmentDurationSeconds, paths: paths,
+                  allowCrossCloudBackend: job.continuationParentJobID != nil)
         else { return false }
         return job.stage != .completed || checkpoint.reusableSegments.count < checkpoint.plan.expectedSegmentCount
     }
@@ -100,6 +101,7 @@ public enum CloudResumeCheckpointLoader {
         sourceTimeOffset: TimeInterval,
         maximumSegmentDuration: TimeInterval,
         paths: ApplicationPaths,
+        allowCrossCloudBackend: Bool = false,
         fileManager: FileManager = .default
     ) throws -> CloudResumeCheckpoint {
         let managedRoot = paths.tempRecovery
@@ -145,9 +147,13 @@ public enum CloudResumeCheckpointLoader {
                 "來源時間範圍不同"
             )
         }
-        guard metadata.backendType == job.snapshot.backendType,
-              job.snapshot.backendType != .localQwen
-        else {
+        let backendCompatible: Bool
+        if allowCrossCloudBackend {
+            backendCompatible = metadata.backendType != .localQwen && job.snapshot.backendType != .localQwen
+        } else {
+            backendCompatible = metadata.backendType == job.snapshot.backendType && job.snapshot.backendType != .localQwen
+        }
+        guard backendCompatible else {
             throw CloudResumeCheckpointError.incompatibleRecovery(
                 "雲端後端不同"
             )

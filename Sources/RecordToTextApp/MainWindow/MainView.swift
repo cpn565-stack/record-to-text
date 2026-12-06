@@ -67,7 +67,10 @@ struct MainView: View {
         .navigationSubtitle(navigationSubtitleText)
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
-                ToolbarModelMenu(viewModel: viewModel)
+                HStack(spacing: 6) {
+                    ToolbarModelMenu(viewModel: viewModel)
+                    ToolbarThinkingMenu(viewModel: viewModel)
+                }
 
                 Button {
                     viewModel.isGlossaryManagerPresented = true
@@ -203,7 +206,7 @@ struct MainView: View {
             let backend = JobModelDisplayHelper.shortBackendName(viewModel.settings.backendType)
             return "等待中 \(viewModel.queuedJobCount) 筆 · 準備使用 \(backend)"
         }
-        return "就緒 · \(JobModelDisplayHelper.currentEngineSummary(viewModel.settings))"
+        return "就緒 · \(JobModelDisplayHelper.currentEngineWithThinkingSummary(viewModel.settings))"
     }
 
     private func persistenceErrorCallout(_ error: String) -> some View {

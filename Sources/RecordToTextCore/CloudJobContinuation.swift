@@ -12,10 +12,25 @@ public extension TranscriptionJob {
 /// Read-only validation and construction shared by every manual cloud resend.
 /// The App saves the parent/child relationship before allowing execution.
 public enum CloudJobContinuation {
-    public static func make(from original: TranscriptionJob, paths: ApplicationPaths) throws -> TranscriptionJob {
+    public static func make(
+        from original: TranscriptionJob,
+        paths: ApplicationPaths,
+        preferredCloudSettings: AppSettings? = nil
+    ) throws -> TranscriptionJob {
         guard FileManager.default.fileExists(atPath: original.sourcePath) else {
             throw CloudResumeCheckpointError.incompatibleRecovery("找不到原始錄音")
         }
+        let targetSnapshot: JobSnapshot
+        if let preferredCloudSettings, preferredCloudSettings.backendType != .localQwen {
+            targetSnapshot = original.snapshot.withCloudContinuationSettings(preferredCloudSettings)
+        } else {
+            targetSnapshot = original.snapshot.withGoogleAIStudioAPIKey(nil)
+        }
+        let validationJob: TranscriptionJob = {
+            var candidate = original
+            candidate.snapshot = targetSnapshot
+            return candidate
+        }()
         var recoveryPath: String?
         let hasCompletedEvidence = original.failure?.partialTranscriptPath != nil ||
             max(original.networkRecovery?.completedSegmentCount ?? 0, original.serviceRecovery?.completedSegmentCount ?? 0) > 0
@@ -26,9 +41,10 @@ public enum CloudJobContinuation {
                 let completed = manifest.segments.filter { $0.status == .completed || $0.status == .completedWithGaps }
                 if !completed.isEmpty {
                     let checkpoint = try CloudResumeCheckpointLoader.load(recoveryDirectory: URL(fileURLWithPath: path),
-                        job: original, sourceDuration: manifest.sourceDurationSeconds,
+                        job: validationJob, sourceDuration: manifest.sourceDurationSeconds,
                         sourceTimeOffset: original.sourceSlice?.startSeconds ?? 0,
-                        maximumSegmentDuration: manifest.maximumSegmentDurationSeconds, paths: paths)
+                        maximumSegmentDuration: manifest.maximumSegmentDurationSeconds, paths: paths,
+                        allowCrossCloudBackend: true)
                     guard checkpoint.reusableSegments.count == completed.count else {
                         throw CloudResumeCheckpointError.invalidManifest("已完成片段的文字檔遺失或損壞；未自動從頭重做")
                     }
@@ -42,18 +58,29 @@ public enum CloudJobContinuation {
         } else if hasCompletedEvidence {
             throw CloudResumeCheckpointError.missingManifest
         }
+        let switchedRoute = targetSnapshot.backendType != original.snapshot.backendType
+            || targetSnapshot.requestedModelID != original.snapshot.requestedModelID
+            || (targetSnapshot.backendType == .vertexAI && targetSnapshot.vertexAILocation != original.snapshot.vertexAILocation)
         var next = TranscriptionJob(sourcePath: original.sourcePath,
-            snapshot: original.snapshot.withGoogleAIStudioAPIKey(nil), sourceSlice: original.sourceSlice,
+            snapshot: targetSnapshot, sourceSlice: original.sourceSlice,
             resumeFromRecoveryDirectory: recoveryPath)
         next.continuationParentJobID = original.id
         next.cloudDiagnostics = original.cloudDiagnostics
-        if let notBefore = original.serviceRecovery?.serverNotBefore, notBefore > Date() {
+        if !switchedRoute, let notBefore = original.serviceRecovery?.serverNotBefore, notBefore > Date() {
             var waiting = original.serviceRecovery!
             waiting.state = .coolingDown; waiting.stopReason = nil
             waiting.nextRetryAt = notBefore
             next.serviceRecovery = waiting
         }
-        next.logLines.append(recoveryPath == nil ? "使用原工作設定重新送出。" : "重送未完成片段；已完成片段會驗證並沿用。")
+        if switchedRoute {
+            next.logLines.append(
+                recoveryPath == nil
+                    ? "改用目前所選雲端設定（\(targetSnapshot.engineDisplayName)）重新送出。"
+                    : "改用目前所選雲端設定（\(targetSnapshot.engineDisplayName)）續跑未完成片段；已完成片段會驗證並沿用。"
+            )
+        } else {
+            next.logLines.append(recoveryPath == nil ? "使用原工作設定重新送出。" : "重送未完成片段；已完成片段會驗證並沿用。")
+        }
         if original.networkRecovery?.resultUnknown == true || original.serviceRecovery?.resultUnknown == true {
             next.logLines.append("先前請求結果未知，重送未完成片段可能再次計費。")
         }

@@ -91,6 +91,27 @@ final class MainWindowRedesignTests: XCTestCase {
         )
         let localJob = TranscriptionJob(sourcePath: "/tmp/c.m4a", snapshot: localSnapshot, stage: .queued)
         XCTAssertEqual(JobModelDisplayHelper.displayBackendAndModel(for: localJob), "本機 Qwen · Qwen3-ASR 1.7B BF16")
+        XCTAssertNil(JobModelDisplayHelper.thinkingBadgeText(for: localSnapshot))
+        XCTAssertEqual(JobModelDisplayHelper.thinkingBadgeText(for: vertexSnapshot), "思考：高")
+
+        var displaySettings = AppSettings(defaultOutputDirectory: "/tmp")
+        XCTAssertEqual(JobModelDisplayHelper.currentThinkingBadgeText(displaySettings), "思考：高")
+        XCTAssertEqual(
+            JobModelDisplayHelper.currentEngineWithThinkingSummary(displaySettings),
+            "AI Studio · Gemini 4 Neon · 思考：高"
+        )
+        displaySettings = QuickTranscriptionChoice.vertexGemini4Carbon.applying(to: displaySettings)
+        XCTAssertEqual(JobModelDisplayHelper.currentThinkingBadgeText(displaySettings), "思考：中")
+        XCTAssertEqual(
+            JobModelDisplayHelper.currentEngineWithThinkingSummary(displaySettings),
+            "Vertex AI · Gemini 4 Carbon · 思考：中"
+        )
+        displaySettings = QuickTranscriptionChoice.qwen3ASR1_7B8bit.applying(to: displaySettings)
+        XCTAssertNil(JobModelDisplayHelper.currentThinkingBadgeText(displaySettings))
+        XCTAssertEqual(
+            JobModelDisplayHelper.currentEngineWithThinkingSummary(displaySettings),
+            "本機 Qwen · Qwen3-ASR 1.7B 8-bit"
+        )
 
         let start = Date(timeIntervalSince1970: 1_000)
         XCTAssertEqual(
@@ -460,7 +481,13 @@ final class MainWindowRedesignTests: XCTestCase {
         model.alert = nil
         XCTAssertTrue(model.updateGlossary(id: g1, name: "半導體專有名詞", termsText: "CoWoS\nEUV\nHBM4"))
 
-        // 3. Render SettingsView across all 3 backends at 680pt width
+        // 3. Render SettingsView across all 3 backends at 680pt width and verify compact BackendSelectionRow height
+        let compactRowHosting = NSHostingView(
+            rootView: BackendSelectionRow(viewModel: model, compact: true).frame(width: 640)
+        )
+        compactRowHosting.layoutSubtreeIfNeeded()
+        XCTAssertLessThan(compactRowHosting.fittingSize.height, 85, "Compact engine cards must not expand vertically")
+
         for backend in ASRBackendType.allCases {
             model.setSetting(\.backendType, to: backend)
             let settingsHosting = NSHostingView(rootView: SettingsView(viewModel: model).tint(AppColors.accent))

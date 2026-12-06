@@ -45,7 +45,7 @@ struct QueueActionBar: View {
 
     private var queuedBarContent: some View {
         let count = viewModel.queuedJobCount
-        let engineLabel = JobModelDisplayHelper.currentEngineSummary(viewModel.settings)
+        let engineLabel = JobModelDisplayHelper.currentEngineWithThinkingSummary(viewModel.settings)
 
         return HStack(alignment: .center, spacing: AppSpacing.md) {
             VStack(alignment: .leading, spacing: 3) {

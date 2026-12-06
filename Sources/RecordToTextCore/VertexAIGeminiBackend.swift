@@ -90,6 +90,7 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
         public var includeSummary: Bool
         public var thinkingLevel: GeminiThinkingLevel
         public var fallbackPolicy: CloudFallbackPolicy
+        public var rateLimitFastFailover: Bool
 
         public init(
             projectID: String? = nil,
@@ -98,7 +99,8 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
             gcsBucket: String? = nil,
             includeSummary: Bool = false,
             thinkingLevel: GeminiThinkingLevel? = nil,
-            fallbackPolicy: CloudFallbackPolicy = .disabled
+            fallbackPolicy: CloudFallbackPolicy = .disabled,
+            rateLimitFastFailover: Bool = false
         ) {
             self.projectID = projectID
             self.location = location
@@ -108,6 +110,7 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
             self.thinkingLevel = GeminiGenerationConfig.resolvedThinkingLevel(
                 thinkingLevel ?? GeminiGenerationConfig.defaultThinkingLevel(modelID: modelID), modelID: modelID)
             self.fallbackPolicy = fallbackPolicy
+            self.rateLimitFastFailover = rateLimitFastFailover
         }
 
         public static let `default` = Configuration()
@@ -578,8 +581,10 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
         workingDirectory: URL?,
         logger: ((_ level: String, _ message: String) -> Void)?
     ) async throws -> CloudTranscriptionResult {
-        try await GeminiGenerationRetry.run(
+        let fastFailover = lock.withLock { config.rateLimitFastFailover }
+        return try await GeminiGenerationRetry.run(
             preferredModelID: preferredModelID, fallbackPolicy: fallbackPolicy,
+            maxRateLimitSends: fastFailover ? 2 : 4,
             serviceName: "Vertex Gemini", logger: logger
         ) { modelID, retryCount, fallbackReason in
             do {

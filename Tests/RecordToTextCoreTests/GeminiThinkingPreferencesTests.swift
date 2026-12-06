@@ -23,6 +23,11 @@ final class GeminiThinkingPreferencesTests: XCTestCase {
         }
         XCTAssertEqual(GoogleAIStudioBackend.Configuration(modelID: "gemini-4-neon").thinkingLevel, .high)
         XCTAssertEqual(VertexAIGeminiBackend.Configuration(modelID: "gemini-4-neon").thinkingLevel, .high)
+        XCTAssertEqual(GoogleAIStudioBackend.Configuration(modelID: "gemini-4-carbon").thinkingLevel, .medium)
+        XCTAssertEqual(VertexAIGeminiBackend.Configuration(modelID: "gemini-4-carbon").thinkingLevel, .medium)
+        XCTAssertTrue(GeminiThinkingLevel.xhigh.displayName.contains("⚠️"))
+        XCTAssertEqual(GeminiThinkingLevel.xhigh.shortDisplayName, "極高")
+        XCTAssertEqual(GeminiThinkingLevel.medium.shortDisplayName, "中")
         XCTAssertEqual(GoogleAIStudioBackend.Configuration().modelID, "gemini-4-neon")
         XCTAssertEqual(VertexAIGeminiBackend.Configuration().modelID, "gemini-4-neon")
         XCTAssertEqual(
@@ -59,6 +64,17 @@ final class GeminiThinkingPreferencesTests: XCTestCase {
         XCTAssertTrue(GeminiModelDescriptor.presetModels.contains { $0.id == "gemini-4-hydrogen" })
         XCTAssertEqual(GoogleAIStudioBackend.Configuration(modelID: "gemini-4-hydrogen").thinkingLevel, .xhigh)
         XCTAssertEqual(VertexAIGeminiBackend.Configuration(modelID: "gemini-4-hydrogen").thinkingLevel, .xhigh)
+    }
+
+    func testCarbonDefaultsToMediumEvenWhenLegacyGlobalDefaultWasHigh() throws {
+        let initial = AppSettings(defaultOutputDirectory: "/tmp/output")
+        for choice in [QuickTranscriptionChoice.aiStudioGemini4Carbon, .vertexGemini4Carbon] {
+            let settings = choice.applying(to: initial)
+            let restored = try roundTrip(settings)
+            XCTAssertTrue(choice.matches(restored))
+            XCTAssertEqual(restored.selectedGeminiModelID, "gemini-4-carbon")
+            XCTAssertEqual(restored.geminiThinkingLevel, .medium)
+        }
     }
 
     func testLegacyGlobalChoiceRemainsDefaultForOldModelsButNotHydrogen() throws {

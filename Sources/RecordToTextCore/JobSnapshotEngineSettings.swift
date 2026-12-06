@@ -32,7 +32,44 @@ public extension JobSnapshot {
             vertexAIIncludeSummary: settings.vertexAIIncludeSummary,
             geminiThinkingLevel: settings.geminiThinkingLevel,
             cloudFallbackPolicy: settings.cloudFallbackPolicy,
+            vertexFastRateLimitFailover: settings.vertexFastRateLimitFailover,
             silenceAwareCloudSegmentation: settings.silenceAwareCloudSegmentation,
             localSilenceAwareSegmentation: settings.localSilenceAwareSegmentation)
+    }
+
+    /// Updates cloud backend/model/region choices for a manual continuation while
+    /// preserving original segmentation, prompt, glossary, and output contracts.
+    func withCloudContinuationSettings(_ settings: AppSettings) -> JobSnapshot {
+        guard settings.backendType != .localQwen else {
+            return withGoogleAIStudioAPIKey(nil)
+        }
+        return JobSnapshot(
+            modelID: modelID,
+            modelRevision: modelRevision,
+            language: language,
+            glossaryID: glossaryID,
+            glossaryName: glossaryName,
+            terms: terms,
+            prompt: prompt,
+            cloudRecordingContext: cloudRecordingContext,
+            outputLocationMode: outputLocationMode,
+            outputDirectory: outputDirectory,
+            keepRawTranscript: keepRawTranscript,
+            outputFilenameSuffix: outputFilenameSuffix,
+            rawFilenameSuffix: rawFilenameSuffix,
+            backendType: settings.backendType,
+            googleAIStudioAPIKey: nil,
+            googleAIStudioModelID: settings.googleAIStudioModelID,
+            vertexAIProjectID: settings.vertexAIProjectID,
+            vertexAILocation: settings.vertexAILocation,
+            vertexAIModelID: settings.vertexAIModelID,
+            vertexAIGCSBucket: settings.vertexAIGCSBucket,
+            vertexAIIncludeSummary: settings.vertexAIIncludeSummary,
+            geminiThinkingLevel: settings.geminiThinkingLevel,
+            cloudFallbackPolicy: settings.cloudFallbackPolicy,
+            vertexFastRateLimitFailover: settings.vertexFastRateLimitFailover,
+            silenceAwareCloudSegmentation: silenceAwareCloudSegmentation,
+            localSilenceAwareSegmentation: localSilenceAwareSegmentation
+        )
     }
 }

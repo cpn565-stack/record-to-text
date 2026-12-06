@@ -101,6 +101,15 @@ final class CloudServiceRecoveryContext: @unchecked Sendable {
     func beginFallback() {
         update { $0.state = .resolved; $0.stopReason = nil; $0.nextRetryAt = nil }
     }
+    func beginRouteFailover() {
+        update {
+            $0.state = .resolved
+            $0.stopReason = nil
+            $0.nextRetryAt = nil
+            $0.serverNotBefore = nil
+            $0.attempts = 0
+        }
+    }
 
     func noteServerDelay(_ seconds: Double?, stage: CloudDiagnosticStage) {
         let until = seconds.flatMap { $0.isFinite && $0 >= 0 ? date.addingTimeInterval($0) : nil }
@@ -122,6 +131,7 @@ final class CloudServiceRecoveryContext: @unchecked Sendable {
 
     func rateLimited(after sends: Int, stage: CloudDiagnosticStage, serverDelay: Double?,
                      dailyQuota: Bool = false, canRetry: Bool = true,
+                     maxAttempts: Int = 4,
                      resultUnknown: Bool = false,
                      onCoolingDown: ((Double) -> Void)? = nil) async throws {
         try Task.checkCancellation()
@@ -133,7 +143,7 @@ final class CloudServiceRecoveryContext: @unchecked Sendable {
             $0.stopReason = nil
         }
         if dailyQuota { throw exhausted(.dailyQuota) }
-        guard sends < 4, canRetry else { throw exhausted(.attemptsExhausted) }
+        guard sends < max(1, maxAttempts), canRetry else { throw exhausted(.attemptsExhausted) }
         let delay = CloudServiceRecoveryPolicy.delay(after: sends, serverDelay: serverDelay, jitter: environment.jitter())
         guard delay < budget.remaining().secondsValue else { throw exhausted(.rootDeadline) }
         if stage == .poll, let polling = CloudNetworkContext.polling, delay >= polling.remaining {

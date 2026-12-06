@@ -98,6 +98,7 @@ public final class GoogleAIStudioBackend: @unchecked Sendable {
         public var thinkingLevel: GeminiThinkingLevel
         public var fallbackPolicy: CloudFallbackPolicy
         public var useStreamingSSE: Bool
+        public var maxRateLimitSends: Int
 
         public init(
             apiKey: String? = nil,
@@ -105,7 +106,8 @@ public final class GoogleAIStudioBackend: @unchecked Sendable {
             useFilesAPI: Bool = true,
             thinkingLevel: GeminiThinkingLevel? = nil,
             fallbackPolicy: CloudFallbackPolicy = .disabled,
-            useStreamingSSE: Bool = false
+            useStreamingSSE: Bool = false,
+            maxRateLimitSends: Int = 4
         ) {
             self.apiKey = apiKey
             self.modelID = modelID
@@ -114,6 +116,7 @@ public final class GoogleAIStudioBackend: @unchecked Sendable {
                 thinkingLevel ?? GeminiGenerationConfig.defaultThinkingLevel(modelID: modelID), modelID: modelID)
             self.fallbackPolicy = fallbackPolicy
             self.useStreamingSSE = useStreamingSSE
+            self.maxRateLimitSends = max(1, maxRateLimitSends)
         }
 
         public static let `default` = Configuration()
@@ -449,8 +452,10 @@ public final class GoogleAIStudioBackend: @unchecked Sendable {
         workingDirectory: URL?,
         logger: ((_ level: String, _ message: String) -> Void)?
     ) async throws -> CloudTranscriptionResult {
-        try await GeminiGenerationRetry.run(
+        let maxRateLimitSends = lock.withLock { config.maxRateLimitSends }
+        return try await GeminiGenerationRetry.run(
             preferredModelID: preferredModelID, fallbackPolicy: fallbackPolicy,
+            maxRateLimitSends: maxRateLimitSends,
             serviceName: "Gemini", logger: logger
         ) { modelID, retryCount, fallbackReason in
             do {

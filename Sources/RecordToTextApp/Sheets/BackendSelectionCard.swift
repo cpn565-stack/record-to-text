@@ -4,14 +4,16 @@ import SwiftUI
 /// Visual 3-card selector shared by `SettingsView` ("轉錄引擎" tab) and `OnboardingView` (Step 1).
 struct BackendSelectionRow: View {
     @ObservedObject var viewModel: AppViewModel
+    var compact: Bool = false
 
     var body: some View {
-        HStack(spacing: AppSpacing.md) {
+        HStack(spacing: compact ? AppSpacing.sm : AppSpacing.md) {
             ForEach(ASRBackendType.allCases, id: \.self) { backend in
                 BackendSelectionCard(
                     backend: backend,
                     isSelected: viewModel.settings.backendType == backend,
-                    badge: statusBadge(for: backend)
+                    badge: statusBadge(for: backend),
+                    compact: compact
                 ) {
                     guard viewModel.settings.backendType != backend else { return }
                     viewModel.setSetting(\.backendType, to: backend)
@@ -22,6 +24,7 @@ struct BackendSelectionRow: View {
                 }
             }
         }
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     private func statusBadge(for backend: ASRBackendType) -> (text: String, color: Color) {
@@ -72,6 +75,7 @@ struct BackendSelectionCard: View {
     let backend: ASRBackendType
     let isSelected: Bool
     let badge: (text: String, color: Color)
+    var compact: Bool = false
     let action: () -> Void
 
     @Environment(\.colorSchemeContrast) private var contrast
@@ -80,34 +84,13 @@ struct BackendSelectionCard: View {
         Button {
             action()
         } label: {
-            VStack(alignment: .leading, spacing: AppSpacing.sm) {
-                HStack(spacing: AppSpacing.sm) {
-                    Image(systemName: iconName)
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(isSelected ? AppColors.accent : .secondary)
-                        .frame(width: 22, height: 22)
-
-                    Spacer(minLength: 4)
-
-                    StatusBadge(text: badge.text, color: badge.color)
+            Group {
+                if compact {
+                    compactContent
+                } else {
+                    regularContent
                 }
-
-                Text(shortTitle)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-
-                Text(subtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .multilineTextAlignment(.leading)
-
-                Spacer(minLength: 0)
             }
-            .padding(AppSpacing.md)
-            .frame(maxWidth: .infinity, minHeight: 98, alignment: .topLeading)
             .background(cardBackground, in: RoundedRectangle(cornerRadius: AppRadius.card))
             .overlay {
                 RoundedRectangle(cornerRadius: AppRadius.card)
@@ -120,6 +103,76 @@ struct BackendSelectionCard: View {
         .accessibilityLabel("\(shortTitle)，\(badge.text)")
         .accessibilityHint(subtitle)
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
+    }
+
+    private var compactContent: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: iconName)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(isSelected ? AppColors.accent : .secondary)
+                    .frame(width: 18, height: 18)
+
+                Text(shortTitle)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+
+                Spacer(minLength: 0)
+            }
+
+            HStack(spacing: 6) {
+                StatusBadge(text: badge.text, color: badge.color)
+
+                Text(compactHint)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+    }
+
+    private var regularContent: some View {
+        VStack(alignment: .leading, spacing: AppSpacing.sm) {
+            HStack(spacing: AppSpacing.sm) {
+                Image(systemName: iconName)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(isSelected ? AppColors.accent : .secondary)
+                    .frame(width: 22, height: 22)
+
+                Spacer(minLength: 4)
+
+                StatusBadge(text: badge.text, color: badge.color)
+            }
+
+            Text(shortTitle)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+
+            Text(subtitle)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+                .multilineTextAlignment(.leading)
+        }
+        .padding(AppSpacing.md)
+        .frame(maxWidth: .infinity, minHeight: 92, alignment: .topLeading)
+    }
+
+    private var compactHint: String {
+        switch backend {
+        case .googleAIStudio:
+            return "免裝 gcloud"
+        case .vertexAI:
+            return "GCP 憑證串流"
+        case .localQwen:
+            return "完全離線"
+        }
     }
 
     private var shortTitle: String {

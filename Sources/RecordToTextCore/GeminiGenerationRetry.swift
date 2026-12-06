@@ -27,13 +27,15 @@ enum GeminiGenerationRetry {
     static func run(
         preferredModelID: String,
         fallbackPolicy: CloudFallbackPolicy,
+        maxRateLimitSends: Int = 4,
         serviceName: String,
         logger: ((_ level: String, _ message: String) -> Void)?,
         operation: (_ modelID: String, _ retryCount: Int, _ fallbackReason: String?) async throws -> CloudTranscriptionResult
     ) async throws -> CloudTranscriptionResult {
         do {
             return try await attempts(modelID: preferredModelID, priorRetryCount: 0,
-                fallbackReason: nil, serviceName: serviceName, logger: logger, operation: operation)
+                fallbackReason: nil, maxRateLimitSends: maxRateLimitSends,
+                serviceName: serviceName, logger: logger, operation: operation)
         } catch is CancellationError {
             throw CancellationError()
         } catch {
@@ -48,7 +50,8 @@ enum GeminiGenerationRetry {
             logger?("warning", "Gemini 重試後仍不可用；依使用者設定改用 \(model)。原始原因：\(reason)")
             return try await attempts(modelID: model,
                 priorRetryCount: GeminiTransportHelper.RetryPolicy.maximumAttempts - 1,
-                fallbackReason: reason, serviceName: serviceName, logger: logger, operation: operation)
+                fallbackReason: reason, maxRateLimitSends: maxRateLimitSends,
+                serviceName: serviceName, logger: logger, operation: operation)
         }
     }
 
@@ -64,6 +67,7 @@ enum GeminiGenerationRetry {
         modelID: String,
         priorRetryCount: Int,
         fallbackReason: String?,
+        maxRateLimitSends: Int,
         serviceName: String,
         logger: ((_ level: String, _ message: String) -> Void)?,
         operation: (String, Int, String?) async throws -> CloudTranscriptionResult
@@ -93,9 +97,11 @@ enum GeminiGenerationRetry {
                     let retry = retry(for: error)
                     if (dailyQuota || retry?.reason == .rateLimited), let network = CloudNetworkContext.current {
                         let sends = max(attempt, quota.count)
-                        logger?("info", "Google 回報 HTTP 429；已發送 \(sends)／4 次，依服務冷卻政策等待。")
+                        let maxSends = max(1, maxRateLimitSends)
+                        logger?("info", "Google 回報 HTTP 429；已發送 \(sends)／\(maxSends) 次，依服務冷卻政策等待。")
                         try await network.service.rateLimited(after: sends, stage: .generation,
                             serverDelay: retry?.retryAfterSeconds, dailyQuota: dailyQuota,
+                            maxAttempts: maxSends,
                             resultUnknown: network.snapshot().resultUnknown)
                         attempt += 1
                         continue

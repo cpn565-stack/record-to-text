@@ -222,6 +222,9 @@ struct JobRowView: View {
 
     private func queuedMetadataString(backendAndModel: String) -> String {
         var parts = ["等待中", backendAndModel]
+        if let thinking = JobModelDisplayHelper.thinkingBadgeText(for: job.snapshot) {
+            parts.append(thinking)
+        }
         if let glossary = job.snapshot.glossaryName, !glossary.isEmpty {
             parts.append("詞庫：\(glossary)")
         }

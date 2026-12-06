@@ -135,6 +135,65 @@ struct ToolbarModelMenu: View {
     }
 }
 
+/// Companion capsule right next to `ToolbarModelMenu` showing (and letting
+/// the user switch) the active Gemini thinking level before starting jobs.
+struct ToolbarThinkingMenu: View {
+    @ObservedObject var viewModel: AppViewModel
+
+    private var supportedLevels: [GeminiThinkingLevel] {
+        JobModelDisplayHelper.supportedThinkingLevels(viewModel.settings)
+    }
+
+    var body: some View {
+        if let badgeText = JobModelDisplayHelper.currentThinkingBadgeText(viewModel.settings) {
+            let activeLevel = viewModel.settings.geminiThinkingLevel
+            let isXHigh = activeLevel == .xhigh
+
+            Menu {
+                Section("Gemini 思考強度") {
+                    ForEach(supportedLevels, id: \.self) { level in
+                        Button {
+                            viewModel.setSetting(\.geminiThinkingLevel, to: level)
+                        } label: {
+                            if activeLevel == level {
+                                Label(level.displayName, systemImage: "checkmark")
+                            } else {
+                                Text(level.displayName)
+                            }
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    if isXHigh {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(AppColors.warning)
+                    }
+                    Text(badgeText)
+                        .lineLimit(1)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .font(AppTypography.chipLabel)
+            }
+            .menuStyle(.button)
+            .buttonStyle(.bordered)
+            .buttonBorderShape(.capsule)
+            .fixedSize()
+            .help(
+                isXHigh
+                    ? "目前思考強度：極高（⚠️ 長錄音易耗盡 64K 輸出上限或超時，建議改用中或高）"
+                    : "本次雲端任務的 Gemini 思考強度（切換後對新錄音與尚未開始的等待工作生效）"
+            )
+            .accessibilityIdentifier("toolbar-thinking-level-menu")
+            .accessibilityLabel("Gemini 思考強度")
+            .accessibilityValue(activeLevel.displayName)
+            .accessibilityHint("檢視或切換新錄音與等待中工作的思考強度")
+        }
+    }
+}
+
 /// Toolbar overflow menu grouping lower-frequency utility actions.
 struct ToolbarToolsMenu: View {
     @ObservedObject var viewModel: AppViewModel

@@ -172,7 +172,7 @@ public struct GeminiModelDescriptor: Identifiable, Hashable, Sendable {
         GeminiModelDescriptor(
             id: "gemini-4-carbon",
             displayName: "Gemini 4 Carbon",
-            note: "旗艦深度推論模型，支援音訊轉錄與低／中／高思考強度，適合複雜專有名詞與多講者分辨。費用請以 Google 帳單為準。"
+            note: "旗艦深度推論模型，支援音訊轉錄與低／中／高思考強度，預設中，適合複雜專有名詞與多講者分辨。費用請以 Google 帳單為準。"
         ),
         GeminiModelDescriptor(
             id: "gemini-4-argon",
@@ -218,6 +218,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         case geminiThinkingLevel
         case geminiThinkingLevelsByModel
         case cloudFallbackPolicy
+        case vertexFastRateLimitFailover
         case silenceAwareCloudSegmentation
         case localSilenceAwareSegmentation
         case customGCloudPath
@@ -282,6 +283,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         }
     }
     public var cloudFallbackPolicy: CloudFallbackPolicy
+    public var vertexFastRateLimitFailover: Bool
     public var silenceAwareCloudSegmentation: Bool
     /// Local Qwen only. Deliberately a separate field: §2 of the phase 1 spec
     /// forbids reusing the cloud switch to change cloud behaviour.
@@ -325,6 +327,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         geminiThinkingLevel: GeminiThinkingLevel? = nil,
         geminiThinkingLevelsByModel: [String: GeminiThinkingLevel] = [:],
         cloudFallbackPolicy: CloudFallbackPolicy = .disabled,
+        vertexFastRateLimitFailover: Bool = true,
         silenceAwareCloudSegmentation: Bool = true,
         localSilenceAwareSegmentation: Bool = false,
         customGCloudPath: String? = nil
@@ -360,6 +363,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.legacyGeminiThinkingLevel = geminiThinkingLevel ?? .high
         self.geminiThinkingLevelsByModel = geminiThinkingLevelsByModel
         self.cloudFallbackPolicy = cloudFallbackPolicy
+        self.vertexFastRateLimitFailover = vertexFastRateLimitFailover
         self.silenceAwareCloudSegmentation = silenceAwareCloudSegmentation
         self.localSilenceAwareSegmentation = localSilenceAwareSegmentation
         self.customGCloudPath = customGCloudPath
@@ -427,6 +431,10 @@ public struct AppSettings: Codable, Equatable, Sendable {
                 forKey: .cloudFallbackPolicy
             ) ?? .disabled
         }
+        vertexFastRateLimitFailover = try container.decodeIfPresent(
+            Bool.self,
+            forKey: .vertexFastRateLimitFailover
+        ) ?? true
         silenceAwareCloudSegmentation = try container.decodeIfPresent(
             Bool.self,
             forKey: .silenceAwareCloudSegmentation
@@ -471,6 +479,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         try container.encode(legacyGeminiThinkingLevel, forKey: .geminiThinkingLevel)
         try container.encode(geminiThinkingLevelsByModel, forKey: .geminiThinkingLevelsByModel)
         try container.encode(cloudFallbackPolicy, forKey: .cloudFallbackPolicy)
+        try container.encode(vertexFastRateLimitFailover, forKey: .vertexFastRateLimitFailover)
         try container.encode(
             silenceAwareCloudSegmentation,
             forKey: .silenceAwareCloudSegmentation
@@ -657,6 +666,7 @@ public struct JobSnapshot: Codable, Equatable, Sendable {
         case vertexAIIncludeSummary
         case geminiThinkingLevel
         case cloudFallbackPolicy
+        case vertexFastRateLimitFailover
         case silenceAwareCloudSegmentation
         case localSilenceAwareSegmentation
         // Legacy runtime-selection keys are intentionally ignored. Runtime
@@ -694,6 +704,7 @@ public struct JobSnapshot: Codable, Equatable, Sendable {
     public let vertexAIIncludeSummary: Bool
     public let geminiThinkingLevel: GeminiThinkingLevel
     public let cloudFallbackPolicy: CloudFallbackPolicy
+    public let vertexFastRateLimitFailover: Bool
     public let silenceAwareCloudSegmentation: Bool
     public let localSilenceAwareSegmentation: Bool
 
@@ -721,6 +732,7 @@ public struct JobSnapshot: Codable, Equatable, Sendable {
         vertexAIIncludeSummary: Bool = false,
         geminiThinkingLevel: GeminiThinkingLevel = .high,
         cloudFallbackPolicy: CloudFallbackPolicy = .disabled,
+        vertexFastRateLimitFailover: Bool = true,
         silenceAwareCloudSegmentation: Bool = true,
         localSilenceAwareSegmentation: Bool = false
     ) {
@@ -753,6 +765,7 @@ public struct JobSnapshot: Codable, Equatable, Sendable {
         self.vertexAIIncludeSummary = vertexAIIncludeSummary
         self.geminiThinkingLevel = geminiThinkingLevel
         self.cloudFallbackPolicy = cloudFallbackPolicy
+        self.vertexFastRateLimitFailover = vertexFastRateLimitFailover
         self.silenceAwareCloudSegmentation = silenceAwareCloudSegmentation
         self.localSilenceAwareSegmentation = localSilenceAwareSegmentation
     }
@@ -803,6 +816,10 @@ public struct JobSnapshot: Codable, Equatable, Sendable {
             CloudFallbackPolicy.self,
             forKey: .cloudFallbackPolicy
         ) ?? .disabled
+        vertexFastRateLimitFailover = try container.decodeIfPresent(
+            Bool.self,
+            forKey: .vertexFastRateLimitFailover
+        ) ?? true
         silenceAwareCloudSegmentation = try container.decodeIfPresent(
             Bool.self,
             forKey: .silenceAwareCloudSegmentation
@@ -841,6 +858,7 @@ public struct JobSnapshot: Codable, Equatable, Sendable {
         try container.encode(vertexAIIncludeSummary, forKey: .vertexAIIncludeSummary)
         try container.encode(geminiThinkingLevel, forKey: .geminiThinkingLevel)
         try container.encode(cloudFallbackPolicy, forKey: .cloudFallbackPolicy)
+        try container.encode(vertexFastRateLimitFailover, forKey: .vertexFastRateLimitFailover)
         try container.encode(
             silenceAwareCloudSegmentation,
             forKey: .silenceAwareCloudSegmentation
@@ -878,6 +896,7 @@ public struct JobSnapshot: Codable, Equatable, Sendable {
             vertexAIIncludeSummary: vertexAIIncludeSummary,
             geminiThinkingLevel: geminiThinkingLevel,
             cloudFallbackPolicy: cloudFallbackPolicy,
+            vertexFastRateLimitFailover: vertexFastRateLimitFailover,
             silenceAwareCloudSegmentation: silenceAwareCloudSegmentation,
             localSilenceAwareSegmentation: localSilenceAwareSegmentation
         )
@@ -901,6 +920,7 @@ public extension AppSettings {
         resolved.vertexAIIncludeSummary = snapshot.vertexAIIncludeSummary
         resolved.geminiThinkingLevel = snapshot.geminiThinkingLevel
         resolved.cloudFallbackPolicy = snapshot.cloudFallbackPolicy
+        resolved.vertexFastRateLimitFailover = snapshot.vertexFastRateLimitFailover
         resolved.silenceAwareCloudSegmentation =
             snapshot.silenceAwareCloudSegmentation
         resolved.localSilenceAwareSegmentation =

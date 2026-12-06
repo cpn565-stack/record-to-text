@@ -98,9 +98,8 @@ struct SettingsView: View {
                     Label("資料與關於", systemImage: "externaldrive")
                 }
         }
-        .padding(AppSpacing.xl)
         .frame(width: 680)
-        .frame(minHeight: 500, idealHeight: 580)
+        .frame(minHeight: 560, idealHeight: 660)
         .onAppear(perform: syncAllDraftsFromSettings)
         .onDisappear {
             commitPendingDrafts()
@@ -211,15 +210,21 @@ struct SettingsView: View {
     // MARK: - Tab 2: 轉錄引擎 (Transcription Engine)
 
     private var engineSettings: some View {
-        VStack(alignment: .leading, spacing: AppSpacing.md) {
+        VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 6) {
-                BackendSelectionRow(viewModel: viewModel)
+                BackendSelectionRow(viewModel: viewModel, compact: true)
 
                 Text("引擎與模型變更會套用至新錄音與待轉工作；執行中與檢查點續跑工作沿用原設定。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 2)
             }
+            .padding(.horizontal, 20)
+            .padding(.top, 14)
+            .padding(.bottom, 10)
+            .fixedSize(horizontal: false, vertical: true)
+
+            Divider()
 
             Form {
                 switch viewModel.settings.backendType {
@@ -423,6 +428,15 @@ struct SettingsView: View {
                     }
                 }
                 .accessibilityIdentifier("gemini-thinking-level-picker")
+
+                if viewModel.settings.geminiThinkingLevel == .xhigh {
+                    Label(
+                        "極高（xhigh）思考量極大，長錄音容易耗盡單段 64K 輸出上限或超過 30 分鐘時限而失敗；一般轉錄建議改用「中」或「高」。",
+                        systemImage: "exclamationmark.triangle.fill"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(AppColors.warning)
+                }
             } else {
                 Text("此自訂模型尚無已確認的思考強度選項，不會傳送思考設定。")
                     .font(.caption)
@@ -431,7 +445,8 @@ struct SettingsView: View {
 
             DisclosureGroup("思考強度說明") {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("• 各模型分別記住思考強度（Neon 預設高、Hydrogen 預設極高）；較高強度通常更耗時並消耗更多輸出 token。")
+                    Text("• 各模型分別記住思考強度（Neon 預設高、Carbon 預設中、Hydrogen 預設極高）；較高強度通常更耗時並消耗更多輸出 token。")
+                    Text("• 極高（xhigh）在長錄音容易耗盡單段輸出上限或觸發分段時限，建議僅用於極短音檔測試。")
                     Text("• 不自動切換至其他模型，避免同一份長錄音混用不同模型。")
                 }
                 .font(.caption)
@@ -458,6 +473,14 @@ struct SettingsView: View {
                 .foregroundStyle(.secondary)
 
             if isVertex {
+                Toggle(
+                    "遇到 HTTP 429 忙碌時自動跳轉 AI Studio／備援模型",
+                    isOn: setting(\.vertexFastRateLimitFailover)
+                )
+                Text("開啟後，Vertex AI 遇到 429 僅重試 1 次即自動改用 Google AI Studio（若有設定 API Key）或 Vertex AI 備援模型（Gemini 4 Carbon）接手該段，避免長時間卡住。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
                 Toggle(
                     "附加內容摘要（輸出不再是純逐字稿）",
                     isOn: setting(\.vertexAIIncludeSummary)

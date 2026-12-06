@@ -13,13 +13,20 @@ public enum GeminiGenerationConfig {
     }
 
     public static func defaultThinkingLevel(modelID: String) -> GeminiThinkingLevel {
-        modelID == "gemini-4-hydrogen" ? .xhigh : .high
+        switch modelID {
+        case "gemini-4-hydrogen":
+            return .xhigh
+        case "gemini-4-carbon":
+            return .medium
+        default:
+            return .high
+        }
     }
 
-    /// Models introduced after per-model thinking preferences always start from
-    /// their own model default rather than inheriting the legacy global value.
+    /// Models with dedicated per-model defaults start from their own model
+    /// default rather than inheriting the legacy global value.
     public static func usesModelDefaultThinkingLevel(modelID: String) -> Bool {
-        supportsXHigh(modelID: modelID)
+        supportsXHigh(modelID: modelID) || modelID == "gemini-4-carbon"
     }
 
     /// Protect direct callers and old/custom settings as well as model switching.
