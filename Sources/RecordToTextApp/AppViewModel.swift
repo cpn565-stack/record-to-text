@@ -1184,6 +1184,14 @@ final class AppViewModel: ObservableObject {
         return liveUnsuccessfulIDs.union(archivedUnsuccessfulIDs).count
     }
 
+    /// Unsuccessful records the cleanup would remove that are shown in the 進行中 section.
+    var pausedUnsuccessfulJobCount: Int {
+        let protected = protectedJobIDsForUnsuccessfulCleanup()
+        return jobs.filter {
+            !protected.contains($0.id) && Self.isUnsuccessfulStage($0.stage) && $0.isCloudRecoveryPaused
+        }.count
+    }
+
     var cleanableRecoveryItemCount: Int {
         guard let report = recoveryScanReport else { return 0 }
         let protected = protectedRecoveryScope(for: jobs.filter {

@@ -327,18 +327,30 @@ struct JobListView: View {
         )
     }
 
-    private var organizeMenuTitle: String {
-        let count = viewModel.unsuccessfulJobCount
-        if count > 0 {
-            return "整理 · \(count) 筆未成功"
+    static func organizeMenuTitle(finishedUnsuccessfulCount: Int, cleanableRecoveryItemCount: Int) -> String {
+        if finishedUnsuccessfulCount > 0 {
+            return "整理 · \(finishedUnsuccessfulCount) 筆未成功"
+        }
+        if cleanableRecoveryItemCount > 0 {
+            return "整理 · \(cleanableRecoveryItemCount) 項暫存"
         }
         return "整理"
+    }
+
+    private var organizeMenuTitle: String {
+        let finishedUnsuccessfulCount = max(0, viewModel.unsuccessfulJobCount - viewModel.pausedUnsuccessfulJobCount)
+        return Self.organizeMenuTitle(
+            finishedUnsuccessfulCount: finishedUnsuccessfulCount,
+            cleanableRecoveryItemCount: viewModel.cleanableRecoveryItemCount
+        )
     }
 
     private var unsuccessfulCleanupButtonTitle: String {
         let records = viewModel.unsuccessfulJobCount
         if records > 0 {
-            return "清除未成功項目（\(records)）"
+            let paused = viewModel.pausedUnsuccessfulJobCount
+            let pausedSuffix = paused > 0 ? "（含 \(paused) 筆暫停中）" : ""
+            return "清除未成功項目（\(records)）\(pausedSuffix)"
         }
         return "清除殘留暫存（\(viewModel.cleanableRecoveryItemCount)）"
     }

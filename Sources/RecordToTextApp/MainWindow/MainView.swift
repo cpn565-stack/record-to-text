@@ -174,6 +174,7 @@ struct MainView: View {
 
     private var unsuccessfulCleanupConfirmationMessage: String {
         let recordCount = viewModel.unsuccessfulJobCount
+        let pausedCount = viewModel.pausedUnsuccessfulJobCount
         let dirCount = viewModel.cleanableRecoveryItemCount
         var targets: [String] = []
         if recordCount > 0 {
@@ -185,7 +186,10 @@ struct MainView: View {
         let summary = targets.isEmpty
             ? "將清除所有未成功紀錄與 App 暫存／Temp-Recovery 殘留目錄。"
             : "將一併清除 " + targets.joined(separator: " 與 ") + "。"
-        return "\(summary)\n\n所有「完成」與「完成（含缺口）」紀錄、已輸出的 .txt 文字稿，以及原始錄音檔皆會完整保留。"
+        let pausedSentence = pausedCount > 0
+            ? "其中 \(pausedCount) 筆是上方「進行中」暫停的雲端工作，清除後無法再續跑。"
+            : ""
+        return "\(summary)\(pausedSentence)\n\n所有「完成」與「完成（含缺口）」紀錄、已輸出的 .txt 文字稿，以及原始錄音檔皆會完整保留。"
     }
 
     private var navigationSubtitleText: String {
