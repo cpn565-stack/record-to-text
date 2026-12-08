@@ -16,6 +16,11 @@
 
 ### Fixed
 
+- 0.2.1 build 26：完成 15 項端對端可靠性、資安隱私與打包品質強化（見 `docs/optimization-spec-2026-12-08.md`）：
+  - **雲端 Gemini Failover、路由與認證**：過濾 Google AI Studio `MAX_TOKENS`／逾時／斷網／內容安全攔截錯誤不再誤降級至備援模型，跨模型備援依目標模型預設或已記住偏好套用 `thinkingLevel`；完整保留跨後端 `requestedModelID`、`effectiveBackendType`、累計重試次數與 `MAX_TOKENS` 捨棄嘗試之已計費 Token（主視窗顯示 `Vertex AI → AI Studio` 標示）；補齊 Vertex AI 區域前置預檢、備援自動回退 `global`、摘要跟隨有效路由、`GCloudAuthService` Single-Flight 併發去重與 GCS 上傳 HTTP 401 自動刷新；解鎖第 1 段截斷草稿重試、強化自適應切段中點視窗與最短靜音門檻，並區分「用原工作設定重試」與「改用目前雲端設定續跑」及跨專案冷卻解鎖。
+  - **本機 Qwen v2 斷點、詞庫防回吐與資源管理**：v2 檢查點全面納入取消保護與跨 Job `isResumeCompatible` 續跑；已驗證靜音片段回吐 Prompt 不再誤殺整份逐字稿；Swift 與 Python 對齊講者冒號與 `2–3` 詞短詞庫保護規則；取消本機工作立即回收長駐 Helper 程序並在 `--server` 每段完成後釋放 MLX 暫存快取；模型下載與佇列切半補齊受管理 Runtime `resolveComponent` 信任鏈驗證。
+  - **佇列／休眠、隱私去識別化、持久化與設定頁**：修正調降 `recentJobLimit` 保留最新完成紀錄；佇列因雲端復原暫停時提供明確引導並防止一鍵清除後誤自動啟動；保護續跑使用中之復原目錄禁刪、本機續跑防重入與二代檢查點繼承、雲端續跑完成單次 flush 後自動清理祖先暫存，以及音檔切半保留休眠設定與最新快照；「複製除錯資訊」與「複製復原資訊」全面遮罩本機私密路徑與檔名；`settings.json`／`glossaries.json` 損毀改以 `.corrupt-*` 隔離並收斂正常啟動多餘寫盤；設定頁「測試連線」關閉視窗立即重置載入狀態、API Key 支援草稿保護與串列非同步 Keychain I/O。
+  - **Universal 打包與授權合規閘門**：`fetch-bundled-ffmpeg.sh` 與 `build-app.sh` 支援 `arm64`／`x86_64`／`universal` 雙層 ZIP＋二進位 SHA-256 校驗、壞檔自動重抓與外部 LGPL 覆寫；`verify-release.sh` 相容 Xcode Universal CFBundle 資源層級；`sign-app.sh` 新增 `gpl-dev-only` Developer ID 發佈阻擋。
 - 0.2.1 build 23：修正雲端 Gemini 繁體逐字稿經 `OpenCC s2tw.json` 後處理時，將原本正確的繁體字詞反向改壞為偽繁體錯字（如 `機械系→機械繫`、`風采→風採`、`划龍舟→劃龍舟`、`不是只有→不是隻有`、`一出問題→一齣問題`）的問題。雲端模式改採繁體感知校正（純繁體子句僅做 `t2tw.json` 台灣字形標準化，混入簡體之子句才經 `t2s→s2tw` 轉換，全程保留大陸／地區原始詞彙），並在本機與雲端同步修補 OpenCC `是只→是隻`、`一出→一齣` 等貪婪斷詞誤轉；同步強化 `GeminiTranscriptPrompt` 繁體易混字規範、英文口語回應（如 `OK`、`Yeah` 勿音譯為「呀」）與全形刪節號（`……`）一致性。
 
 - 雲端轉錄提示提供片段起訖及五分鐘區間；校正超過片段終點的時間標記。若缺少區間或時間錯序，保留對話、改標實際片段範圍並提示段內時間待核對，不額外呼叫模型或猜測時間位置。時間提示獨立於音訊缺口，支援新舊檢查點續跑。
