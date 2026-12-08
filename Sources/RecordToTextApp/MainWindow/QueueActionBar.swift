@@ -43,16 +43,38 @@ struct QueueActionBar: View {
 
     // MARK: - Scenario A: Queued work waiting to start
 
+    private var isSplittingAudio: Bool {
+        !viewModel.splittingJobIDs.isEmpty
+    }
+
+    private var hasCloudRecoveryPausedJob: Bool {
+        viewModel.jobs.contains(where: \.isCloudRecoveryPaused)
+    }
+
     private var queuedBarContent: some View {
         let count = viewModel.queuedJobCount
         let engineLabel = JobModelDisplayHelper.currentEngineWithThinkingSummary(viewModel.settings)
 
         return HStack(alignment: .center, spacing: AppSpacing.md) {
             VStack(alignment: .leading, spacing: 3) {
-                Text("等待 \(count) 筆 · 將以 \(engineLabel) 執行")
+                Text(
+                    isSplittingAudio
+                        ? "正在切分音檔…"
+                        : "等待 \(count) 筆 · 將以 \(engineLabel) 執行"
+                )
                     .font(AppTypography.rowMeta)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+
+                if hasCloudRecoveryPausedJob {
+                    Label(
+                        "佇列暫停中：請先重送或取消上方暫停的雲端工作",
+                        systemImage: "pause.circle.fill"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(AppColors.warning)
+                    .lineLimit(2)
+                }
 
                 sleepCheckbox
             }
@@ -69,7 +91,7 @@ struct QueueActionBar: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
-                .disabled(viewModel.isWaitingForStartup)
+                .disabled(viewModel.isWaitingForStartup || isSplittingAudio)
                 .help("開始依序處理佇列中等待的錄音（⌘↩）")
             }
             .fixedSize()
@@ -93,6 +115,12 @@ struct QueueActionBar: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
+                }
+
+                if isSplittingAudio {
+                    Text("正在切分音檔…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
 
                 sleepCheckbox
@@ -177,6 +205,7 @@ struct QueueActionBar: View {
             }
             .buttonStyle(.bordered)
             .controlSize(viewModel.hasActiveJob ? .regular : .large)
+            .disabled(isSplittingAudio)
             .help("把已加入佇列的錄音切成前後兩段；第一段先處理，第二段排在後面")
         } else if viewModel.hasSplittableQueuedJobs {
             Menu {
@@ -192,6 +221,7 @@ struct QueueActionBar: View {
             }
             .buttonStyle(.bordered)
             .controlSize(viewModel.hasActiveJob ? .regular : .large)
+            .disabled(isSplittingAudio)
             .help("選擇已加入佇列的錄音，切成前後兩段並依序處理")
         }
     }

@@ -194,21 +194,251 @@ enum JobDebugClipboard {
         return markers.contains { line.contains($0) }
     }
 
+    static func redactedSourceFormat(for sourcePath: String) -> String {
+        let ext = URL(fileURLWithPath: sourcePath).pathExtension
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return ext.isEmpty ? "（無副檔名）" : ".\(ext.lowercased())"
+    }
+
+    static func redactPaths(in text: String, job: TranscriptionJob) -> String {
+        guard !text.isEmpty else { return text }
+        var replacements: [(needle: String, replacement: String)] = []
+
+        func addPath(_ rawPath: String?, replacement: String) {
+            guard let rawPath else { return }
+            let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, trimmed != "/" else { return }
+            replacements.append((trimmed, replacement))
+            let url = URL(fileURLWithPath: trimmed).standardizedFileURL
+            if url.path != "/", url.path != trimmed {
+                replacements.append((url.path, replacement))
+            }
+            let resolved = url.resolvingSymlinksInPath().path
+            if resolved != "/", resolved != url.path, resolved != trimmed {
+                replacements.append((resolved, replacement))
+            }
+            if let userHome = extractUserHomePrefix(from: trimmed) {
+                replacements.append((userHome, "<home>"))
+            }
+        }
+
+        addPath(job.sourcePath, replacement: "<source>")
+        addPath(job.outputPath, replacement: "<output>")
+        addPath(job.rawOutputPath, replacement: "<raw-output>")
+        addPath(job.failure?.partialTranscriptPath, replacement: "<partial-transcript>")
+        addPath(job.failure?.recoveryDirectory, replacement: "<recovery-dir>")
+
+        let outputDirectory = job.snapshot.outputDirectory
+        if !outputDirectory.isEmpty,
+           !isSharedSystemTempRoot(outputDirectory)
+        {
+            addPath(outputDirectory, replacement: "<output-dir>")
+        }
+
+        let sourceURL = URL(fileURLWithPath: job.sourcePath)
+        let sourceDir = sourceURL.deletingLastPathComponent().path
+        if !sourceDir.isEmpty,
+           sourceDir != "/",
+           !isSharedSystemTempRoot(sourceDir)
+        {
+            addPath(sourceDir, replacement: "<source-dir>")
+        }
+
+        addSystemRoots(to: &replacements)
+
+        let sourceLastComponent = sourceURL.lastPathComponent
+        let ext = sourceURL.pathExtension
+        let stem = sourceURL.deletingPathExtension().lastPathComponent
+        if !ext.isEmpty, sourceLastComponent.count >= 3 {
+            replacements.append((sourceLastComponent, "<source-file>"))
+        }
+        if !stem.isEmpty {
+            let derivedFinal = "\(stem)\(job.snapshot.outputFilenameSuffix).txt"
+            replacements.append((derivedFinal, "<source-file>"))
+            let derivedRaw = "\(stem)\(job.snapshot.rawFilenameSuffix).txt"
+            replacements.append((derivedRaw, "<source-file>"))
+        }
+        if let outputPath = job.outputPath {
+            let outputName = URL(fileURLWithPath: outputPath).lastPathComponent
+            if !URL(fileURLWithPath: outputPath).pathExtension.isEmpty, outputName.count >= 3 {
+                replacements.append((outputName, "<output-file>"))
+            }
+        }
+        if let rawOutputPath = job.rawOutputPath {
+            let rawName = URL(fileURLWithPath: rawOutputPath).lastPathComponent
+            if !URL(fileURLWithPath: rawOutputPath).pathExtension.isEmpty, rawName.count >= 3 {
+                replacements.append((rawName, "<raw-output-file>"))
+            }
+        }
+        if shouldRedactBareStem(stem) {
+            replacements.append((stem, "<source-file>"))
+        }
+
+        return applyReplacements(replacements, to: text)
+    }
+
+    static func dump(
+        _ item: RecoveryScanItem,
+        systemTempRoot: String? = nil
+    ) -> String {
+        var replacements: [(needle: String, replacement: String)] = []
+
+        func addPath(_ rawPath: String?, replacement: String) {
+            guard let rawPath else { return }
+            let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, trimmed != "/" else { return }
+            replacements.append((trimmed, replacement))
+            let url = URL(fileURLWithPath: trimmed).standardizedFileURL
+            if url.path != "/", url.path != trimmed {
+                replacements.append((url.path, replacement))
+            }
+            let resolved = url.resolvingSymlinksInPath().path
+            if resolved != "/", resolved != url.path, resolved != trimmed {
+                replacements.append((resolved, replacement))
+            }
+            if let userHome = extractUserHomePrefix(from: trimmed) {
+                replacements.append((userHome, "<home>"))
+            }
+        }
+
+        if let sourcePath = item.sourcePath, !sourcePath.isEmpty {
+            addPath(sourcePath, replacement: "<source>")
+            let sourceURL = URL(fileURLWithPath: sourcePath)
+            let sourceDir = sourceURL.deletingLastPathComponent().path
+            if !sourceDir.isEmpty,
+               sourceDir != "/",
+               !isSharedSystemTempRoot(sourceDir)
+            {
+                addPath(sourceDir, replacement: "<source-dir>")
+            }
+            let fileName = sourceURL.lastPathComponent
+            if !sourceURL.pathExtension.isEmpty, fileName.count >= 3 {
+                replacements.append((fileName, "<source-file>"))
+            }
+            let stem = sourceURL.deletingPathExtension().lastPathComponent
+            if shouldRedactBareStem(stem) {
+                replacements.append((stem, "<source-file>"))
+            }
+        }
+
+        if let systemTempRoot, !systemTempRoot.isEmpty, !isSharedSystemTempRoot(systemTempRoot) {
+            addPath(systemTempRoot, replacement: "<tmp>")
+        }
+        addPath(RecoveryScanner.systemTempJobsRoot().path, replacement: "<tmp>")
+        addSystemRoots(to: &replacements)
+
+        var parts: [String] = []
+        if let sourcePath = item.sourcePath, !sourcePath.isEmpty {
+            parts.append("來源格式：\(redactedSourceFormat(for: sourcePath))")
+        }
+        for raw in [item.summary, item.detail, item.directoryPath] where !raw.isEmpty {
+            parts.append(applyReplacements(replacements, to: raw))
+        }
+        return parts.joined(separator: "\n")
+    }
+
+    private static func addSystemRoots(
+        to replacements: inout [(needle: String, replacement: String)]
+    ) {
+        let home = NSHomeDirectory().trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if !home.isEmpty {
+            replacements.append(("/\(home)", "<home>"))
+        }
+        let rawTemp = NSTemporaryDirectory()
+        let tempTrimmed = rawTemp.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if !tempTrimmed.isEmpty {
+            let tempPath = "/\(tempTrimmed)"
+            replacements.append((tempPath, "<tmp>"))
+            if tempTrimmed.hasPrefix("var/") {
+                replacements.append(("/private/\(tempTrimmed)", "<tmp>"))
+            }
+            let resolvedTemp = URL(fileURLWithPath: tempPath)
+                .standardizedFileURL
+                .resolvingSymlinksInPath()
+                .path
+            if resolvedTemp != "/", resolvedTemp != tempPath {
+                replacements.append((resolvedTemp, "<tmp>"))
+            }
+        }
+    }
+
+    private static func extractUserHomePrefix(from path: String) -> String? {
+        let components = URL(fileURLWithPath: path).standardizedFileURL.pathComponents
+        if components.count >= 3, components[0] == "/", components[1] == "Users",
+           !components[2].isEmpty, components[2] != "Shared"
+        {
+            return "/Users/\(components[2])"
+        }
+        return nil
+    }
+
+    private static func isSharedSystemTempRoot(_ path: String) -> Bool {
+        let normalized = URL(fileURLWithPath: path).standardizedFileURL.path
+        return normalized == "/" || normalized == "/tmp" || normalized == "/private/tmp"
+            || normalized == "/var/tmp" || normalized == "/private/var/tmp"
+    }
+
+    private static let reservedBareStemWords: Set<String> = [
+        "http", "json", "stop", "other", "error", "warning", "info", "debug",
+        "fatal", "vertex", "studio", "gemini", "qwen", "audio", "segment",
+        "chunk", "budget", "root", "model", "attempt", "elapsed", "remaining",
+        "retry", "failed", "completed", "cancelled", "queued", "start",
+        "output", "input", "source", "temp", "file", "path", "utf8",
+        "開始", "完成", "失敗", "取消", "警告", "重試", "預估", "耗時",
+        "狀態", "版本", "工作", "後端", "模型", "執行日誌", "分段診斷"
+    ]
+
+    private static func shouldRedactBareStem(_ stem: String) -> Bool {
+        let trimmed = stem.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let hasNonASCII = trimmed.unicodeScalars.contains { !$0.isASCII }
+        guard trimmed.count >= 4 || (hasNonASCII && trimmed.count >= 3) else {
+            return false
+        }
+        let numericOrTimecodeChars = CharacterSet(charactersIn: "0123456789:-_. ")
+        if trimmed.unicodeScalars.allSatisfy({ numericOrTimecodeChars.contains($0) }) {
+            return false
+        }
+        if reservedBareStemWords.contains(trimmed.lowercased()) {
+            return false
+        }
+        return true
+    }
+
+    private static func applyReplacements(
+        _ replacements: [(needle: String, replacement: String)],
+        to text: String
+    ) -> String {
+        var seen = Set<String>()
+        let ordered = replacements
+            .filter { !$0.needle.isEmpty && $0.needle != "/" && seen.insert($0.needle).inserted }
+            .sorted { lhs, rhs in
+                if lhs.needle.count == rhs.needle.count {
+                    return lhs.needle < rhs.needle
+                }
+                return lhs.needle.count > rhs.needle.count
+            }
+        var redacted = text
+        for pair in ordered {
+            redacted = redacted.replacingOccurrences(of: pair.needle, with: pair.replacement)
+        }
+        return redacted
+    }
+
     static func dump(_ job: TranscriptionJob) -> String {
         var lines: [String] = [
             "record-to-text 除錯資訊",
             "版本：\(bundleVersionLabel)",
             "工作：\(job.id.uuidString)",
-            "檔名：\(job.displayName)",
-            "來源：\(job.sourcePath)",
+            "來源格式：\(redactedSourceFormat(for: job.sourcePath))",
             "後端：\(job.snapshot.backendType.displayName)",
             "模型：\(job.cloudModelSummary ?? job.snapshot.requestedModelID)",
             "狀態：\(job.stage == .completed ? job.resolvedOutputCompleteness.completionLabel : job.stage.displayName)"
         ]
         if let failure = job.failure {
-            lines.append("失敗：\(failure.userMessage)")
+            lines.append("失敗：\(redactPaths(in: failure.userMessage, job: job))")
             if !failure.technicalDetails.isEmpty {
-                lines.append("技術細節：\(failure.technicalDetails)")
+                lines.append("技術細節：\(redactPaths(in: failure.technicalDetails, job: job))")
             }
         }
         let metadata = job.resolvedCloudSegmentMetadata
@@ -230,13 +460,13 @@ enum JobDebugClipboard {
         }
         if let diagnostics = job.cloudDiagnostics {
             lines.append("--- 分段診斷 ---")
-            lines.append(diagnostics.debugSummary)
+            lines.append(redactPaths(in: diagnostics.debugSummary, job: job))
         }
         lines.append("--- 執行日誌 ---")
         if job.logLines.isEmpty {
             lines.append("（無）")
         } else {
-            lines.append(contentsOf: job.logLines)
+            lines.append(contentsOf: job.logLines.map { redactPaths(in: $0, job: job) })
         }
         return lines.joined(separator: "\n")
     }

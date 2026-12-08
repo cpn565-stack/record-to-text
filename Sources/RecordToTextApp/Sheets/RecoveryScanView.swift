@@ -320,8 +320,7 @@ private struct RecoveryScanRow: View {
         .onChange(of: item.sourcePath) { _, _ in refreshSourceAvailability() }
         .contextMenu {
             Button("複製復原資訊") {
-                let text = [item.summary, item.detail, item.sourcePath, item.directoryPath]
-                    .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n")
+                let text = JobDebugClipboard.dump(item)
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(text, forType: .string)
             }

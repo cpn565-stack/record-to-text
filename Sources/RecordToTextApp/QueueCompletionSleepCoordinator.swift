@@ -103,6 +103,14 @@ final class QueueCompletionSleepCoordinator: ObservableObject {
     func cancelWork(_ id: UUID) {
         if outcomes[id] != nil { setEnabled(false, jobs: []) }
     }
+    func replaceWork(_ oldID: UUID, with newIDs: [UUID]) {
+        guard isEnabled, outcomes.removeValue(forKey: oldID) != nil else { return }
+        guard !newIDs.isEmpty else { setEnabled(false, jobs: []); return }
+        for newID in newIDs {
+            knownJobs.insert(newID)
+            outcomes[newID] = .pending
+        }
+    }
     func refresh(jobs: [TranscriptionJob], blocked: Bool) {
         self.blocked = blocked
         guard isEnabled else { return }

@@ -44,6 +44,7 @@ public enum StartupInventory {
     public static func recoveryReport(
         paths: ApplicationPaths,
         activeRecoveryDirectoryPaths: Set<String>,
+        completedAncestorDirectoryPaths: Set<String> = [],
         fileManager: FileManager = .default,
         systemTempRoot: URL? = nil
     ) -> RecoveryScanReport {
@@ -53,7 +54,9 @@ public enum StartupInventory {
                 fileManager: fileManager,
                 systemTempRoot: systemTempRoot
             ),
-            activeRecoveryDirectoryPaths: activeRecoveryDirectoryPaths
+            activeRecoveryDirectoryPaths: activeRecoveryDirectoryPaths.union(
+                completedAncestorDirectoryPaths
+            )
         )
     }
 
@@ -64,6 +67,12 @@ public enum StartupInventory {
         guard !activeRecoveryDirectoryPaths.isEmpty else {
             return report
         }
+        var normalizedExcluded = Set<String>()
+        for rawPath in activeRecoveryDirectoryPaths where !rawPath.isEmpty {
+            let url = URL(fileURLWithPath: rawPath, isDirectory: true).standardizedFileURL
+            normalizedExcluded.insert(url.path)
+            normalizedExcluded.insert(url.resolvingSymlinksInPath().path)
+        }
         return RecoveryScanReport(
             scannedAt: report.scannedAt,
             systemTempRoot: report.systemTempRoot,
@@ -72,11 +81,12 @@ public enum StartupInventory {
                 guard item.location == .tempRecovery else {
                     return true
                 }
-                let path = URL(
+                let url = URL(
                     fileURLWithPath: item.directoryPath,
                     isDirectory: true
-                ).standardizedFileURL.path
-                return !activeRecoveryDirectoryPaths.contains(path)
+                ).standardizedFileURL
+                return !normalizedExcluded.contains(url.path)
+                    && !normalizedExcluded.contains(url.resolvingSymlinksInPath().path)
             },
             ignoredNonUUIDDirectoryCount:
                 report.ignoredNonUUIDDirectoryCount

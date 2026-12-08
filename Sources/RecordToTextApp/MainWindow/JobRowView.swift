@@ -394,11 +394,13 @@ struct JobRowView: View {
             }
 
             if localQwenResumeIsAvailable {
-                Button("從已完成 Qwen chunk 續跑") {
+                let resumeStatus = viewModel.localResumeStatus(job.id)
+                Button(resumeStatus ?? "從已完成 Qwen chunk 續跑") {
                     viewModel.resumeLocalQwenJobFromCheckpoint(job.id)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .disabled(resumeStatus != nil || viewModel.isRecoveryDirectoryInUse(for: job))
             }
 
             Button("在 Finder 顯示復原資料") {
@@ -412,6 +414,7 @@ struct JobRowView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
+            .disabled(viewModel.isRecoveryDirectoryInUse(for: job))
         }
     }
 
@@ -611,13 +614,15 @@ struct JobRowView: View {
             .controlSize(.small)
             .disabled(resendStatus != nil)
         } else if localQwenResumeIsAvailable {
+            let resumeStatus = viewModel.localResumeStatus(job.id)
             Button {
                 viewModel.resumeLocalQwenJobFromCheckpoint(job.id)
             } label: {
-                Label("從檢查點續跑", systemImage: "arrow.clockwise")
+                Label(resumeStatus ?? "從檢查點續跑", systemImage: "arrow.clockwise")
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
+            .disabled(resumeStatus != nil || viewModel.isRecoveryDirectoryInUse(for: job))
         } else {
             Button {
                 viewModel.retryJob(job.id)

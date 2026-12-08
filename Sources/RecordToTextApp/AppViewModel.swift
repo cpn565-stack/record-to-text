@@ -149,6 +149,10 @@ final class AppViewModel: ObservableObject {
     private let recentJobsRepository: JSONRepository<RecentJobCollection>
     private let jobLedgerRepository: JSONRepository<JobLedgerCollection>
     private let credentialStore: any GoogleAIStudioCredentialStoring
+    private let credentialIOQueue = DispatchQueue(
+        label: "record-to-text.credential-io",
+        qos: .userInitiated
+    )
     private let saveSettingsValue: (AppSettings) throws -> Void
     private let jobLedgerSaveOverride: ((JobLedgerCollection) throws -> Void)?
     static let modelDownloadHardTimeout: TimeInterval = 7_200
@@ -190,6 +194,8 @@ final class AppViewModel: ObservableObject {
             || (!continuationInFlight.isEmpty && jobs.contains { $0.networkRecovery != nil })
     }
     var queuePausedForRecovery: Bool { !continuationInFlight.isEmpty || jobs.contains(where: \.isCloudRecoveryPaused) }
+    private var settingsPersistenceLoadBlocked = false
+    private var glossaryPersistenceLoadBlocked = false
     private var legacySettingsCredentialMigrationPending = false
     private var legacyLedgerCredentialMigrationPending = false
     private var credentialStoreSynchronizedForLegacyMigration = false
@@ -243,7 +249,26 @@ final class AppViewModel: ObservableObject {
             )
         } catch {
             loadedSettings = AppSettings.defaultValue(fileManager: fileManager)
-            startupMessages.append("設定檔無法讀取，已改用預設值：\(error.localizedDescription)")
+            if error is DecodingError, fileManager.fileExists(atPath: paths.settings.path) {
+                if let backup = LenientCollectionLoader.quarantine(
+                    url: paths.settings,
+                    fileManager: fileManager
+                ) {
+                    startupMessages.append(
+                        "設定檔無法解析，已改用預設值（原檔已備份為 \(backup)）：\(error.localizedDescription)"
+                    )
+                } else {
+                    settingsPersistenceLoadBlocked = true
+                    startupMessages.append(
+                        "設定檔無法解析且無法備份原檔；已保留原檔並停用設定寫入：\(error.localizedDescription)"
+                    )
+                }
+            } else {
+                settingsPersistenceLoadBlocked = true
+                startupMessages.append(
+                    "設定檔無法讀取；已保留原檔並停用設定寫入：\(error.localizedDescription)"
+                )
+            }
         }
 
         let loadedGlossaries: GlossaryCollection
@@ -251,7 +276,26 @@ final class AppViewModel: ObservableObject {
             loadedGlossaries = try glossaryRepository.load(default: GlossaryCollection())
         } catch {
             loadedGlossaries = GlossaryCollection()
-            startupMessages.append("詞庫無法讀取：\(error.localizedDescription)")
+            if error is DecodingError, fileManager.fileExists(atPath: paths.glossaries.path) {
+                if let backup = LenientCollectionLoader.quarantine(
+                    url: paths.glossaries,
+                    fileManager: fileManager
+                ) {
+                    startupMessages.append(
+                        "詞庫無法解析，已改用空白清單（原檔已備份為 \(backup)）：\(error.localizedDescription)"
+                    )
+                } else {
+                    glossaryPersistenceLoadBlocked = true
+                    startupMessages.append(
+                        "詞庫無法解析且無法備份原檔；已保留原檔並停用詞庫寫入：\(error.localizedDescription)"
+                    )
+                }
+            } else {
+                glossaryPersistenceLoadBlocked = true
+                startupMessages.append(
+                    "詞庫無法讀取；已保留原檔並停用詞庫寫入：\(error.localizedDescription)"
+                )
+            }
         }
 
         let recoveredJournal: PersistenceSnapshot?
@@ -267,22 +311,32 @@ final class AppViewModel: ObservableObject {
             jobPersistenceError = message
             startupMessages.append(message)
         }
-        let recentJobsOutcome = LenientCollectionLoader.loadRecentJobs(
-            at: paths.recentJobs,
-            fileManager: fileManager
-        )
-        let loadedRecentJobs = recoveredJournal.map { RecentJobCollection(jobs: $0.recentJobs) } ?? recentJobsOutcome.value
-        if let message = recentJobsOutcome.diagnosticMessage {
-            startupMessages.append(message)
-        }
+        let loadedRecentJobs: RecentJobCollection
+        var loadedLedger: JobLedgerCollection
+        if let recoveredJournal {
+            loadedRecentJobs = RecentJobCollection(jobs: recoveredJournal.recentJobs)
+            loadedLedger = JobLedgerCollection(jobs: recoveredJournal.jobs)
+        } else if !jobPersistenceLoadBlocked {
+            let recentJobsOutcome = LenientCollectionLoader.loadRecentJobs(
+                at: paths.recentJobs,
+                fileManager: fileManager
+            )
+            loadedRecentJobs = recentJobsOutcome.value
+            if let message = recentJobsOutcome.diagnosticMessage {
+                startupMessages.append(message)
+            }
 
-        let ledgerOutcome = LenientCollectionLoader.loadJobLedger(
-            at: paths.jobLedger,
-            fileManager: fileManager
-        )
-        var loadedLedger = recoveredJournal.map { JobLedgerCollection(jobs: $0.jobs) } ?? ledgerOutcome.value
-        if let message = ledgerOutcome.diagnosticMessage {
-            startupMessages.append(message)
+            let ledgerOutcome = LenientCollectionLoader.loadJobLedger(
+                at: paths.jobLedger,
+                fileManager: fileManager
+            )
+            loadedLedger = ledgerOutcome.value
+            if let message = ledgerOutcome.diagnosticMessage {
+                startupMessages.append(message)
+            }
+        } else {
+            loadedRecentJobs = RecentJobCollection()
+            loadedLedger = JobLedgerCollection()
         }
 
         let legacySettingsAPIKey = Self.normalizedAPIKey(
@@ -295,8 +349,11 @@ final class AppViewModel: ObservableObject {
         let hasLegacyLedgerCredential = legacyLedgerAPIKey != nil
         loadedSettings.googleAIStudioAPIKey = legacySettingsAPIKey ?? legacyLedgerAPIKey
 
+        let jobsBeforePublicationRecovery = loadedLedger.jobs
+        var didRecoverPublishedJobs = false
         do {
             loadedLedger.jobs = try OutputPublicationStore(paths: paths).recoverKnownJobs(loadedLedger.jobs)
+            didRecoverPublishedJobs = loadedLedger.jobs != jobsBeforePublicationRecovery
         } catch {
             startupMessages.append("輸出發布紀錄核對失敗，已保留原檔：\(error.localizedDescription)")
         }
@@ -350,14 +407,22 @@ final class AppViewModel: ObservableObject {
                     recoveryDirectory: fileManager.fileExists(atPath: directory.path) ? directory.path : nil)
             }
             if interruptedJob.snapshot.backendType == .localQwen {
-                let directory = paths.tempRecovery.appendingPathComponent(
-                    interruptedJob.id.uuidString,
-                    isDirectory: true
-                )
-                if LocalChunkCheckpoint.containsUsableCheckpoint(
-                    in: directory,
-                    fileManager: fileManager
-                ) {
+                let candidateDirectories: [URL] = [
+                    Self.managedTempRecoveryDirectory(
+                        at: interruptedJob.resumeFromRecoveryDirectory,
+                        paths: paths
+                    ),
+                    paths.tempRecovery.appendingPathComponent(
+                        interruptedJob.id.uuidString,
+                        isDirectory: true
+                    )
+                ].compactMap { $0 }
+                if let directory = candidateDirectories.first(where: {
+                    LocalChunkCheckpoint.containsUsableCheckpoint(
+                        in: $0,
+                        fileManager: fileManager
+                    )
+                }) {
                     loadedLedger.jobs[index].failure = JobFailure(
                         stage: .interrupted,
                         userMessage: "App 上次結束時 Qwen 工作尚未完成；已找到可驗證的 chunk checkpoint。",
@@ -395,7 +460,7 @@ final class AppViewModel: ObservableObject {
             )
         }
 
-        if didInterruptJobs {
+        if didInterruptJobs || didRecoverPublishedJobs {
             persistJobs()
         }
         beginCredentialLoading(legacyAPIKey: legacySettingsAPIKey ?? legacyLedgerAPIKey)
@@ -410,25 +475,35 @@ final class AppViewModel: ObservableObject {
         }
     }
 
-    /// A dedicated queue keeps blocking Keychain calls off both the main actor
-    /// and Swift's cooperative executor. Only one startup read may be in flight.
-    private func beginCredentialLoading(legacyAPIKey: String?) {
+    private func performCredentialIO<T: Sendable>(
+        _ operation: @escaping @Sendable (any GoogleAIStudioCredentialStoring) throws -> T
+    ) async -> Result<T, Error> {
         let store = credentialStore
-        credentialLoadingTask = Task { [weak self] in
-            let outcome: Result<String?, Error> = await withCheckedContinuation { continuation in
-                DispatchQueue(label: "record-to-text.credential-startup", qos: .userInitiated).async {
-                    let result = Result<String?, Error> {
-                        let stored = try store.loadAPIKey()
-                        let resolved = stored ?? legacyAPIKey
-                        if stored == nil, resolved != nil {
-                            try store.saveAPIKey(resolved)
-                        }
-                        return resolved
-                    }
-                    continuation.resume(returning: result)
+        let queue = credentialIOQueue
+        return await withCheckedContinuation { continuation in
+            queue.async {
+                let result = Result<T, Error> {
+                    try operation(store)
                 }
+                continuation.resume(returning: result)
             }
-            guard let self, !Task.isCancelled else { return }
+        }
+    }
+
+    /// A dedicated serial queue keeps blocking Keychain calls off both the main
+    /// actor and Swift's cooperative executor while serializing all store access.
+    private func beginCredentialLoading(legacyAPIKey: String?) {
+        credentialLoadingTask = Task { [weak self] in
+            guard let self else { return }
+            let outcome: Result<String?, Error> = await self.performCredentialIO { store in
+                let stored = try store.loadAPIKey()
+                let resolved = stored ?? legacyAPIKey
+                if stored == nil, resolved != nil {
+                    try store.saveAPIKey(resolved)
+                }
+                return resolved
+            }
+            guard !Task.isCancelled else { return }
             self.isGoogleAIStudioCredentialLoading = false
             switch outcome {
             case let .success(key):
@@ -437,10 +512,13 @@ final class AppViewModel: ObservableObject {
                 self.googleAIStudioCredentialStorageState = key == nil ? .absent : .stored
                 self.credentialStoreSynchronizedForLegacyMigration =
                     self.hasPendingGoogleAIStudioCredentialMigration
-                self.persistSettings()
-                self.persistJobs()
+                if self.legacySettingsCredentialMigrationPending {
+                    self.persistSettings()
+                }
+                if self.legacyLedgerCredentialMigrationPending {
+                    self.persistJobs()
+                }
             case let .failure(error):
-                self.persistJobs()
                 self.googleAIStudioCredentialStorageState =
                     self.settings.googleAIStudioAPIKey == nil ? .unavailable : .memoryOnly
                 let message = "Google AI Studio API Key 無法從 Keychain 載入：\(error.localizedDescription)。可在設定中重試；其他功能仍可使用。"
@@ -691,10 +769,7 @@ final class AppViewModel: ObservableObject {
             reusableEngine?.releaseIdleResources()
         }
         if (keyPath as AnyKeyPath) == (\AppSettings.recentJobLimit as AnyKeyPath) {
-            let cap = max(0, settings.recentJobLimit)
-            if recentJobs.count > cap {
-                recentJobs = Array(recentJobs.prefix(cap))
-            }
+            pruneHistoryIfNeeded()
             persistJobs()
         }
         scheduleSettingsPersist()
@@ -778,8 +853,11 @@ final class AppViewModel: ObservableObject {
             return await clearGoogleAIStudioAPIKey()
         }
 
-        do {
-            try credentialStore.saveAPIKey(normalized)
+        let saveOutcome = await performCredentialIO { store in
+            try store.saveAPIKey(normalized)
+        }
+        switch saveOutcome {
+        case .success:
             var updated = settings
             updated.googleAIStudioAPIKey = normalized
             settings = updated
@@ -795,7 +873,7 @@ final class AppViewModel: ObservableObject {
             let settingsSaved = persistSettings()
             let ledgerSaved = await finishLegacyLedgerMigration()
             return settingsSaved && ledgerSaved
-        } catch {
+        case let .failure(error):
             credentialStoreSynchronizedForLegacyMigration = false
             var updated = settings
             updated.googleAIStudioAPIKey = normalized
@@ -821,9 +899,9 @@ final class AppViewModel: ObservableObject {
             || legacyLedgerCredentialMigrationPending
 
         if hasPendingLegacyCredential,
-           !ensureLegacyCredentialStoreIsSynchronized(
+           !(await ensureLegacyCredentialStoreIsSynchronizedAsync(
                credential: previousAPIKey
-           )
+           ))
         {
             alert = UserFacingAlert(
                 title: "無法清除 API Key",
@@ -853,18 +931,23 @@ final class AppViewModel: ObservableObject {
             return false
         }
 
-        do {
-            try credentialStore.saveAPIKey(nil)
+        let deleteOutcome = await performCredentialIO { store in
+            try store.saveAPIKey(nil)
+        }
+        switch deleteOutcome {
+        case .success:
             googleAIStudioCredentialStorageState = .absent
             credentialStoreSynchronizedForLegacyMigration = false
             return true
-        } catch {
+        case let .failure(error):
             let restorationSucceeded: Bool
             if let previousAPIKey {
-                do {
-                    try credentialStore.saveAPIKey(previousAPIKey)
+                let restoreOutcome = await performCredentialIO { store in
+                    try store.saveAPIKey(previousAPIKey)
+                }
+                if case .success = restoreOutcome {
                     restorationSucceeded = true
-                } catch {
+                } else {
                     restorationSucceeded = false
                 }
             } else {
@@ -1148,11 +1231,7 @@ final class AppViewModel: ObservableObject {
         jobs.removeAll(where: { removedLiveIDs.contains($0.id) })
         recentJobs.removeAll(where: { removedRecentIDs.contains($0.id) })
 
-        if !jobs.contains(where: \.isCloudRecoveryPaused),
-           continuationInFlight.isEmpty,
-           !hasQueuedJobs,
-           activeJobID == nil
-        {
+        if activeJobID == nil && queueTask == nil {
             manualDrainRequested = false
         }
 
@@ -1552,10 +1631,11 @@ final class AppViewModel: ObservableObject {
                 return
             }
 
+            let latestJob = jobs[index]
             let splitJobs = slices.map { slice in
                 var splitJob = TranscriptionJob(
-                    sourcePath: job.sourcePath,
-                    snapshot: job.snapshot,
+                    sourcePath: latestJob.sourcePath,
+                    snapshot: latestJob.snapshot,
                     sourceSlice: slice
                 )
                 splitJob.logLines.append(
@@ -1563,7 +1643,9 @@ final class AppViewModel: ObservableObject {
                 )
                 return splitJob
             }
+            queueSleep.replaceWork(id, with: splitJobs.map(\.id))
             jobs.replaceSubrange(index...index, with: splitJobs)
+            splittingJobIDs.remove(id)
             persistJobs()
             if autoStart {
                 // Toolbar/action-bar variant starts the first slice immediately
@@ -1735,6 +1817,16 @@ final class AppViewModel: ObservableObject {
     }
 
     func startQueuedJobs() {
+        guard continuationInFlight.isEmpty else {
+            return
+        }
+        if jobs.contains(where: \.isCloudRecoveryPaused), nextRunnableJobID == nil {
+            alert = UserFacingAlert(
+                title: "請先處理暫停中的雲端工作",
+                message: "目前有雲端工作因連線或服務限流暫停中。請先對該工作點「重送未完成片段」或「取消」，佇列中的其他待轉工作即可開始執行。"
+            )
+            return
+        }
         queuePausedForEnvironment = false
         manualDrainRequested = true
         scheduleQueueIfNeeded()
@@ -1997,11 +2089,77 @@ final class AppViewModel: ObservableObject {
         persistJobs()
     }
 
-    func resumeLocalQwenJobFromCheckpoint(_ id: UUID) {
+    private func normalizedDirectoryPaths(_ rawPath: String?) -> Set<String> {
+        guard let rawPath, !rawPath.isEmpty else { return [] }
+        let url = URL(fileURLWithPath: rawPath, isDirectory: true).standardizedFileURL
+        return [url.path, url.resolvingSymlinksInPath().path]
+    }
+
+    func isRecoveryDirectoryInUse(for job: TranscriptionJob) -> Bool {
+        if continuationInFlight.contains(job.id) {
+            return true
+        }
+        let candidatePaths = normalizedDirectoryPaths(job.failure?.recoveryDirectory)
+        return jobs.contains { other in
+            guard !other.stage.isTerminal else { return false }
+            if other.id == job.id {
+                return true
+            }
+            guard !candidatePaths.isEmpty else { return false }
+            let otherResumePaths = normalizedDirectoryPaths(other.resumeFromRecoveryDirectory)
+            return !candidatePaths.isDisjoint(with: otherResumePaths)
+        }
+    }
+
+    private func activeProtectedRecoveryScope() -> ProtectedRecoveryScope {
+        let activeJobs = jobs.filter {
+            !$0.stage.isTerminal || continuationInFlight.contains($0.id)
+        }
+        return protectedRecoveryScope(for: activeJobs)
+    }
+
+    func localResumeStatus(_ requestedID: UUID) -> String? {
+        var id = requestedID
+        var visited = Set<UUID>()
+        while let parent = jobs.first(where: { $0.id == id }), visited.insert(id).inserted {
+            if parent.continuationCompleted == true { return "續跑已完成" }
+            guard let childID = parent.continuationJobID else { return nil }
+            guard let child = jobs.first(where: { $0.id == childID }) else { return nil }
+            if child.stage == .queued { return "已排入續跑" }
+            if !child.stage.isTerminal { return "正在續跑…" }
+            if child.stage == .completed && child.resolvedOutputCompleteness == .complete {
+                return "續跑已完成"
+            }
+            id = childID
+        }
+        return nil
+    }
+
+    func resumeLocalQwenJobFromCheckpoint(_ requestedID: UUID) {
+        guard localResumeStatus(requestedID) == nil else {
+            return
+        }
+        var id = requestedID
+        var visited = Set<UUID>()
+        while let parent = jobs.first(where: { $0.id == id }),
+              let childID = parent.continuationJobID,
+              let child = jobs.first(where: { $0.id == childID })
+        {
+            guard visited.insert(id).inserted else { return }
+            if !child.stage.isTerminal
+                || (child.stage == .completed && child.resolvedOutputCompleteness == .complete)
+            {
+                return
+            }
+            id = childID
+        }
         guard let index = jobs.firstIndex(where: { $0.id == id }) else {
             return
         }
         let oldJob = jobs[index]
+        guard !isRecoveryDirectoryInUse(for: oldJob) else {
+            return
+        }
         guard canResumeLocalQwenJob(oldJob),
               let recoveryDirectory = oldJob.failure?.recoveryDirectory
         else {
@@ -2025,9 +2183,12 @@ final class AppViewModel: ObservableObject {
             sourceSlice: oldJob.sourceSlice,
             resumeFromRecoveryDirectory: recoveryDirectory
         )
+        resumed.continuationParentJobID = oldJob.id
         resumed.logLines.append(
             "從本機 Qwen chunk checkpoint 續跑；相容的已完成 chunk 不會重新推論。"
         )
+        jobs[index].continuationJobID = resumed.id
+        jobs[index].continuationCompleted = false
         jobs.insert(resumed, at: min(index + 1, jobs.count))
         persistJobs()
         manualDrainRequested = true
@@ -2094,13 +2255,25 @@ final class AppViewModel: ObservableObject {
         guard let path = job.failure?.recoveryDirectory else {
             return
         }
+        if isRecoveryDirectoryInUse(for: job) {
+            alert = UserFacingAlert(
+                title: "復原資料使用中",
+                message: "目前有佇列中或進行中的續跑工作正在使用此復原目錄，請等待完成或先取消續跑後再刪除。"
+            )
+            return
+        }
         let root = paths.tempRecovery.standardizedFileURL.resolvingSymlinksInPath()
         let target = URL(fileURLWithPath: path, isDirectory: true)
             .standardizedFileURL
             .resolvingSymlinksInPath()
+        let inheritedManagedDirectory = Self.managedTempRecoveryDirectory(
+            at: job.resumeFromRecoveryDirectory,
+            paths: paths
+        )
         guard
             target.deletingLastPathComponent().path == root.path,
             target.lastPathComponent == job.id.uuidString
+                || inheritedManagedDirectory?.path == target.path
         else {
             alert = UserFacingAlert(
                 title: "拒絕刪除",
@@ -2271,6 +2444,13 @@ final class AppViewModel: ObservableObject {
             return
         }
         recoveryItemPendingDeletion = nil
+        if Self.isRecoveryItemProtected(item, scope: activeProtectedRecoveryScope()) {
+            alert = UserFacingAlert(
+                title: "復原資料使用中",
+                message: "此復原目錄目前正由佇列中或進行中的工作引用，無法刪除。"
+            )
+            return
+        }
         do {
             try RecoveryScanner.deleteItem(
                 item,
@@ -2315,10 +2495,20 @@ final class AppViewModel: ObservableObject {
 
     func confirmBulkCleanupNonRecoverable() {
         isBulkCleanupConfirmationPresented = false
-        let targets = recoveryScanReport?.items.filter {
+        let candidates = recoveryScanReport?.items.filter {
             $0.kind == .orphaned || $0.kind == .damaged
         } ?? []
+        guard !candidates.isEmpty else {
+            return
+        }
+        let protectedScope = activeProtectedRecoveryScope()
+        let targets = candidates.filter { !Self.isRecoveryItemProtected($0, scope: protectedScope) }
+        let skippedProtectedCount = candidates.count - targets.count
         guard !targets.isEmpty else {
+            alert = UserFacingAlert(
+                title: "復原資料使用中",
+                message: "所有選取目錄目前皆正由佇列中或進行中的工作引用，無法刪除。"
+            )
             return
         }
         do {
@@ -2329,10 +2519,17 @@ final class AppViewModel: ObservableObject {
                 systemTempRoot: systemTempRoot
             )
             runRecoveryScan(presentIfNonEmpty: false)
-            if !result.failures.isEmpty {
+            if !result.failures.isEmpty || skippedProtectedCount > 0 {
+                var detailParts = ["已刪除 \(result.deleted) 項"]
+                if skippedProtectedCount > 0 {
+                    detailParts.append("略過使用中 \(skippedProtectedCount) 項")
+                }
+                if !result.failures.isEmpty {
+                    detailParts.append("失敗 \(result.failures.count) 項")
+                }
                 alert = UserFacingAlert(
                     title: "部分項目未能刪除",
-                    message: "已刪除 \(result.deleted) 項；失敗 \(result.failures.count) 項。請重新掃描後再試。"
+                    message: detailParts.joined(separator: "；") + "。"
                 )
             }
         } catch {
@@ -2382,6 +2579,26 @@ final class AppViewModel: ObservableObject {
                 ).standardizedFileURL.path
             }
         )
+        let completedAncestorDirectoryPaths: Set<String>
+        if presentIfNonEmpty {
+            var completedPaths = Set<String>()
+            for job in jobs where job.continuationCompleted == true {
+                let defaultDir = paths.tempRecovery.appendingPathComponent(
+                    job.id.uuidString,
+                    isDirectory: true
+                ).standardizedFileURL
+                completedPaths.insert(defaultDir.path)
+                completedPaths.insert(defaultDir.resolvingSymlinksInPath().path)
+                if let explicitDir = job.failure?.recoveryDirectory, !explicitDir.isEmpty {
+                    let url = URL(fileURLWithPath: explicitDir, isDirectory: true).standardizedFileURL
+                    completedPaths.insert(url.path)
+                    completedPaths.insert(url.resolvingSymlinksInPath().path)
+                }
+            }
+            completedAncestorDirectoryPaths = completedPaths
+        } else {
+            completedAncestorDirectoryPaths = []
+        }
         let scanPaths = paths
         let scanSystemTemp = systemTempRoot
         recoveryScanTask?.cancel()
@@ -2394,6 +2611,8 @@ final class AppViewModel: ObservableObject {
                     paths: scanPaths,
                     activeRecoveryDirectoryPaths:
                         activeRecoveryDirectoryPaths,
+                    completedAncestorDirectoryPaths:
+                        completedAncestorDirectoryPaths,
                     fileManager: FileManager(),
                     systemTempRoot: scanSystemTemp
                 )
@@ -2543,9 +2762,13 @@ final class AppViewModel: ObservableObject {
     private var nextRunnableJobID: UUID? {
         guard continuationInFlight.isEmpty else { return nil }
         if queuePausedForRecovery {
-            return jobs.first { $0.stage == .queued && authorizedContinuations.contains($0.id) }?.id
+            return jobs.first {
+                $0.stage == .queued
+                    && !splittingJobIDs.contains($0.id)
+                    && authorizedContinuations.contains($0.id)
+            }?.id
         }
-        return jobs.first { $0.stage == .queued }?.id
+        return jobs.first { $0.stage == .queued && !splittingJobIDs.contains($0.id) }?.id
     }
 
     private func drainQueue() async {
@@ -2777,16 +3000,96 @@ final class AppViewModel: ObservableObject {
                 }
 
                 let completedJob = jobs[index]
+                var ancestorDirectoriesToCleanup: [URL] = []
+                var ancestorSnapshots: [(id: UUID, previousFailure: JobFailure?, previousCompleted: Bool?)] = []
                 if completedJob.resolvedOutputCompleteness == .complete {
+                    let activeOtherScope = protectedRecoveryScope(
+                        for: jobs.filter { $0.id != id && !$0.stage.isTerminal }
+                    )
                     var childID = id
                     var visited = Set<UUID>()
-                    while let parent = jobs.firstIndex(where: { $0.cloudContinuationID == childID }),
-                          visited.insert(jobs[parent].id).inserted {
+                    var seenCleanupPaths = Set<String>()
+
+                    func scheduleCleanupIfSafe(_ candidate: URL?) {
+                        guard let candidate else { return }
+                        let normalized = candidate.standardizedFileURL.path
+                        let resolved = candidate.standardizedFileURL.resolvingSymlinksInPath().path
+                        guard !activeOtherScope.standardizedPaths.contains(normalized),
+                              !activeOtherScope.standardizedPaths.contains(resolved),
+                              seenCleanupPaths.insert(resolved).inserted
+                        else {
+                            return
+                        }
+                        ancestorDirectoriesToCleanup.append(candidate)
+                    }
+
+                    scheduleCleanupIfSafe(
+                        Self.managedTempRecoveryDirectory(
+                            at: completedJob.resumeFromRecoveryDirectory,
+                            paths: paths
+                        )
+                    )
+
+                    while let parent = jobs.firstIndex(where: {
+                        $0.cloudContinuationID == childID || $0.continuationJobID == childID
+                    }), visited.insert(jobs[parent].id).inserted {
+                        let parentID = jobs[parent].id
+                        let previousFailure = jobs[parent].failure
+                        let previousCompleted = jobs[parent].continuationCompleted
+                        ancestorSnapshots.append((parentID, previousFailure, previousCompleted))
                         jobs[parent].continuationCompleted = true
-                        childID = jobs[parent].id
+
+                        scheduleCleanupIfSafe(
+                            Self.managedTempRecoveryDirectory(
+                                at: previousFailure?.recoveryDirectory,
+                                paths: paths
+                            )
+                        )
+                        scheduleCleanupIfSafe(
+                            Self.managedTempRecoveryDirectory(
+                                at: paths.tempRecovery.appendingPathComponent(
+                                    parentID.uuidString,
+                                    isDirectory: true
+                                ).path,
+                                paths: paths
+                            )
+                        )
+
+                        if let failure = previousFailure,
+                           failure.recoveryDirectory != nil || failure.partialTranscriptPath != nil
+                        {
+                            jobs[parent].failure = JobFailure(
+                                stage: failure.stage,
+                                userMessage: failure.userMessage,
+                                technicalDetails: failure.technicalDetails,
+                                recoverable: false,
+                                recoveryDirectory: nil,
+                                partialTranscriptPath: nil
+                            )
+                        }
+                        childID = parentID
                     }
                 }
                 performCompletionActions(for: completedJob)
+                persistJobs()
+                do {
+                    try await flushJobPersistence()
+                    for directory in ancestorDirectoriesToCleanup {
+                        if fileManager.fileExists(atPath: directory.path) {
+                            try? fileManager.removeItem(at: directory)
+                        }
+                    }
+                    return true
+                } catch {
+                    for snapshot in ancestorSnapshots {
+                        if let parentIndex = jobs.firstIndex(where: { $0.id == snapshot.id }) {
+                            jobs[parentIndex].failure = snapshot.previousFailure
+                            jobs[parentIndex].continuationCompleted = snapshot.previousCompleted
+                        }
+                    }
+                    jobPersistenceError = error.localizedDescription
+                    return false
+                }
             }
         persistJobs()
         do { try await flushJobPersistence(); return true }
@@ -2869,7 +3172,8 @@ final class AppViewModel: ObservableObject {
                 stage: .cancelled,
                 paths: paths,
                 fileManager: fileManager,
-                technicalDetails: String(reflecting: error)
+                technicalDetails: String(reflecting: error),
+                preferredRecoveryDirectory: jobs[index].resumeFromRecoveryDirectory
             )
         } else {
             jobs[index].cloudDiagnostics = CloudJobDiagnostics.load(manifestURL:
@@ -2965,21 +3269,44 @@ final class AppViewModel: ObservableObject {
         )
     }
 
+    static func managedTempRecoveryDirectory(
+        at path: String?,
+        paths: ApplicationPaths
+    ) -> URL? {
+        guard let path, !path.isEmpty else { return nil }
+        let root = paths.tempRecovery.standardizedFileURL.resolvingSymlinksInPath()
+        let candidate = URL(fileURLWithPath: path, isDirectory: true)
+            .standardizedFileURL
+            .resolvingSymlinksInPath()
+        guard candidate.deletingLastPathComponent().path == root.path,
+              UUID(uuidString: candidate.lastPathComponent) != nil
+        else {
+            return nil
+        }
+        return candidate
+    }
+
     static func localChunkRecoveryFailure(
         jobID: UUID,
         stage: TranscriptionStage,
         paths: ApplicationPaths,
         fileManager: FileManager = .default,
-        technicalDetails: String
+        technicalDetails: String,
+        preferredRecoveryDirectory: String? = nil
     ) -> JobFailure? {
-        let directory = paths.tempRecovery.appendingPathComponent(
-            jobID.uuidString,
-            isDirectory: true
-        )
-        guard LocalChunkCheckpoint.containsUsableCheckpoint(
-            in: directory,
-            fileManager: fileManager
-        ) else {
+        let candidateDirectories: [URL] = [
+            managedTempRecoveryDirectory(at: preferredRecoveryDirectory, paths: paths),
+            paths.tempRecovery.appendingPathComponent(
+                jobID.uuidString,
+                isDirectory: true
+            )
+        ].compactMap { $0 }
+        guard let directory = candidateDirectories.first(where: {
+            LocalChunkCheckpoint.containsUsableCheckpoint(
+                in: $0,
+                fileManager: fileManager
+            )
+        }) else {
             return nil
         }
         return JobFailure(
@@ -3563,6 +3890,9 @@ final class AppViewModel: ObservableObject {
 
     @discardableResult
     private func persistSettings() -> Bool {
+        guard !settingsPersistenceLoadBlocked else {
+            return false
+        }
         if legacySettingsCredentialMigrationPending,
            !ensureLegacyCredentialStoreIsSynchronized()
         {
@@ -3583,6 +3913,9 @@ final class AppViewModel: ObservableObject {
     }
 
     private func persistGlossaries() {
+        guard !glossaryPersistenceLoadBlocked else {
+            return
+        }
         do {
             try glossaryRepository.save(glossaryCollection)
         } catch {
@@ -3728,6 +4061,35 @@ final class AppViewModel: ObservableObject {
         catch { jobPersistenceError = error.localizedDescription }
     }
 
+    private func ensureLegacyCredentialStoreIsSynchronizedAsync(
+        credential explicitCredential: String? = nil
+    ) async -> Bool {
+        guard !isGoogleAIStudioCredentialLoading else { return false }
+        if credentialStoreSynchronizedForLegacyMigration {
+            return true
+        }
+        let credential = explicitCredential ?? Self.normalizedAPIKey(
+            settings.googleAIStudioAPIKey
+        )
+        let outcome = await performCredentialIO { store in
+            try store.saveAPIKey(credential)
+        }
+        switch outcome {
+        case .success:
+            credentialStoreSynchronizedForLegacyMigration = true
+            googleAIStudioCredentialStorageState = credential == nil
+                ? .absent
+                : .stored
+            return true
+        case let .failure(error):
+            alert = UserFacingAlert(
+                title: "舊版 API Key 尚未遷移",
+                message: "Keychain 仍無法儲存 API Key，因此 App 沒有改寫含舊版憑證的 JSON，以避免遺失：\(error.localizedDescription)"
+            )
+            return false
+        }
+    }
+
     /// Before redacting the only legacy JSON copy, require a confirmed
     /// Keychain backup. If Keychain is unavailable, the old file remains
     /// byte-for-byte untouched so the next launch can retry without losing the
@@ -3743,7 +4105,10 @@ final class AppViewModel: ObservableObject {
             let credential = explicitCredential ?? Self.normalizedAPIKey(
                 settings.googleAIStudioAPIKey
             )
-            try credentialStore.saveAPIKey(credential)
+            let store = credentialStore
+            try credentialIOQueue.sync {
+                try store.saveAPIKey(credential)
+            }
             credentialStoreSynchronizedForLegacyMigration = true
             googleAIStudioCredentialStorageState = credential == nil
                 ? .absent
