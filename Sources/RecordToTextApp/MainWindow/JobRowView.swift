@@ -687,9 +687,67 @@ struct JobRowView: View {
         .accessibilityLabel("更多操作")
     }
 
+    private var cloudJobDiffersFromCurrentCloudSettings: Bool {
+        guard job.snapshot.backendType != .localQwen,
+              viewModel.settings.backendType != .localQwen
+        else {
+            return false
+        }
+        if job.snapshot.backendType != viewModel.settings.backendType {
+            return true
+        }
+        if job.snapshot.requestedModelID != viewModel.settings.selectedGeminiModelID {
+            return true
+        }
+        let jobThinking = GeminiGenerationConfig.resolvedThinkingLevel(
+            job.snapshot.geminiThinkingLevel,
+            modelID: job.snapshot.requestedModelID
+        )
+        if jobThinking != viewModel.settings.geminiThinkingLevel {
+            return true
+        }
+        if viewModel.settings.backendType == .vertexAI {
+            let jobProject = job.snapshot.vertexAIProjectID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let currentProject = viewModel.settings.vertexAIProjectID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if job.snapshot.vertexAILocation != viewModel.settings.vertexAILocation || jobProject != currentProject {
+                return true
+            }
+        }
+        return false
+    }
+
+    private var originalCloudEngineLabel: String {
+        "\(JobModelDisplayHelper.shortBackendName(job.snapshot.backendType)) · \(JobModelDisplayHelper.shortModelName(modelID: job.snapshot.requestedModelID, backend: job.snapshot.backendType))"
+    }
+
     private var terminalOverflowMenu: some View {
         Menu {
-            if job.snapshot.backendType == .localQwen && localQwenResumeIsAvailable {
+            if job.snapshot.backendType != .localQwen {
+                let resendStatus = viewModel.cloudResendStatus(job.id)
+                if cloudJobDiffersFromCurrentCloudSettings {
+                    let currentSummary = JobModelDisplayHelper.currentEngineWithThinkingSummary(viewModel.settings)
+                    Button {
+                        viewModel.resendCloudJob(job.id, routeMode: .currentSettings)
+                    } label: {
+                        Label("改用目前雲端設定續跑／重試（\(currentSummary)）", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    .disabled(resendStatus != nil)
+
+                    Button {
+                        viewModel.resendCloudJob(job.id, routeMode: .preserveOriginal)
+                    } label: {
+                        Label("用原工作設定重試（\(originalCloudEngineLabel)）", systemImage: "arrow.clockwise")
+                    }
+                    .disabled(resendStatus != nil)
+                } else {
+                    Button {
+                        viewModel.resendCloudJob(job.id, routeMode: .preserveOriginal)
+                    } label: {
+                        Label("用原工作設定重試", systemImage: "arrow.clockwise")
+                    }
+                    .disabled(resendStatus != nil)
+                }
+            } else if localQwenResumeIsAvailable {
                 Button {
                     viewModel.retryJob(job.id)
                 } label: {
@@ -769,8 +827,29 @@ struct JobRowView: View {
             }
         }
         if job.stage == .failed || job.stage == .cancelled || job.stage == .interrupted {
-            Button("用原工作設定重試") {
-                viewModel.retryJob(job.id)
+            if job.snapshot.backendType != .localQwen {
+                let resendStatus = viewModel.cloudResendStatus(job.id)
+                if cloudJobDiffersFromCurrentCloudSettings {
+                    let currentSummary = JobModelDisplayHelper.currentEngineWithThinkingSummary(viewModel.settings)
+                    Button("改用目前雲端設定續跑／重試（\(currentSummary)）") {
+                        viewModel.resendCloudJob(job.id, routeMode: .currentSettings)
+                    }
+                    .disabled(resendStatus != nil)
+
+                    Button("用原工作設定重試（\(originalCloudEngineLabel)）") {
+                        viewModel.resendCloudJob(job.id, routeMode: .preserveOriginal)
+                    }
+                    .disabled(resendStatus != nil)
+                } else {
+                    Button("用原工作設定重試") {
+                        viewModel.retryJob(job.id)
+                    }
+                    .disabled(resendStatus != nil)
+                }
+            } else {
+                Button("用原工作設定重試") {
+                    viewModel.retryJob(job.id)
+                }
             }
             if sourceIsAvailable {
                 Button("用目前設定建立新工作") {

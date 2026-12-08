@@ -147,7 +147,19 @@ enum JobModelDisplayHelper {
     }
 
     static func displayBackendAndModel(for job: TranscriptionJob) -> String {
-        "\(shortBackendName(job.snapshot.backendType)) · \(displayModelLabel(for: job))"
+        let model = displayModelLabel(for: job)
+        guard job.snapshot.backendType != .localQwen else {
+            return "\(shortBackendName(.localQwen)) · \(model)"
+        }
+        let effectiveBackends = CloudTranscriptionMetadataAggregator.uniqueEffectiveBackendTypes(
+            job.resolvedCloudSegmentMetadata,
+            defaultBackend: job.snapshot.backendType
+        )
+        let backendLabel = formatCloudBackendLabel(
+            requestedBackend: job.snapshot.backendType,
+            effectiveBackends: effectiveBackends
+        )
+        return "\(backendLabel) · \(model)"
     }
 
     static func displayBackendAndModel(for summary: RecentJobSummary) -> String {
@@ -155,29 +167,81 @@ enum JobModelDisplayHelper {
         guard let backend = summary.backendType else {
             return model
         }
-        return "\(shortBackendName(backend)) · \(model)"
+        guard backend != .localQwen else {
+            return "\(shortBackendName(.localQwen)) · \(model)"
+        }
+        let backendLabel = formatCloudBackendLabel(
+            requestedBackend: backend,
+            effectiveBackends: summary.effectiveBackendTypes ?? []
+        )
+        return "\(backendLabel) · \(model)"
     }
 
     static func fallbackTooltip(for job: TranscriptionJob) -> String? {
         guard job.snapshot.backendType != .localQwen else { return nil }
-        let effective = CloudTranscriptionMetadataAggregator.uniqueEffectiveModelIDs(
-            job.resolvedCloudSegmentMetadata
+        let metadata = job.resolvedCloudSegmentMetadata
+        let effectiveModels = CloudTranscriptionMetadataAggregator.uniqueEffectiveModelIDs(metadata)
+        let effectiveBackends = CloudTranscriptionMetadataAggregator.uniqueEffectiveBackendTypes(
+            metadata,
+            defaultBackend: job.snapshot.backendType
         )
-        guard !effective.isEmpty, effective != [job.snapshot.requestedModelID] else {
+        let modelSwitched = !effectiveModels.isEmpty && effectiveModels != [job.snapshot.requestedModelID]
+        let backendSwitched = !effectiveBackends.isEmpty && effectiveBackends != [job.snapshot.backendType]
+        guard modelSwitched || backendSwitched else {
             return nil
         }
-        return job.cloudModelSummary
+        if !backendSwitched {
+            return job.cloudModelSummary
+        }
+        let requestedBackendName = shortBackendName(job.snapshot.backendType)
+        let actualBackendsName = effectiveBackends.map(shortBackendName).joined(separator: "、")
+        if modelSwitched, let modelSummary = job.cloudModelSummary {
+            return "原定後端：\(requestedBackendName)；實際後端：\(actualBackendsName)（\(modelSummary)）"
+        }
+        return "原定後端：\(requestedBackendName)；實際後端：\(actualBackendsName)（模型：\(job.snapshot.requestedModelID)）"
     }
 
     static func fallbackTooltip(for summary: RecentJobSummary) -> String? {
-        guard summary.backendType != .localQwen,
-              let effective = summary.effectiveModelIDs,
-              !effective.isEmpty,
-              effective != [summary.modelID]
-        else {
+        guard let backend = summary.backendType, backend != .localQwen else { return nil }
+        let effectiveModels = summary.effectiveModelIDs ?? []
+        let effectiveBackends = summary.effectiveBackendTypes ?? []
+        let modelSwitched = !effectiveModels.isEmpty && effectiveModels != [summary.modelID]
+        let backendSwitched = !effectiveBackends.isEmpty && effectiveBackends != [backend]
+        guard modelSwitched || backendSwitched else {
             return nil
         }
-        return summary.cloudModelSummary
+        if !backendSwitched {
+            return summary.cloudModelSummary
+        }
+        let requestedBackendName = shortBackendName(backend)
+        let actualBackendsName = effectiveBackends.map(shortBackendName).joined(separator: "、")
+        if modelSwitched, let modelSummary = summary.cloudModelSummary {
+            return "原定後端：\(requestedBackendName)；實際後端：\(actualBackendsName)（\(modelSummary)）"
+        }
+        return "原定後端：\(requestedBackendName)；實際後端：\(actualBackendsName)（模型：\(summary.modelID)）"
+    }
+
+    private static func formatCloudBackendLabel(
+        requestedBackend: ASRBackendType,
+        effectiveBackends: [ASRBackendType]
+    ) -> String {
+        guard !effectiveBackends.isEmpty, effectiveBackends != [requestedBackend] else {
+            return shortBackendName(requestedBackend)
+        }
+        if requestedBackend == .vertexAI && effectiveBackends.contains(.googleAIStudio) {
+            return effectiveBackends == [.googleAIStudio]
+                ? "Vertex AI → AI Studio"
+                : "Vertex AI / AI Studio"
+        }
+        if effectiveBackends.contains(requestedBackend) {
+            let others = effectiveBackends
+                .filter { $0 != requestedBackend }
+                .map(shortBackendName)
+                .joined(separator: ", ")
+            return "\(shortBackendName(requestedBackend)) / \(others)"
+        }
+        let targets = effectiveBackends.map(shortBackendName).joined(separator: ", ")
+        return "\(shortBackendName(requestedBackend)) → \(targets)"
     }
 
     static func formattedDuration(startedAt: Date?, completedAt: Date?) -> String? {

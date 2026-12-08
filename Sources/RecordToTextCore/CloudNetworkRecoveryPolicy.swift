@@ -338,6 +338,13 @@ final class CloudModelAttempts: @unchecked Sendable {
             return quota
         }
     }
+    var totalGenerationSends: Int {
+        lock.withLock {
+            models.values.reduce(0) { partial, quota in
+                quota.stage == .generation ? partial + quota.count : partial
+            }
+        }
+    }
 }
 
 final class CloudRequestAttempts: @unchecked Sendable {

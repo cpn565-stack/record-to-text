@@ -131,7 +131,7 @@ struct ToolbarModelMenu: View {
     }
 
     private var modelMenuHelpText: String {
-        "切換新錄音與尚未開始工作的模型；執行中及檢查點續跑工作維持原設定"
+        "新加入與等待中的工作會套用最新選擇；雲端中斷工作切換引擎／模型後點重送亦可改用新設定續跑。"
     }
 }
 

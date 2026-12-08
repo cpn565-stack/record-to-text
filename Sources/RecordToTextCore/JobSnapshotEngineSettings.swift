@@ -31,6 +31,9 @@ public extension JobSnapshot {
             vertexAIModelID: settings.vertexAIModelID, vertexAIGCSBucket: settings.vertexAIGCSBucket,
             vertexAIIncludeSummary: settings.vertexAIIncludeSummary,
             geminiThinkingLevel: settings.geminiThinkingLevel,
+            geminiThinkingLevelsByModel: settings.geminiThinkingLevelsByModel.isEmpty
+                ? nil
+                : settings.geminiThinkingLevelsByModel,
             cloudFallbackPolicy: settings.cloudFallbackPolicy,
             vertexFastRateLimitFailover: settings.vertexFastRateLimitFailover,
             silenceAwareCloudSegmentation: settings.silenceAwareCloudSegmentation,
@@ -66,6 +69,9 @@ public extension JobSnapshot {
             vertexAIGCSBucket: settings.vertexAIGCSBucket,
             vertexAIIncludeSummary: settings.vertexAIIncludeSummary,
             geminiThinkingLevel: settings.geminiThinkingLevel,
+            geminiThinkingLevelsByModel: settings.geminiThinkingLevelsByModel.isEmpty
+                ? nil
+                : settings.geminiThinkingLevelsByModel,
             cloudFallbackPolicy: settings.cloudFallbackPolicy,
             vertexFastRateLimitFailover: settings.vertexFastRateLimitFailover,
             silenceAwareCloudSegmentation: silenceAwareCloudSegmentation,

@@ -665,6 +665,7 @@ public struct JobSnapshot: Codable, Equatable, Sendable {
         case vertexAIGCSBucket
         case vertexAIIncludeSummary
         case geminiThinkingLevel
+        case geminiThinkingLevelsByModel
         case cloudFallbackPolicy
         case vertexFastRateLimitFailover
         case silenceAwareCloudSegmentation
@@ -703,6 +704,7 @@ public struct JobSnapshot: Codable, Equatable, Sendable {
     public let vertexAIGCSBucket: String?
     public let vertexAIIncludeSummary: Bool
     public let geminiThinkingLevel: GeminiThinkingLevel
+    public var geminiThinkingLevelsByModel: [String: GeminiThinkingLevel]?
     public let cloudFallbackPolicy: CloudFallbackPolicy
     public let vertexFastRateLimitFailover: Bool
     public let silenceAwareCloudSegmentation: Bool
@@ -731,6 +733,7 @@ public struct JobSnapshot: Codable, Equatable, Sendable {
         vertexAIGCSBucket: String? = nil,
         vertexAIIncludeSummary: Bool = false,
         geminiThinkingLevel: GeminiThinkingLevel = .high,
+        geminiThinkingLevelsByModel: [String: GeminiThinkingLevel]? = nil,
         cloudFallbackPolicy: CloudFallbackPolicy = .disabled,
         vertexFastRateLimitFailover: Bool = true,
         silenceAwareCloudSegmentation: Bool = true,
@@ -764,6 +767,9 @@ public struct JobSnapshot: Codable, Equatable, Sendable {
         self.vertexAIGCSBucket = vertexAIGCSBucket
         self.vertexAIIncludeSummary = vertexAIIncludeSummary
         self.geminiThinkingLevel = geminiThinkingLevel
+        self.geminiThinkingLevelsByModel = geminiThinkingLevelsByModel?.isEmpty == true
+            ? nil
+            : geminiThinkingLevelsByModel
         self.cloudFallbackPolicy = cloudFallbackPolicy
         self.vertexFastRateLimitFailover = vertexFastRateLimitFailover
         self.silenceAwareCloudSegmentation = silenceAwareCloudSegmentation
@@ -812,6 +818,13 @@ public struct JobSnapshot: Codable, Equatable, Sendable {
             GeminiThinkingLevel.self,
             forKey: .geminiThinkingLevel
         ) ?? .high
+        let decodedThinkingByModel = try container.decodeIfPresent(
+            [String: GeminiThinkingLevel].self,
+            forKey: .geminiThinkingLevelsByModel
+        )
+        geminiThinkingLevelsByModel = decodedThinkingByModel?.isEmpty == true
+            ? nil
+            : decodedThinkingByModel
         cloudFallbackPolicy = try container.decodeIfPresent(
             CloudFallbackPolicy.self,
             forKey: .cloudFallbackPolicy
@@ -857,6 +870,9 @@ public struct JobSnapshot: Codable, Equatable, Sendable {
         try container.encodeIfPresent(vertexAIGCSBucket, forKey: .vertexAIGCSBucket)
         try container.encode(vertexAIIncludeSummary, forKey: .vertexAIIncludeSummary)
         try container.encode(geminiThinkingLevel, forKey: .geminiThinkingLevel)
+        if let geminiThinkingLevelsByModel, !geminiThinkingLevelsByModel.isEmpty {
+            try container.encode(geminiThinkingLevelsByModel, forKey: .geminiThinkingLevelsByModel)
+        }
         try container.encode(cloudFallbackPolicy, forKey: .cloudFallbackPolicy)
         try container.encode(vertexFastRateLimitFailover, forKey: .vertexFastRateLimitFailover)
         try container.encode(
@@ -895,10 +911,24 @@ public struct JobSnapshot: Codable, Equatable, Sendable {
             vertexAIGCSBucket: vertexAIGCSBucket,
             vertexAIIncludeSummary: vertexAIIncludeSummary,
             geminiThinkingLevel: geminiThinkingLevel,
+            geminiThinkingLevelsByModel: geminiThinkingLevelsByModel,
             cloudFallbackPolicy: cloudFallbackPolicy,
             vertexFastRateLimitFailover: vertexFastRateLimitFailover,
             silenceAwareCloudSegmentation: silenceAwareCloudSegmentation,
             localSilenceAwareSegmentation: localSilenceAwareSegmentation
+        )
+    }
+
+    public func effectiveThinkingLevel(forModelID targetModelID: String) -> GeminiThinkingLevel {
+        if targetModelID == requestedModelID {
+            return GeminiGenerationConfig.resolvedThinkingLevel(geminiThinkingLevel, modelID: targetModelID)
+        }
+        if let explicitPerModel = geminiThinkingLevelsByModel?[targetModelID] {
+            return GeminiGenerationConfig.resolvedThinkingLevel(explicitPerModel, modelID: targetModelID)
+        }
+        return GeminiGenerationConfig.resolvedThinkingLevel(
+            GeminiGenerationConfig.defaultThinkingLevel(modelID: targetModelID),
+            modelID: targetModelID
         )
     }
 }
@@ -1148,6 +1178,7 @@ public struct RecentJobSummary: Codable, Equatable, Identifiable, Sendable {
     public let glossaryName: String?
     public let backendType: ASRBackendType?
     public let effectiveModelIDs: [String]?
+    public let effectiveBackendTypes: [ASRBackendType]?
     public let cloudUsage: CloudUsageMetadata?
     public let cloudEstimatedCostUSD: Double?
     public let cloudRetryCount: Int?
@@ -1172,6 +1203,7 @@ public struct RecentJobSummary: Codable, Equatable, Identifiable, Sendable {
         glossaryName: String?,
         backendType: ASRBackendType? = nil,
         effectiveModelIDs: [String]? = nil,
+        effectiveBackendTypes: [ASRBackendType]? = nil,
         cloudUsage: CloudUsageMetadata? = nil,
         cloudEstimatedCostUSD: Double? = nil,
         cloudRetryCount: Int? = nil,
@@ -1191,6 +1223,7 @@ public struct RecentJobSummary: Codable, Equatable, Identifiable, Sendable {
         self.glossaryName = glossaryName
         self.backendType = backendType
         self.effectiveModelIDs = effectiveModelIDs
+        self.effectiveBackendTypes = effectiveBackendTypes
         self.cloudUsage = cloudUsage
         self.cloudEstimatedCostUSD = cloudEstimatedCostUSD
         self.cloudRetryCount = cloudRetryCount
@@ -1203,6 +1236,15 @@ public struct RecentJobSummary: Codable, Equatable, Identifiable, Sendable {
     public init(job: TranscriptionJob) {
         let cloudMetadata = job.resolvedCloudSegmentMetadata
         let completeness = job.resolvedOutputCompleteness
+        let uniqueModels = cloudMetadata.isEmpty
+            ? []
+            : CloudTranscriptionMetadataAggregator.uniqueEffectiveModelIDs(cloudMetadata)
+        let uniqueBackends = cloudMetadata.isEmpty
+            ? []
+            : CloudTranscriptionMetadataAggregator.uniqueEffectiveBackendTypes(
+                cloudMetadata,
+                defaultBackend: job.snapshot.backendType
+            )
         self.init(
             id: job.id,
             sourcePath: job.sourcePath,
@@ -1214,10 +1256,8 @@ public struct RecentJobSummary: Codable, Equatable, Identifiable, Sendable {
             modelID: job.snapshot.requestedModelID,
             glossaryName: job.snapshot.glossaryName,
             backendType: job.snapshot.backendType,
-            effectiveModelIDs: cloudMetadata.isEmpty
-                ? nil
-                : CloudTranscriptionMetadataAggregator
-                    .uniqueEffectiveModelIDs(cloudMetadata),
+            effectiveModelIDs: uniqueModels.isEmpty ? nil : uniqueModels,
+            effectiveBackendTypes: uniqueBackends.isEmpty ? nil : uniqueBackends,
             cloudUsage: cloudMetadata.isEmpty
                 ? nil
                 : CloudTranscriptionMetadataAggregator

@@ -235,13 +235,19 @@ public struct AudioSegmentManifest: Codable, Equatable, Sendable {
 public enum CloudAdaptiveSegmentPlanner {
     public static let productionMaximumSplitDepth = 4
     public static let productionMinimumChildDuration: TimeInterval = 60
+    public static let defaultMinimumSilenceDuration: TimeInterval = 0.35
+    public static let defaultMaximumMidpointDeviationRatio: Double = 0.15
+    public static let minimumMidpointSearchWindow: TimeInterval = 30
+    public static let maximumMidpointSearchWindow: TimeInterval = 120
 
     public static func splitBoundary(
         duration: TimeInterval,
         splitDepth: Int,
         silences: [DetectedSilence] = [],
         maximumSplitDepth: Int = productionMaximumSplitDepth,
-        minimumChildDuration: TimeInterval = productionMinimumChildDuration
+        minimumChildDuration: TimeInterval = productionMinimumChildDuration,
+        minimumSilenceDuration: TimeInterval = defaultMinimumSilenceDuration,
+        maximumMidpointDeviation: TimeInterval? = nil
     ) -> TimeInterval? {
         guard duration.isFinite,
               duration >= minimumChildDuration * 2,
@@ -250,20 +256,38 @@ public enum CloudAdaptiveSegmentPlanner {
             return nil
         }
 
-        let lowerBound = minimumChildDuration
-        let upperBound = duration - minimumChildDuration
         let midpoint = duration / 2
+        let deviation = max(
+            0,
+            maximumMidpointDeviation ?? min(
+                max(duration * defaultMaximumMidpointDeviationRatio, minimumMidpointSearchWindow),
+                maximumMidpointSearchWindow
+            )
+        )
+        let windowLower = max(minimumChildDuration, midpoint - deviation)
+        let windowUpper = min(duration - minimumChildDuration, midpoint + deviation)
+        guard windowLower <= windowUpper else {
+            return midpoint
+        }
+
+        let minimumDuration = max(0, minimumSilenceDuration)
         let candidates = silences
             .filter {
                 $0.startSeconds.isFinite
                     && $0.endSeconds.isFinite
                     && $0.startSeconds >= 0
                     && $0.endSeconds > $0.startSeconds
+                    && $0.durationSeconds >= minimumDuration
             }
             .map(\.midpointSeconds)
-            .filter { $0 >= lowerBound && $0 <= upperBound }
-        return candidates.min {
-            abs($0 - midpoint) < abs($1 - midpoint)
+            .filter { $0 >= windowLower && $0 <= windowUpper }
+        return candidates.min { lhs, rhs in
+            let lhsDistance = abs(lhs - midpoint)
+            let rhsDistance = abs(rhs - midpoint)
+            if lhsDistance == rhsDistance {
+                return lhs < rhs
+            }
+            return lhsDistance < rhsDistance
         } ?? midpoint
     }
 }

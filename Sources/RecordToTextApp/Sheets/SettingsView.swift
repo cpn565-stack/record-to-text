@@ -214,7 +214,7 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: 6) {
                 BackendSelectionRow(viewModel: viewModel, compact: true)
 
-                Text("引擎與模型變更會套用至新錄音與待轉工作；執行中與檢查點續跑工作沿用原設定。")
+                Text("新加入與等待中的工作會套用最新選擇；雲端中斷工作切換引擎／模型後點重送亦可改用新設定續跑。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 2)
@@ -970,7 +970,9 @@ struct SettingsView: View {
         let trimmed = vertexLocationDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolved = trimmed.isEmpty ? "global" : trimmed
         vertexLocationDraft = resolved
-        viewModel.setSetting(\.vertexAILocation, to: resolved)
+        if resolved != viewModel.settings.vertexAILocation {
+            viewModel.setSetting(\.vertexAILocation, to: resolved)
+        }
     }
 
     private func commitVertexBucketDraft() {
@@ -985,6 +987,11 @@ struct SettingsView: View {
             fallback: OutputNameBuilder.defaultFinalSuffix
         )
         outputSuffixDraft = sanitized
+        if viewModel.settings.outputFilenameSuffix == nil
+            && sanitized == OutputNameBuilder.defaultFinalSuffix
+        {
+            return
+        }
         viewModel.setSetting(\.outputFilenameSuffix, to: sanitized)
     }
 

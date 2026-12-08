@@ -96,7 +96,7 @@ extension CloudRecordingContext {
         }
         if let error = error as? CloudOutputTruncatedError {
             return CloudOutputTruncatedError(partialText: error.partialText, finishMessage: error.finishMessage.map(clean),
-                                             localDetail: error.localDetail)
+                                             localDetail: error.localDetail, usage: error.usage)
         }
         if let error = error as? GoogleAIStudioError {
             switch error {

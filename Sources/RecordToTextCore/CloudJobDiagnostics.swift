@@ -126,19 +126,20 @@ public struct CloudSegmentDiagnostic: Codable, Equatable, Sendable {
     public var failure: CloudFailureDiagnostic?
     public var generationRequestCount: Int?
     public var attempts: [CloudAttemptDiagnostic]?
+    public var discardedUsage: CloudUsageMetadata?
 
     public init(startSeconds: Double, endSeconds: Double, outcome: Outcome,
                 reusedFromCheckpoint: Bool = false, preparationSeconds: Double? = nil,
                 cloudSeconds: Double? = nil, stageTimings: [CloudStageTiming] = [],
                 retryReasons: [CloudRetryReason] = [], timestampReview: TranscriptTimestampReview? = nil,
                 failure: CloudFailureDiagnostic? = nil, generationRequestCount: Int? = nil,
-                attempts: [CloudAttemptDiagnostic]? = nil) {
+                attempts: [CloudAttemptDiagnostic]? = nil, discardedUsage: CloudUsageMetadata? = nil) {
         self.startSeconds = startSeconds; self.endSeconds = endSeconds; self.outcome = outcome
         self.reusedFromCheckpoint = reusedFromCheckpoint; self.preparationSeconds = preparationSeconds
         self.cloudSeconds = cloudSeconds; self.stageTimings = stageTimings
         self.retryReasons = retryReasons; self.timestampReview = timestampReview
         self.failure = failure; self.generationRequestCount = generationRequestCount
-        self.attempts = attempts
+        self.attempts = attempts; self.discardedUsage = discardedUsage
     }
 }
 
@@ -176,6 +177,9 @@ public struct CloudJobDiagnostics: Codable, Equatable, Sendable {
             if !segment.retryReasons.isEmpty { parts.append("重試／切換原因=" + segment.retryReasons.map(\.rawValue).joined(separator: ",")) }
             if let review = segment.timestampReview { parts.append("時間標記=" + review.disposition.rawValue) }
             if let count = segment.generationRequestCount { parts.append("App 生成發送=\(count)") }
+            if let discarded = segment.discardedUsage, let total = discarded.totalTokenCount, total > 0 {
+                parts.append("捨棄截斷token=\(total)")
+            }
             if let failure = segment.failure { parts.append(failure.debugSummary) }
             lines.append(parts.joined(separator: "；"))
         }
@@ -222,6 +226,7 @@ final class CloudDiagnosticCollector: @unchecked Sendable {
     private let budget: CloudSegmentBudget?
     private let network: CloudNetworkRecoveryContext?
     private var modelID: String?
+    private var discardedUsage: CloudUsageMetadata?
 
     init(history: CloudFailureHistoryCollector? = nil, rootSegmentID: UUID? = nil,
          segmentIndex: Int? = nil, completedSegmentCount: Int = 0, budget: CloudSegmentBudget? = nil,
@@ -416,6 +421,12 @@ final class CloudDiagnosticCollector: @unchecked Sendable {
     func retry(_ reason: CloudRetryReason) {
         lock.withLock { if reasons.count < 64 { reasons.append(reason) } }
     }
+    func recordDiscardedUsage(_ usage: CloudUsageMetadata?) {
+        guard let usage else { return }
+        lock.withLock {
+            discardedUsage = discardedUsage?.merged(with: usage) ?? usage
+        }
+    }
     func snapshot(start: Double, end: Double, outcome: CloudSegmentDiagnostic.Outcome,
                   preparation: Double?, cloud: Double?, review: TranscriptTimestampReview? = nil) -> CloudSegmentDiagnostic {
         lock.withLock {
@@ -425,7 +436,8 @@ final class CloudDiagnosticCollector: @unchecked Sendable {
                       timings[stage].map { .init(stage: stage, seconds: $0) }
                   }, retryReasons: reasons, timestampReview: review,
                   failure: lastFailure, generationRequestCount: generationRequestCount,
-                  attempts: attempts.isEmpty ? nil : attempts)
+                  attempts: attempts.isEmpty ? nil : attempts,
+                  discardedUsage: discardedUsage)
         }
     }
 }

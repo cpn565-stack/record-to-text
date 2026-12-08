@@ -255,6 +255,23 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
         }
     }
 
+    public static func compatibleLocation(
+        forModelID modelID: String,
+        preferredLocation: String
+    ) -> (location: String, didFallbackToGlobal: Bool) {
+        let trimmedLocation = preferredLocation.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedLocation = trimmedLocation.isEmpty ? "global" : trimmedLocation
+        do {
+            try validateModelLocationCompatibility(
+                modelID: modelID,
+                location: resolvedLocation
+            )
+            return (resolvedLocation, false)
+        } catch {
+            return ("global", true)
+        }
+    }
+
     /// 驗證 gcloud OAuth 憑證、專案與指定區域下之所選模型是否可用（回傳實際解析之 projectID）
     public func validateConnectionAndModel(
         projectID: String?,
@@ -390,6 +407,9 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
         customPrompt: String = "",
         recordingContext: String = "",
         timeOffsetSeconds: Double = 0,
+        requestedModelIDOverride: String? = nil,
+        priorRetryCount: Int = 0,
+        routeFallbackReason: String? = nil,
         workingDirectory: URL? = nil,
         logger: ((_ level: String, _ message: String) -> Void)? = nil
     ) async throws -> CloudTranscriptionResult {
@@ -409,6 +429,9 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
                             customPrompt: customPrompt,
                             recordingContext: recordingContext,
                             timeOffsetSeconds: timeOffsetSeconds,
+                            requestedModelIDOverride: requestedModelIDOverride,
+                            priorRetryCount: priorRetryCount,
+                            routeFallbackReason: routeFallbackReason,
                             workingDirectory: workingDirectory,
                             logger: logger
                         )
@@ -424,6 +447,13 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
             }
         }
         let currentConfig = getConfiguration()
+        let rawLocation = currentConfig.location
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let location = rawLocation.isEmpty ? "global" : rawLocation
+        try Self.validateModelLocationCompatibility(
+            modelID: currentConfig.modelID,
+            location: location
+        )
         let authService = lock.withLock { self.authService }
 
         let resolvedProjectID: String
@@ -459,9 +489,6 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
             throw VertexAIError.authenticationFailed(error.localizedDescription)
         }
 
-        let rawLocation = currentConfig.location
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let location = rawLocation.isEmpty ? "global" : rawLocation
         try Self.validateEndpointParameters(
             projectID: resolvedProjectID,
             location: location,
@@ -474,6 +501,9 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
             bucket: validatedBucket,
             authService: authService,
             accessToken: tokenBox.value,
+            onTokenRefreshed: { freshToken in
+                tokenBox.update(freshToken)
+            },
             audioData: audioData,
             audioFileURL: audioFileURL,
             mimeType: mimeType,
@@ -487,6 +517,9 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
             do {
                 result = try await runTranscriptionAttempts(
                     preferredModelID: currentConfig.modelID,
+                    requestedModelIDOverride: requestedModelIDOverride,
+                    priorRetryCount: priorRetryCount,
+                    routeFallbackReason: routeFallbackReason,
                     projectID: resolvedProjectID,
                     location: location,
                     preparedAudio: preparedAudio.audioPart,
@@ -516,6 +549,9 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
                             bucket: bucket,
                             authService: authService,
                             accessToken: tokenBox.value,
+                            onTokenRefreshed: { freshToken in
+                                tokenBox.update(freshToken)
+                            },
                             audioData: audioData,
                             audioFileURL: audioFileURL,
                             mimeType: mimeType,
@@ -566,6 +602,9 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
 
     private func runTranscriptionAttempts(
         preferredModelID: String,
+        requestedModelIDOverride: String?,
+        priorRetryCount: Int,
+        routeFallbackReason: String?,
         projectID: String,
         location: String,
         preparedAudio: [String: Any],
@@ -582,17 +621,25 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
         logger: ((_ level: String, _ message: String) -> Void)?
     ) async throws -> CloudTranscriptionResult {
         let fastFailover = lock.withLock { config.rateLimitFastFailover }
+        let resolvedRequestedModelID = requestedModelIDOverride ?? preferredModelID
         return try await GeminiGenerationRetry.run(
             preferredModelID: preferredModelID, fallbackPolicy: fallbackPolicy,
             maxRateLimitSends: fastFailover ? 2 : 4,
             serviceName: "Vertex Gemini", logger: logger
-        ) { modelID, retryCount, fallbackReason in
+        ) { modelID, retryCount, localFallbackReason in
+            let combinedReasonParts = [routeFallbackReason, localFallbackReason]
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            let resolvedFallbackReason = combinedReasonParts.isEmpty
+                ? nil
+                : combinedReasonParts.joined(separator: "；")
             do {
                 let generated = try await self.generateTranscript(
-                    requestedModelID: preferredModelID,
+                    requestedModelID: resolvedRequestedModelID,
                     effectiveModelID: modelID,
                     retryCount: retryCount,
-                    fallbackReason: fallbackReason,
+                    priorRetryCount: priorRetryCount,
+                    fallbackReason: resolvedFallbackReason,
                     projectID: projectID,
                     location: location,
                     preparedAudio: preparedAudio,
@@ -634,6 +681,7 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
         bucket: String?,
         authService: GCloudAuthService,
         accessToken: String,
+        onTokenRefreshed: ((String) -> Void)? = nil,
         audioData: Data,
         audioFileURL: URL?,
         mimeType: String,
@@ -645,6 +693,7 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
             let objectName = "record_to_text_\(UUID().uuidString).mp3"
             logger?("info", "使用設定的 GCS 儲存貯體串流上傳音訊...")
 
+            let latestTokenBox = AccessTokenBox(accessToken)
             let uploadedBytes: Int
             do {
                 uploadedBytes = try await uploadToGCS(
@@ -654,6 +703,11 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
                     audioFileURL: audioFileURL,
                     mimeType: mimeType,
                     accessToken: accessToken,
+                    authService: authService,
+                    onTokenRefreshed: { freshToken in
+                        latestTokenBox.update(freshToken)
+                        onTokenRefreshed?(freshToken)
+                    },
                     workingDirectory: workingDirectory,
                     logger: logger
                 )
@@ -661,7 +715,7 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
                 await deleteGCSObjectShielded(
                     bucket: bucket,
                     objectName: objectName,
-                    accessToken: accessToken,
+                    accessToken: latestTokenBox.value,
                     authService: authService,
                     logger: logger
                 )
@@ -731,6 +785,7 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
         requestedModelID: String,
         effectiveModelID: String,
         retryCount: Int,
+        priorRetryCount: Int = 0,
         fallbackReason: String?,
         projectID: String,
         location: String,
@@ -764,6 +819,7 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
             requestedModelID: requestedModelID,
             effectiveModelID: effectiveModelID,
             retryCount: retryCount,
+            priorRetryCount: priorRetryCount,
             fallbackReason: fallbackReason,
             resolvedLocation: location,
             endpointURL: endpointURL,
@@ -797,6 +853,21 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
         workingDirectory: URL? = nil,
         logger: ((_ level: String, _ message: String) -> Void)? = nil
     ) async throws -> String {
+        try await summarizeTranscriptDetailed(
+            transcript,
+            workingDirectory: workingDirectory,
+            logger: logger
+        ).text
+    }
+
+    public func summarizeTranscriptDetailed(
+        _ transcript: String,
+        requestedModelIDOverride: String? = nil,
+        priorRetryCount: Int = 0,
+        routeFallbackReason: String? = nil,
+        workingDirectory: URL? = nil,
+        logger: ((_ level: String, _ message: String) -> Void)? = nil
+    ) async throws -> CloudTranscriptionResult {
         let trimmedTranscript = transcript.trimmingCharacters(
             in: .whitespacesAndNewlines
         )
@@ -805,6 +876,13 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
         }
 
         let currentConfig = getConfiguration()
+        let resolvedLocation = currentConfig.location
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let location = resolvedLocation.isEmpty ? "global" : resolvedLocation
+        try Self.validateModelLocationCompatibility(
+            modelID: currentConfig.modelID,
+            location: location
+        )
         let authService = lock.withLock { self.authService }
         let resolvedProjectID: String
         if let explicitID = currentConfig.projectID,
@@ -839,9 +917,6 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
             throw VertexAIError.authenticationFailed(error.localizedDescription)
         }
 
-        let resolvedLocation = currentConfig.location
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let location = resolvedLocation.isEmpty ? "global" : resolvedLocation
         try Self.validateEndpointParameters(
             projectID: resolvedProjectID,
             location: location,
@@ -856,10 +931,11 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
         }
 
         let result = try await sendGenerateContentRequest(
-            requestedModelID: currentConfig.modelID,
+            requestedModelID: requestedModelIDOverride ?? currentConfig.modelID,
             effectiveModelID: currentConfig.modelID,
             retryCount: 0,
-            fallbackReason: nil,
+            priorRetryCount: priorRetryCount,
+            fallbackReason: routeFallbackReason,
             resolvedLocation: location,
             endpointURL: endpointURL,
             responseMode: .unaryJSON,
@@ -874,16 +950,18 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
             requestDescription: "摘要",
             maximumOutputTokens: GeminiGenerationConfig.summaryOutputTokens(modelID: currentConfig.modelID),
             thinkingLevel: currentConfig.thinkingLevel,
+            isSummary: true,
             workingDirectory: workingDirectory,
             logger: logger
         )
-        return result.result.text
+        return result.result
     }
 
     private func sendGenerateContentRequest(
         requestedModelID: String,
         effectiveModelID: String,
         retryCount: Int,
+        priorRetryCount: Int = 0,
         fallbackReason: String?,
         resolvedLocation: String,
         endpointURL: URL,
@@ -899,6 +977,7 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
         maximumOutputTokens: Int,
         thinkingLevel: GeminiThinkingLevel,
         recordingContext: String = "",
+        isSummary: Bool? = nil,
         workingDirectory: URL?,
         logger: ((_ level: String, _ message: String) -> Void)?
     ) async throws -> (result: CloudTranscriptionResult, accessToken: String) {
@@ -1030,20 +1109,34 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
             )
         }
 
-        let text = try parseCandidateText(
-            from: data,
-            httpStatusCode: httpResponse.statusCode,
-            recordingContextBlock: try CloudRecordingContext.referenceBlock(recordingContext),
-            logger: logger
-        )
+        let text: String
+        do {
+            text = try parseCandidateText(
+                from: data,
+                httpStatusCode: httpResponse.statusCode,
+                recordingContextBlock: try CloudRecordingContext.referenceBlock(recordingContext),
+                logger: logger
+            )
+        } catch let truncated as CloudOutputTruncatedError {
+            let truncatedUsage = GeminiResponseMetadataParser.parseUsage(from: data)
+            throw CloudOutputTruncatedError(
+                partialText: truncated.partialText,
+                finishMessage: truncated.finishMessage,
+                localDetail: truncated.localDetail,
+                usage: truncated.usage ?? truncatedUsage
+            )
+        }
+        let localRetryCount = max(retryCount, (CloudNetworkContext.generation?.count ?? 1) - 1)
         let metadata = GeminiResponseMetadataParser.makeMetadata(
             from: data,
             requestedModelID: requestedModelID,
             effectiveModelID: effectiveModelID,
-            retryCount: max(retryCount, (CloudNetworkContext.generation?.count ?? 1) - 1),
+            effectiveBackendType: .vertexAI,
+            retryCount: max(0, priorRetryCount) + localRetryCount,
             fallbackReason: fallbackReason,
             thinkingLevel: effectiveThinkingLevel,
-            latencySeconds: Date().timeIntervalSince(startedAt)
+            latencySeconds: Date().timeIntervalSince(startedAt),
+            isSummary: isSummary
         )
         return (
             CloudTranscriptionResult(text: text, metadata: metadata),
@@ -1089,6 +1182,8 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
         audioFileURL: URL?,
         mimeType: String,
         accessToken: String,
+        authService: GCloudAuthService,
+        onTokenRefreshed: ((String) -> Void)? = nil,
         workingDirectory: URL?,
         logger: ((_ level: String, _ message: String) -> Void)?
     ) async throws -> Int {
@@ -1125,36 +1220,62 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
             throw VertexAIError.invalidEndpointURL("GCS Upload URL 格式錯誤")
         }
 
-        var request = URLRequest(url: uploadURL)
-        request.httpMethod = "POST"
-        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
-        request.setValue(mimeType, forHTTPHeaderField: "Content-Type")
-        request.setValue("\(byteCount)", forHTTPHeaderField: "Content-Length")
-        request.timeoutInterval = 300
+        func performUpload(bearerToken: String) async throws -> Int {
+            var request = URLRequest(url: uploadURL)
+            request.httpMethod = "POST"
+            request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
+            request.setValue(mimeType, forHTTPHeaderField: "Content-Type")
+            request.setValue("\(byteCount)", forHTTPHeaderField: "Content-Length")
+            request.timeoutInterval = 300
 
-        let (_, response) = try await GeminiTransportHelper.budgetedUpload(
-            session: urlSession,
-            request: request,
-            fileURL: uploadSourceURL,
-            stage: .upload,
-            responseMode: .rawData,
-            attempts: CloudNetworkContext.segmentAttempts?.quota(for: "preparation:gcsUpload", stage: .upload),
-            logger: logger,
-            confirmUpload: {
-                let (data, response) = try await self.gcsMetadata(bucket: bucket, objectName: objectName, accessToken: accessToken, logger: logger)
-                guard response.statusCode == 200,
-                      let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      object["name"] as? String == objectName,
-                      object["size"] as? String == String(byteCount),
-                      object["md5Hash"] as? String == expectedHash else { return nil }
-                return (data, response)
-            })
-        guard let httpResponse = response as? HTTPURLResponse else { throw VertexAIError.invalidJSONResponse }
+            let (_, response) = try await GeminiTransportHelper.budgetedUpload(
+                session: urlSession,
+                request: request,
+                fileURL: uploadSourceURL,
+                stage: .upload,
+                responseMode: .rawData,
+                attempts: CloudNetworkContext.segmentAttempts?.quota(for: "preparation:gcsUpload", stage: .upload),
+                logger: logger,
+                confirmUpload: {
+                    let (data, response) = try await self.gcsMetadata(bucket: bucket, objectName: objectName, accessToken: bearerToken, logger: logger)
+                    guard response.statusCode == 200,
+                          let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                          object["name"] as? String == objectName,
+                          object["size"] as? String == String(byteCount),
+                          object["md5Hash"] as? String == expectedHash else { return nil }
+                    return (data, response)
+                })
+            guard let httpResponse = response as? HTTPURLResponse else { throw VertexAIError.invalidJSONResponse }
 
-        if httpResponse.statusCode < 200 || httpResponse.statusCode >= 300 {
-            throw CloudHTTPFailure(status: httpResponse.statusCode, stage: .upload)
+            if httpResponse.statusCode < 200 || httpResponse.statusCode >= 300 {
+                throw CloudHTTPFailure(status: httpResponse.statusCode, stage: .upload)
+            }
+            return byteCount
         }
-        return byteCount
+
+        do {
+            return try await performUpload(bearerToken: accessToken)
+        } catch let httpError as CloudHTTPFailure where httpError.status == 401 && httpError.stage == .upload {
+            authService.invalidateToken()
+            let refreshed: String
+            do {
+                refreshed = try await CloudBudgetContext.perform(stage: "auth") {
+                    try await authService.getAccessToken(forceRefresh: true)
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let authError as GCloudAuthError where authError == .cancelled {
+                throw CancellationError()
+            } catch {
+                try CloudBudgetContext.check("auth")
+                throw VertexAIError.authenticationFailed(
+                    "GCS 上傳回報 HTTP 401，重新取得 Access Token 失敗：\(error.localizedDescription)"
+                )
+            }
+            CloudDiagnosticContext.current?.retry(.authenticationRefresh)
+            onTokenRefreshed?(refreshed)
+            return try await performUpload(bearerToken: refreshed)
+        }
     }
 
     /// 刪除 GCS 遠端暫存物件
@@ -1200,16 +1321,24 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
         logger: ((_ level: String, _ message: String) -> Void)?
     ) async {
         if CloudNetworkContext.current?.waitForCleanup == false {
+            let protocolClasses = urlSession.configuration.protocolClasses
             // Cleanup has its own bounded allowance and cannot delay failure UI.
             Task.detached(priority: .utility) { [self] in
-                let cleanupBudget = CloudSegmentBudget(limit: .seconds(5))
+                let cleanupSession = GeminiTransportHelper.makeInteractiveProbeSession(
+                    protocolClasses: protocolClasses,
+                    timeoutSeconds: 10
+                )
+                defer { cleanupSession.finishTasksAndInvalidate() }
+                let cleanupBudget = CloudSegmentBudget(limit: .seconds(15))
                 _ = try? await cleanupBudget.withDeadline(stage: "cleanup") {
                     let cleanupToken = (try? await authService.getAccessToken())
                         ?? accessToken
                     return await self.deleteGCSObject(
                         bucket: bucket,
                         objectName: objectName,
-                        accessToken: cleanupToken
+                        accessToken: cleanupToken,
+                        authService: authService,
+                        session: cleanupSession
                     )
                 }
             }
@@ -1224,7 +1353,8 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
             return await deleteGCSObject(
                 bucket: bucket,
                 objectName: objectName,
-                accessToken: cleanupToken
+                accessToken: cleanupToken,
+                authService: authService
             )
         }.value
         if let diagnostic {
@@ -1235,7 +1365,9 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
     internal func deleteGCSObject(
         bucket: String,
         objectName: String,
-        accessToken: String
+        accessToken: String,
+        authService: GCloudAuthService? = nil,
+        session: URLSession? = nil
     ) async -> CloudFailureDiagnostic? {
         guard let validatedBucket = try? Self.normalizedAndValidatedBucket(bucket),
               let encodedName = objectName.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
@@ -1244,20 +1376,32 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
             return CloudFailureDiagnostic(category: .invalidResponse, stage: .cleanup)
         }
 
-        var request = URLRequest(url: deleteURL)
-        request.httpMethod = "DELETE"
-        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
-        request.timeoutInterval = 5
+        let activeSession = session ?? urlSession
+        func sendDelete(bearerToken: String) async throws -> HTTPURLResponse? {
+            var request = URLRequest(url: deleteURL)
+            request.httpMethod = "DELETE"
+            request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
+            request.timeoutInterval = session == nil ? 5 : 10
+            let (_, response) = try await activeSession.data(for: request)
+            return response as? HTTPURLResponse
+        }
 
         do {
-            let (_, response) = try await urlSession.data(for: request)
-            if let httpResponse = response as? HTTPURLResponse {
-                if httpResponse.statusCode == 200 || httpResponse.statusCode == 204 || httpResponse.statusCode == 404 {
-                    return nil
-                }
-                return CloudFailureDiagnostic.http(httpResponse.statusCode, stage: .cleanup)
+            guard var httpResponse = try await sendDelete(bearerToken: accessToken) else {
+                return CloudFailureDiagnostic(category: .invalidResponse, stage: .cleanup)
             }
-            return CloudFailureDiagnostic(category: .invalidResponse, stage: .cleanup)
+            if httpResponse.statusCode == 401, let authService {
+                authService.invalidateToken()
+                if let refreshed = try? await authService.getAccessToken(forceRefresh: true),
+                   let retried = try await sendDelete(bearerToken: refreshed)
+                {
+                    httpResponse = retried
+                }
+            }
+            if httpResponse.statusCode == 200 || httpResponse.statusCode == 204 || httpResponse.statusCode == 404 {
+                return nil
+            }
+            return CloudFailureDiagnostic.http(httpResponse.statusCode, stage: .cleanup)
         } catch {
             return CloudFailureDiagnostic.classify(error, stage: .cleanup)
         }

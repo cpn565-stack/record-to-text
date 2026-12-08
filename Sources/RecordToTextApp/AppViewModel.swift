@@ -35,6 +35,12 @@ enum GoogleAIStudioCredentialStorageState: Equatable {
     case unavailable
 }
 
+enum CloudResendRouteMode: Equatable {
+    case automatic
+    case preserveOriginal
+    case currentSettings
+}
+
 @MainActor
 final class AppViewModel: ObservableObject {
     @Published private(set) var settings: AppSettings
@@ -655,6 +661,7 @@ final class AppViewModel: ObservableObject {
             Task { await setGoogleAIStudioAPIKey(updated.googleAIStudioAPIKey) }
             return
         }
+        guard updated != settings else { return }
         settings = updated
         let engineKeys: [AnyKeyPath] = [\AppSettings.backendType, \AppSettings.selectedModels,
             \AppSettings.googleAIStudioModelID, \AppSettings.vertexAIModelID,
@@ -1784,7 +1791,11 @@ final class AppViewModel: ObservableObject {
             return
         }
         if oldJob.snapshot.backendType != .localQwen && !usingCurrentSettings {
-            resendCloudJob(id)
+            resendCloudJob(
+                id,
+                routeMode: .preserveOriginal,
+                permittingMissingPrompt: permittingMissingPrompt
+            )
             return
         }
         if oldJob.isCloudRecoveryPaused { cancelNetworkPausedJob(id) }
@@ -1865,7 +1876,11 @@ final class AppViewModel: ObservableObject {
         return nil
     }
 
-    func resendCloudJob(_ requestedID: UUID) {
+    func resendCloudJob(
+        _ requestedID: UUID,
+        routeMode: CloudResendRouteMode = .automatic,
+        permittingMissingPrompt: Bool = false
+    ) {
         guard !isTerminating, cloudResendStatus(requestedID) == nil else { return }
         var id = requestedID
         var visited = Set<UUID>()
@@ -1879,24 +1894,44 @@ final class AppViewModel: ObservableObject {
         guard !continuationInFlight.contains(id), let index = jobs.firstIndex(where: { $0.id == id }),
               jobs[index].snapshot.backendType != .localQwen, jobs[index].stage.isTerminal else { return }
         let original = jobs[index]
-        let preferredCloudSettings: AppSettings? = (
-            settings.backendType != .localQwen
-                && (explicitCloudSelectionChangedSinceStartup || settings.backendType != original.snapshot.backendType)
-        ) ? settings : nil
+        let preferredCloudSettings: AppSettings?
+        switch routeMode {
+        case .preserveOriginal:
+            preferredCloudSettings = nil
+        case .currentSettings:
+            preferredCloudSettings = settings.backendType != .localQwen ? settings : nil
+        case .automatic:
+            preferredCloudSettings = (
+                settings.backendType != .localQwen
+                    && (explicitCloudSelectionChangedSinceStartup || settings.backendType != original.snapshot.backendType)
+            ) ? settings : nil
+        }
         let continuation: TranscriptionJob
         do {
+            let recomputed = try CloudJobContinuation.make(
+                from: original,
+                paths: paths,
+                preferredCloudSettings: preferredCloudSettings
+            )
             if let existing = original.cloudContinuationID,
-               let queued = jobs.first(where: { $0.id == existing && $0.stage == .queued }) { continuation = queued }
-            else {
-                continuation = try CloudJobContinuation.make(
-                    from: original,
-                    paths: paths,
-                    preferredCloudSettings: preferredCloudSettings
-                )
+               let queuedIndex = jobs.firstIndex(where: { $0.id == existing && $0.stage == .queued })
+            {
+                var updatedQueued = jobs[queuedIndex]
+                updatedQueued.snapshot = recomputed.snapshot
+                updatedQueued.serviceRecovery = recomputed.serviceRecovery
+                updatedQueued.resumeFromRecoveryDirectory = recomputed.resumeFromRecoveryDirectory
+                updatedQueued.logLines = recomputed.logLines
+                jobs[queuedIndex] = updatedQueued
+                continuation = updatedQueued
+            } else {
+                continuation = recomputed
             }
         } catch {
             alert = UserFacingAlert(title: "無法重送這筆工作", message: error.localizedDescription)
             return
+        }
+        if permittingMissingPrompt {
+            allowMissingPrompt.insert(continuation.id)
         }
         continuationInFlight.insert(id)
         jobs[index].continuationJobID = continuation.id
@@ -2445,6 +2480,9 @@ final class AppViewModel: ObservableObject {
                 vertexAIGCSBucket: batchSettings.vertexAIGCSBucket,
                 vertexAIIncludeSummary: batchSettings.vertexAIIncludeSummary,
                 geminiThinkingLevel: batchSettings.geminiThinkingLevel,
+                geminiThinkingLevelsByModel: batchSettings.geminiThinkingLevelsByModel.isEmpty
+                    ? nil
+                    : batchSettings.geminiThinkingLevelsByModel,
                 cloudFallbackPolicy: batchSettings.cloudFallbackPolicy,
                 vertexFastRateLimitFailover: batchSettings.vertexFastRateLimitFailover,
                 silenceAwareCloudSegmentation:

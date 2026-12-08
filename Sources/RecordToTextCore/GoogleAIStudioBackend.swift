@@ -306,6 +306,9 @@ public final class GoogleAIStudioBackend: @unchecked Sendable {
         customPrompt: String = "",
         recordingContext: String = "",
         timeOffsetSeconds: Double = 0,
+        requestedModelIDOverride: String? = nil,
+        priorRetryCount: Int = 0,
+        routeFallbackReason: String? = nil,
         workingDirectory: URL? = nil,
         logger: ((_ level: String, _ message: String) -> Void)? = nil
     ) async throws -> CloudTranscriptionResult {
@@ -325,6 +328,9 @@ public final class GoogleAIStudioBackend: @unchecked Sendable {
                             customPrompt: customPrompt,
                             recordingContext: recordingContext,
                             timeOffsetSeconds: timeOffsetSeconds,
+                            requestedModelIDOverride: requestedModelIDOverride,
+                            priorRetryCount: priorRetryCount,
+                            routeFallbackReason: routeFallbackReason,
                             workingDirectory: workingDirectory,
                             logger: logger
                         )
@@ -365,6 +371,9 @@ public final class GoogleAIStudioBackend: @unchecked Sendable {
             do {
                 result = try await runTranscriptionAttempts(
                     preferredModelID: currentConfig.modelID,
+                    requestedModelIDOverride: requestedModelIDOverride,
+                    priorRetryCount: priorRetryCount,
+                    routeFallbackReason: routeFallbackReason,
                     preparedAudio: preparedAudio.audioPart,
                     apiKey: apiKey,
                     audioByteCount: preparedAudio.byteCount,
@@ -439,6 +448,9 @@ public final class GoogleAIStudioBackend: @unchecked Sendable {
 
     private func runTranscriptionAttempts(
         preferredModelID: String,
+        requestedModelIDOverride: String?,
+        priorRetryCount: Int,
+        routeFallbackReason: String?,
         preparedAudio: [String: Any],
         apiKey: String,
         audioByteCount: Int,
@@ -453,17 +465,25 @@ public final class GoogleAIStudioBackend: @unchecked Sendable {
         logger: ((_ level: String, _ message: String) -> Void)?
     ) async throws -> CloudTranscriptionResult {
         let maxRateLimitSends = lock.withLock { config.maxRateLimitSends }
+        let resolvedRequestedModelID = requestedModelIDOverride ?? preferredModelID
         return try await GeminiGenerationRetry.run(
             preferredModelID: preferredModelID, fallbackPolicy: fallbackPolicy,
             maxRateLimitSends: maxRateLimitSends,
             serviceName: "Gemini", logger: logger
-        ) { modelID, retryCount, fallbackReason in
+        ) { modelID, retryCount, localFallbackReason in
+            let combinedReasonParts = [routeFallbackReason, localFallbackReason]
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            let resolvedFallbackReason = combinedReasonParts.isEmpty
+                ? nil
+                : combinedReasonParts.joined(separator: "；")
             do {
                 return try await self.generateTranscript(
-                    requestedModelID: preferredModelID,
+                    requestedModelID: resolvedRequestedModelID,
                     effectiveModelID: modelID,
                     retryCount: retryCount,
-                    fallbackReason: fallbackReason,
+                    priorRetryCount: priorRetryCount,
+                    fallbackReason: resolvedFallbackReason,
                     preparedAudio: preparedAudio,
                     apiKey: apiKey,
                     audioByteCount: audioByteCount,
@@ -480,6 +500,53 @@ public final class GoogleAIStudioBackend: @unchecked Sendable {
                 throw CloudRecordingContext.redactedError(error, context: recordingContext)
             }
         }
+    }
+
+    public func summarizeTranscriptDetailed(
+        _ transcript: String,
+        requestedModelIDOverride: String? = nil,
+        priorRetryCount: Int = 0,
+        routeFallbackReason: String? = nil,
+        workingDirectory: URL? = nil,
+        logger: ((_ level: String, _ message: String) -> Void)? = nil
+    ) async throws -> CloudTranscriptionResult {
+        let trimmedTranscript = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTranscript.isEmpty else {
+            throw GoogleAIStudioError.emptyResponse
+        }
+        let currentConfig = getConfiguration()
+        guard let apiKey = currentConfig.apiKey?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !apiKey.isEmpty
+        else {
+            throw GoogleAIStudioError.missingAPIKey
+        }
+        try Self.validateModelID(currentConfig.modelID)
+        let endpointString = "https://generativelanguage.googleapis.com/v1beta/models/\(currentConfig.modelID):generateContent"
+        guard let endpointURL = URL(string: endpointString) else {
+            throw GoogleAIStudioError.invalidJSONResponse
+        }
+        return try await sendGenerateContentRequest(
+            requestedModelID: requestedModelIDOverride ?? currentConfig.modelID,
+            effectiveModelID: currentConfig.modelID,
+            retryCount: 0,
+            priorRetryCount: priorRetryCount,
+            fallbackReason: routeFallbackReason,
+            endpointURL: endpointURL,
+            responseMode: .unaryJSON,
+            apiKey: apiKey,
+            audioByteCount: trimmedTranscript.utf8.count,
+            audioPart: ["text": trimmedTranscript],
+            systemInstructionText: """
+你是逐字稿摘要工具。請根據完整逐字稿整理精簡、忠於原文的繁體中文摘要。不得補充原文沒有的事實，不使用 Markdown，不要輸出「摘要：」前綴。
+""",
+            userPromptText: "請直接輸出這份完整逐字稿的精簡摘要。",
+            maximumOutputTokens: GeminiGenerationConfig.summaryOutputTokens(modelID: currentConfig.modelID),
+            thinkingLevel: currentConfig.thinkingLevel,
+            isSummary: true,
+            workingDirectory: workingDirectory,
+            logger: logger
+        )
     }
 
     static func isRetryableServerFailure(_ error: GoogleAIStudioError) -> Bool {
@@ -579,6 +646,7 @@ public final class GoogleAIStudioBackend: @unchecked Sendable {
         requestedModelID: String,
         effectiveModelID: String,
         retryCount: Int,
+        priorRetryCount: Int = 0,
         fallbackReason: String?,
         preparedAudio: [String: Any],
         apiKey: String,
@@ -605,6 +673,7 @@ public final class GoogleAIStudioBackend: @unchecked Sendable {
             requestedModelID: requestedModelID,
             effectiveModelID: effectiveModelID,
             retryCount: retryCount,
+            priorRetryCount: priorRetryCount,
             fallbackReason: fallbackReason,
             endpointURL: endpointURL,
             responseMode: responseMode,
@@ -628,6 +697,7 @@ public final class GoogleAIStudioBackend: @unchecked Sendable {
         requestedModelID: String,
         effectiveModelID: String,
         retryCount: Int,
+        priorRetryCount: Int = 0,
         fallbackReason: String?,
         endpointURL: URL,
         responseMode: CloudResponseMode,
@@ -636,15 +706,18 @@ public final class GoogleAIStudioBackend: @unchecked Sendable {
         audioPart: [String: Any],
         systemInstructionText: String,
         userPromptText: String,
+        maximumOutputTokens: Int? = nil,
         thinkingLevel: GeminiThinkingLevel,
         recordingContext: String = "",
+        isSummary: Bool? = nil,
         workingDirectory: URL?,
         logger: ((_ level: String, _ message: String) -> Void)?
     ) async throws -> CloudTranscriptionResult {
         let effectiveThinkingLevel = GeminiGenerationConfig.resolvedThinkingLevel(
             thinkingLevel, modelID: effectiveModelID)
         let generationConfig = GeminiGenerationConfig.make(
-            maxOutputTokens: GeminiGenerationConfig.transcriptionOutputTokens(modelID: effectiveModelID),
+            maxOutputTokens: maximumOutputTokens
+                ?? GeminiGenerationConfig.transcriptionOutputTokens(modelID: effectiveModelID),
             modelID: effectiveModelID,
             thinkingLevel: effectiveThinkingLevel,
             includeThoughts: responseMode == .geminiSSE
@@ -732,20 +805,34 @@ public final class GoogleAIStudioBackend: @unchecked Sendable {
             )
         }
 
-        let text = try parseCandidateText(
-            from: data,
-            httpStatusCode: httpResponse.statusCode,
-            recordingContextBlock: try CloudRecordingContext.referenceBlock(recordingContext),
-            logger: logger
-        )
+        let text: String
+        do {
+            text = try parseCandidateText(
+                from: data,
+                httpStatusCode: httpResponse.statusCode,
+                recordingContextBlock: try CloudRecordingContext.referenceBlock(recordingContext),
+                logger: logger
+            )
+        } catch let truncated as CloudOutputTruncatedError {
+            let truncatedUsage = GeminiResponseMetadataParser.parseUsage(from: data)
+            throw CloudOutputTruncatedError(
+                partialText: truncated.partialText,
+                finishMessage: truncated.finishMessage,
+                localDetail: truncated.localDetail,
+                usage: truncated.usage ?? truncatedUsage
+            )
+        }
+        let localRetryCount = max(retryCount, (CloudNetworkContext.generation?.count ?? 1) - 1)
         let metadata = GeminiResponseMetadataParser.makeMetadata(
             from: data,
             requestedModelID: requestedModelID,
             effectiveModelID: effectiveModelID,
-            retryCount: max(retryCount, (CloudNetworkContext.generation?.count ?? 1) - 1),
+            effectiveBackendType: .googleAIStudio,
+            retryCount: max(0, priorRetryCount) + localRetryCount,
             fallbackReason: fallbackReason,
             thinkingLevel: effectiveThinkingLevel,
-            latencySeconds: latency
+            latencySeconds: latency,
+            isSummary: isSummary
         )
         return CloudTranscriptionResult(text: text, metadata: metadata)
     }
@@ -1038,11 +1125,21 @@ public final class GoogleAIStudioBackend: @unchecked Sendable {
         logger: ((_ level: String, _ message: String) -> Void)?
     ) async {
         if CloudNetworkContext.current?.waitForCleanup == false {
+            let protocolClasses = urlSession.configuration.protocolClasses
             // Cleanup has its own bounded allowance and cannot delay failure UI.
-            Task.detached(priority: .utility) {
-                let cleanupBudget = CloudSegmentBudget(limit: .seconds(5))
+            Task.detached(priority: .utility) { [self] in
+                let cleanupSession = GeminiTransportHelper.makeInteractiveProbeSession(
+                    protocolClasses: protocolClasses,
+                    timeoutSeconds: 10
+                )
+                defer { cleanupSession.finishTasksAndInvalidate() }
+                let cleanupBudget = CloudSegmentBudget(limit: .seconds(15))
                 _ = try? await cleanupBudget.withDeadline(stage: "cleanup") {
-                    await self.deleteRemoteFile(fileName: fileName, apiKey: apiKey)
+                    await self.deleteRemoteFile(
+                        fileName: fileName,
+                        apiKey: apiKey,
+                        session: cleanupSession
+                    )
                 }
             }
             return
@@ -1061,20 +1158,22 @@ public final class GoogleAIStudioBackend: @unchecked Sendable {
     /// 刪除 Files API 遠端暫存檔案
     internal func deleteRemoteFile(
         fileName: String,
-        apiKey: String
+        apiKey: String,
+        session: URLSession? = nil
     ) async -> CloudFailureDiagnostic? {
         guard let validatedName = try? Self.validateRemoteFileName(fileName),
               let deleteURL = URL(string: "https://generativelanguage.googleapis.com/v1beta/\(validatedName)") else {
             return CloudFailureDiagnostic(category: .invalidResponse, stage: .cleanup)
         }
 
+        let activeSession = session ?? urlSession
         var request = URLRequest(url: deleteURL)
         request.httpMethod = "DELETE"
         request.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
-        request.timeoutInterval = 5
+        request.timeoutInterval = session == nil ? 5 : 10
 
         do {
-            let (_, response) = try await urlSession.data(for: request)
+            let (_, response) = try await activeSession.data(for: request)
             if let httpResponse = response as? HTTPURLResponse {
                 if httpResponse.statusCode == 200 || httpResponse.statusCode == 204 || httpResponse.statusCode == 404 {
                     return nil

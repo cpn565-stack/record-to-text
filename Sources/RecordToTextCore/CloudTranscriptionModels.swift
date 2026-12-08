@@ -104,6 +104,7 @@ public struct CloudUsageMetadata: Codable, Equatable, Sendable {
 public struct CloudTranscriptionMetadata: Codable, Equatable, Sendable {
     public let requestedModelID: String
     public let effectiveModelID: String
+    public let effectiveBackendType: ASRBackendType?
     public let modelVersion: String?
     public let responseID: String?
     public let retryCount: Int
@@ -111,20 +112,26 @@ public struct CloudTranscriptionMetadata: Codable, Equatable, Sendable {
     public let thinkingLevel: GeminiThinkingLevel
     public let latencySeconds: Double?
     public let usage: CloudUsageMetadata?
+    public let discardedTruncatedUsage: CloudUsageMetadata?
+    public let isSummary: Bool?
 
     public init(
         requestedModelID: String,
         effectiveModelID: String,
+        effectiveBackendType: ASRBackendType? = nil,
         modelVersion: String? = nil,
         responseID: String? = nil,
         retryCount: Int = 0,
         fallbackReason: String? = nil,
         thinkingLevel: GeminiThinkingLevel = .high,
         latencySeconds: Double? = nil,
-        usage: CloudUsageMetadata? = nil
+        usage: CloudUsageMetadata? = nil,
+        discardedTruncatedUsage: CloudUsageMetadata? = nil,
+        isSummary: Bool? = nil
     ) {
         self.requestedModelID = requestedModelID
         self.effectiveModelID = effectiveModelID
+        self.effectiveBackendType = effectiveBackendType
         self.modelVersion = modelVersion
         self.responseID = responseID
         self.retryCount = max(retryCount, 0)
@@ -132,10 +139,34 @@ public struct CloudTranscriptionMetadata: Codable, Equatable, Sendable {
         self.thinkingLevel = thinkingLevel
         self.latencySeconds = latencySeconds
         self.usage = usage
+        self.discardedTruncatedUsage = discardedTruncatedUsage
+        self.isSummary = isSummary
     }
 
     public var usedFallback: Bool {
         requestedModelID != effectiveModelID || fallbackReason != nil
+    }
+
+    public func withDiscardedTruncatedUsage(
+        _ additionalDiscardedUsage: CloudUsageMetadata?
+    ) -> CloudTranscriptionMetadata {
+        guard let additionalDiscardedUsage else { return self }
+        let combinedDiscarded = discardedTruncatedUsage?.merged(with: additionalDiscardedUsage)
+            ?? additionalDiscardedUsage
+        return CloudTranscriptionMetadata(
+            requestedModelID: requestedModelID,
+            effectiveModelID: effectiveModelID,
+            effectiveBackendType: effectiveBackendType,
+            modelVersion: modelVersion,
+            responseID: responseID,
+            retryCount: retryCount,
+            fallbackReason: fallbackReason,
+            thinkingLevel: thinkingLevel,
+            latencySeconds: latencySeconds,
+            usage: usage,
+            discardedTruncatedUsage: combinedDiscarded,
+            isSummary: isSummary
+        )
     }
 }
 
@@ -153,11 +184,18 @@ public struct CloudOutputTruncatedError: LocalizedError, Equatable, Sendable {
     public let partialText: String
     public let finishMessage: String?
     let localDetail: String?
+    public let usage: CloudUsageMetadata?
 
-    public init(partialText: String, finishMessage: String? = nil, localDetail: String? = nil) {
+    public init(
+        partialText: String,
+        finishMessage: String? = nil,
+        localDetail: String? = nil,
+        usage: CloudUsageMetadata? = nil
+    ) {
         self.partialText = partialText
         self.finishMessage = finishMessage
         self.localDetail = localDetail
+        self.usage = usage
     }
 
     public var errorDescription: String? {
@@ -173,17 +211,37 @@ public enum CloudTranscriptionMetadataAggregator {
     ) -> [String] {
         var seen = Set<String>()
         return metadata.compactMap { item in
-            seen.insert(item.effectiveModelID).inserted
+            guard item.isSummary != true else { return nil }
+            return seen.insert(item.effectiveModelID).inserted
                 ? item.effectiveModelID
                 : nil
+        }
+    }
+
+    public static func uniqueEffectiveBackendTypes(
+        _ metadata: [CloudTranscriptionMetadata],
+        defaultBackend: ASRBackendType
+    ) -> [ASRBackendType] {
+        var seen = Set<ASRBackendType>()
+        return metadata.compactMap { item in
+            guard item.isSummary != true else { return nil }
+            let resolved = item.effectiveBackendType ?? defaultBackend
+            return seen.insert(resolved).inserted ? resolved : nil
         }
     }
 
     public static func totalUsage(
         _ metadata: [CloudTranscriptionMetadata]
     ) -> CloudUsageMetadata? {
-        metadata.compactMap(\.usage).reduce(nil) { partial, usage in
-            partial?.merged(with: usage) ?? usage
+        metadata.reduce(nil) { partial, item in
+            var running = partial
+            if let usage = item.usage {
+                running = running?.merged(with: usage) ?? usage
+            }
+            if let discarded = item.discardedTruncatedUsage {
+                running = running?.merged(with: discarded) ?? discarded
+            }
+            return running
         }
     }
 
@@ -201,7 +259,18 @@ public enum CloudTranscriptionMetadataAggregator {
         var totalCost = 0.0
         var hasAnyCost = false
         for item in metadata {
-            guard let usage = item.usage else { continue }
+            let combinedUsage: CloudUsageMetadata?
+            switch (item.usage, item.discardedTruncatedUsage) {
+            case let (u?, d?):
+                combinedUsage = u.merged(with: d)
+            case let (u?, nil):
+                combinedUsage = u
+            case let (nil, d?):
+                combinedUsage = d
+            case (nil, nil):
+                combinedUsage = nil
+            }
+            guard let usage = combinedUsage else { continue }
             guard let segmentCost = usage.estimatedCostUSD(modelID: item.effectiveModelID) else {
                 return nil
             }
@@ -240,6 +309,9 @@ public extension TranscriptionJob {
         }
         let effective = CloudTranscriptionMetadataAggregator
             .uniqueEffectiveModelIDs(metadata)
+        guard !effective.isEmpty else {
+            return snapshot.requestedModelID
+        }
         if effective == [snapshot.requestedModelID] {
             return snapshot.requestedModelID
         }

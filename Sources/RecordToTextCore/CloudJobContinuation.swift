@@ -32,8 +32,10 @@ public enum CloudJobContinuation {
             return candidate
         }()
         var recoveryPath: String?
-        let hasCompletedEvidence = original.failure?.partialTranscriptPath != nil ||
-            max(original.networkRecovery?.completedSegmentCount ?? 0, original.serviceRecovery?.completedSegmentCount ?? 0) > 0
+        let recordedCompletedSegmentCount = max(
+            original.networkRecovery?.completedSegmentCount ?? 0,
+            original.serviceRecovery?.completedSegmentCount ?? 0
+        )
         if let path = original.failure?.recoveryDirectory {
             let manifestURL = URL(fileURLWithPath: path).appendingPathComponent(RecoveryScanner.segmentManifestFileName)
             if FileManager.default.fileExists(atPath: manifestURL.path) {
@@ -49,34 +51,53 @@ public enum CloudJobContinuation {
                         throw CloudResumeCheckpointError.invalidManifest("已完成片段的文字檔遺失或損壞；未自動從頭重做")
                     }
                     recoveryPath = path
-                } else if hasCompletedEvidence {
+                } else if recordedCompletedSegmentCount > 0 {
                     throw CloudResumeCheckpointError.invalidManifest("紀錄顯示已有完成片段，但檢查點沒有可沿用的片段；未自動從頭重做")
                 }
-            } else if hasCompletedEvidence {
+            } else if recordedCompletedSegmentCount > 0 {
                 throw CloudResumeCheckpointError.missingManifest
             }
-        } else if hasCompletedEvidence {
+        } else if recordedCompletedSegmentCount > 0 {
             throw CloudResumeCheckpointError.missingManifest
         }
-        let switchedRoute = targetSnapshot.backendType != original.snapshot.backendType
+        let normalizedTargetProject = targetSnapshot.vertexAIProjectID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let normalizedOriginalProject = original.snapshot.vertexAIProjectID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let switchedQuotaRoute = targetSnapshot.backendType != original.snapshot.backendType
             || targetSnapshot.requestedModelID != original.snapshot.requestedModelID
-            || (targetSnapshot.backendType == .vertexAI && targetSnapshot.vertexAILocation != original.snapshot.vertexAILocation)
+            || (targetSnapshot.backendType == .vertexAI && (
+                targetSnapshot.vertexAILocation != original.snapshot.vertexAILocation
+                || normalizedTargetProject != normalizedOriginalProject
+            ))
+        let switchedSettings = switchedQuotaRoute
+            || targetSnapshot.geminiThinkingLevel != original.snapshot.geminiThinkingLevel
         var next = TranscriptionJob(sourcePath: original.sourcePath,
             snapshot: targetSnapshot, sourceSlice: original.sourceSlice,
             resumeFromRecoveryDirectory: recoveryPath)
         next.continuationParentJobID = original.id
         next.cloudDiagnostics = original.cloudDiagnostics
-        if !switchedRoute, let notBefore = original.serviceRecovery?.serverNotBefore, notBefore > Date() {
+        if !switchedQuotaRoute, let notBefore = original.serviceRecovery?.serverNotBefore, notBefore > Date() {
             var waiting = original.serviceRecovery!
             waiting.state = .coolingDown; waiting.stopReason = nil
             waiting.nextRetryAt = notBefore
             next.serviceRecovery = waiting
         }
-        if switchedRoute {
+        if switchedSettings {
+            let thinkingSuffix: String = {
+                guard targetSnapshot.backendType != .localQwen,
+                      !GeminiGenerationConfig.supportedThinkingLevels(modelID: targetSnapshot.requestedModelID).isEmpty
+                else {
+                    return ""
+                }
+                let resolved = GeminiGenerationConfig.resolvedThinkingLevel(
+                    targetSnapshot.geminiThinkingLevel,
+                    modelID: targetSnapshot.requestedModelID
+                )
+                return " · 思考：\(resolved.shortDisplayName)"
+            }()
             next.logLines.append(
                 recoveryPath == nil
-                    ? "改用目前所選雲端設定（\(targetSnapshot.engineDisplayName)）重新送出。"
-                    : "改用目前所選雲端設定（\(targetSnapshot.engineDisplayName)）續跑未完成片段；已完成片段會驗證並沿用。"
+                    ? "改用目前所選雲端設定（\(targetSnapshot.engineDisplayName)\(thinkingSuffix)）重新送出。"
+                    : "改用目前所選雲端設定（\(targetSnapshot.engineDisplayName)\(thinkingSuffix)）續跑未完成片段；已完成片段會驗證並沿用。"
             )
         } else {
             next.logLines.append(recoveryPath == nil ? "使用原工作設定重新送出。" : "重送未完成片段；已完成片段會驗證並沿用。")
