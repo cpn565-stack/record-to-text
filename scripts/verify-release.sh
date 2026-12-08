@@ -79,9 +79,13 @@ if [[ -n "${FORBIDDEN}" ]]; then
 fi
 
 RESOURCE_BUNDLE="${APP_PATH}/Contents/Resources/record-to-text_RecordToTextApp.bundle"
+RESOURCE_ROOT="${RESOURCE_BUNDLE}"
+if [[ -d "${RESOURCE_BUNDLE}/Contents/Resources" ]]; then
+  RESOURCE_ROOT="${RESOURCE_BUNDLE}/Contents/Resources"
+fi
 for helper in qwen_asr_chunking.py qwen_asr_local_checkpoint.py qwen_asr_mlx_runner.py qwen_asr_transformers_runner.py; do
-  if [[ ! -f "${RESOURCE_BUNDLE}/${helper}" ]]; then
-    print -u2 "Missing packaged helper resource: ${RESOURCE_BUNDLE}/${helper}"
+  if [[ ! -f "${RESOURCE_ROOT}/${helper}" ]]; then
+    print -u2 "Missing packaged helper resource: ${RESOURCE_ROOT}/${helper}"
     exit 1
   fi
 done
