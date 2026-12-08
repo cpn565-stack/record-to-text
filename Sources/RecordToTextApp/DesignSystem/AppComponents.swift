@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// Shared card surface container.
@@ -112,10 +113,27 @@ struct StatusBadge: View {
     }
 }
 
+/// Pure visibility helper for hover-revealed secondary actions on completed job rows.
+enum RowActionVisibility {
+    static func revealsSecondaryActions(
+        isPrimary: Bool,
+        isHovered: Bool,
+        assistiveAccessActive: Bool
+    ) -> Bool {
+        isPrimary || isHovered || assistiveAccessActive
+    }
+
+    @MainActor static var isAssistiveAccessActive: Bool {
+        NSWorkspace.shared.isVoiceOverEnabled || NSApplication.shared.isFullKeyboardAccessEnabled
+    }
+}
+
 /// Rounded status callout container for warnings, notices, and recoverable errors.
 struct InlineCallout<Content: View>: View {
     let color: Color
     @ViewBuilder let content: Content
+
+    @Environment(\.colorSchemeContrast) private var contrast
 
     init(color: Color, @ViewBuilder content: () -> Content) {
         self.color = color
@@ -124,12 +142,15 @@ struct InlineCallout<Content: View>: View {
 
     var body: some View {
         content
-            .padding(AppSpacing.md)
+            .padding(.horizontal, AppSpacing.md)
+            .padding(.vertical, 10)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(color.opacity(AppColors.statusTintOpacity), in: RoundedRectangle(cornerRadius: AppRadius.row))
             .overlay {
-                RoundedRectangle(cornerRadius: AppRadius.row)
-                    .stroke(color.opacity(0.24), lineWidth: 1)
+                if contrast == .increased {
+                    RoundedRectangle(cornerRadius: AppRadius.row)
+                        .stroke(color.opacity(0.5), lineWidth: 1)
+                }
             }
     }
 }
