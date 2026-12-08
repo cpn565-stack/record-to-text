@@ -14,6 +14,10 @@
 - 0.2.1 build 6：完成工作保存精簡分段診斷（實際音訊範圍、前處理／雲端請求／退避耗時、固定分類的重試原因、時間標記處理結果）。最近工作重開後可複製診斷；不保存 Prompt、逐字稿、原始錯誤或雲端 URL。
 - 新增完整 `TranscriptionEngine` 雲端自適應切段整合測試：父段 `MAX_TOKENS` 後切成子段重試，只有所有子段 `STOP` 才交付正式稿；子段失敗或達最大切段深度時維持 fail-closed 並保留 recovery。
 
+### Changed
+
+- 0.2.1 build 27：主視窗視覺減噪與層次整理（見 `docs/archive/ui-polish-spec-2026-12-08.md`，涵蓋 UI-01～UI-12）：拖放進件區改為三段模式（空狀態 `hero`／僅有歷史紀錄 `standard` 單列橫向／排隊或執行中 `compact`）並移除框中框；新增淺色模式畫布底色（`AppColors.canvas`）與共用 `AppCardSurface` 卡片表面、統一 `AppCard`／`AppRadius`／`adaptiveGlassSurface` 設計 token；「文字檔／檔案已移除」紀錄改為灰色精簡列、僅原始錄音移除時維持綠勾並改標輸出行徽章；`InlineCallout` 移除常態邊框並將復原資料操作與除錯複製收納至 `⋯`／右鍵選單；完成列拆分為單行狀態與輸出行（顯示 Token 與詞庫摘要），非主要完成列的預覽與打開按鈕改為滑鼠移入（或 VoiceOver／全鍵盤操作開啟）時顯示且保留佔位；「已結束」標題列整合為單一「整理」選單；降低設定膠囊空值與啟用態色彩強度並移除多餘 `+` 號；修正工具列模型與思考強度膠囊圖示，移除重複自訂箭頭並補上開頭 `brain` 圖示。
+
 ### Fixed
 
 - 0.2.1 build 26：完成 15 項端對端可靠性、資安隱私與打包品質強化（見 `docs/optimization-spec-2026-12-08.md`）：
