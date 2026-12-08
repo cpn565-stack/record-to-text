@@ -1,40 +1,90 @@
 import SwiftUI
 
 struct DropZoneView: View {
+    enum Mode: Equatable {
+        case hero
+        case standard
+        case compact
+    }
+
+    static func resolveMode(hasQueuedOrActiveWork: Bool, hasAnyHistory: Bool) -> Mode {
+        if hasQueuedOrActiveWork {
+            return .compact
+        }
+        return hasAnyHistory ? .standard : .hero
+    }
+
     let isTargeted: Bool
-    let compact: Bool
+    let mode: Mode
     let showOnboardingSteps: Bool
     let chooseFiles: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorSchemeContrast) private var contrast
 
+    private var showsDropFrame: Bool {
+        mode == .hero || isTargeted
+    }
+
+    private var frameCornerRadius: CGFloat {
+        mode == .hero ? AppRadius.composer : AppRadius.row
+    }
+
+    private var verticalPadding: CGFloat {
+        switch mode {
+        case .hero:
+            return AppSpacing.xxl
+        case .standard, .compact:
+            return isTargeted ? AppSpacing.sm : 0
+        }
+    }
+
+    private var horizontalPadding: CGFloat {
+        switch mode {
+        case .hero:
+            return AppSpacing.lg
+        case .standard, .compact:
+            return isTargeted ? AppSpacing.sm : 0
+        }
+    }
+
     var body: some View {
         Group {
-            if compact {
-                compactContent
-            } else {
+            switch mode {
+            case .hero:
                 heroContent
+            case .standard:
+                standardContent
+            case .compact:
+                compactContent
             }
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, compact ? AppSpacing.md : AppSpacing.xxl)
-        .padding(.horizontal, compact ? AppSpacing.md : AppSpacing.lg)
-        .background(
-            isTargeted ? AppColors.accent.opacity(AppColors.statusTintOpacity) : AppColors.windowBackground.opacity(0.6),
-            in: RoundedRectangle(cornerRadius: compact ? AppRadius.row : AppRadius.composer)
-        )
-        .overlay {
-            RoundedRectangle(cornerRadius: compact ? AppRadius.row : AppRadius.composer)
-                .strokeBorder(
-                    isTargeted ? AppColors.accent : AppColors.hairlineBorder(colorSchemeContrast: contrast),
-                    style: StrokeStyle(lineWidth: isTargeted ? 2 : 1, dash: [7, 5])
-                )
+        .padding(.vertical, verticalPadding)
+        .padding(.horizontal, horizontalPadding)
+        .background {
+            if showsDropFrame {
+                RoundedRectangle(cornerRadius: frameCornerRadius)
+                    .fill(
+                        isTargeted
+                            ? AppColors.accent.opacity(AppColors.statusTintOpacity)
+                            : AppColors.windowBackground.opacity(0.6)
+                    )
+            }
         }
-        .contentShape(RoundedRectangle(cornerRadius: compact ? AppRadius.row : AppRadius.composer))
+        .overlay {
+            if showsDropFrame {
+                RoundedRectangle(cornerRadius: frameCornerRadius)
+                    .strokeBorder(
+                        isTargeted ? AppColors.accent : AppColors.hairlineBorder(colorSchemeContrast: contrast),
+                        style: StrokeStyle(lineWidth: isTargeted ? 2 : 1, dash: [7, 5])
+                    )
+            }
+        }
+        .contentShape(RoundedRectangle(cornerRadius: frameCornerRadius))
         .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: isTargeted)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(compact ? "加入更多錄音檔拖放區" : "錄音檔拖放區")
+        .accessibilityLabel(mode == .compact ? "加入更多錄音檔拖放區" : "錄音檔拖放區")
         .accessibilityValue("支援 M4A、MP3、WAV、AAC、FLAC")
         .accessibilityHint("可將錄音檔拖入視窗，或點選選擇錄音檔按鈕")
     }
@@ -75,6 +125,35 @@ struct DropZoneView: View {
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("使用步驟：一、調整詞庫或背景；二、拖入錄音；三、點擊開始轉文字")
             }
+        }
+    }
+
+    private var standardContent: some View {
+        HStack(spacing: AppSpacing.md) {
+            RoundedRectangle(cornerRadius: AppRadius.row)
+                .fill(AppColors.accent.opacity(0.10))
+                .frame(width: 40, height: 40)
+                .overlay {
+                    Image(systemName: isTargeted ? "arrow.down.doc.fill" : "waveform.badge.plus")
+                        .font(.system(size: 20, weight: .regular))
+                        .symbolRenderingMode(.hierarchical)
+                        .foregroundStyle(AppColors.accent)
+                }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(isTargeted ? "放開以加入佇列" : "將錄音拖入視窗")
+                    .font(.headline)
+                Text("或按 ⌘O 選擇 · M4A、MP3、WAV、AAC、FLAC")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer(minLength: AppSpacing.sm)
+
+            Button("選擇錄音檔…", action: chooseFiles)
+                .buttonStyle(.borderedProminent)
+                .controlSize(.regular)
+                .help("選擇一或多個錄音檔加入佇列（⌘O）")
         }
     }
 

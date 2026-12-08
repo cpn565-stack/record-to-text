@@ -1,29 +1,42 @@
 import RecordToTextCore
 import SwiftUI
 
-/// Top intake composer combining the adaptive Hero/Compact drop zone and Progressive-Disclosure setting chips.
+/// Top intake composer combining the three-mode drop zone (hero / standard / compact)
+/// and Progressive-Disclosure setting chips inside a single card surface.
 struct ComposerView: View {
     @ObservedObject var viewModel: AppViewModel
     let isDropTargeted: Bool
 
-    /// Hero drop zone stays open whenever nothing is actively queued or running,
-    /// even when completed history items are listed below (fixes D-04).
-    private var isCompactDropZone: Bool {
+    private var hasQueuedOrActiveWork: Bool {
         viewModel.hasQueuedJobs || viewModel.hasActiveJob
     }
 
-    private var isCompletelyEmpty: Bool {
-        viewModel.jobs.isEmpty && viewModel.recentJobs.isEmpty
+    private var hasAnyHistory: Bool {
+        !(viewModel.jobs.isEmpty && viewModel.recentJobs.isEmpty)
+    }
+
+    /// D-04 (keeping a clear intake entry when only history rows exist) is now addressed
+    /// by `.standard`, which provides a prominent action button in a single horizontal row
+    /// while the entire window remains a drop target.
+    private var dropZoneMode: DropZoneView.Mode {
+        DropZoneView.resolveMode(
+            hasQueuedOrActiveWork: hasQueuedOrActiveWork,
+            hasAnyHistory: hasAnyHistory
+        )
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: AppSpacing.md) {
             DropZoneView(
                 isTargeted: isDropTargeted,
-                compact: isCompactDropZone,
-                showOnboardingSteps: isCompletelyEmpty,
+                mode: dropZoneMode,
+                showOnboardingSteps: dropZoneMode == .hero,
                 chooseFiles: { viewModel.chooseAudioFiles() }
             )
+
+            if dropZoneMode != .hero {
+                Divider()
+            }
 
             SettingChipsBar(viewModel: viewModel)
         }
