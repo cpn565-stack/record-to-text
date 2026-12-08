@@ -4,15 +4,63 @@ import SwiftUI
 struct AppCard<Content: View>: View {
     @ViewBuilder let content: Content
 
+    @Environment(\.colorSchemeContrast) private var contrast
+
     var body: some View {
         content
-            .padding(16)
+            .padding(AppSpacing.lg)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 13))
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: AppRadius.card))
             .overlay {
-                RoundedRectangle(cornerRadius: 13)
-                    .stroke(Color(nsColor: .separatorColor).opacity(0.55), lineWidth: 1)
+                RoundedRectangle(cornerRadius: AppRadius.card)
+                    .stroke(AppColors.cardBorder(colorSchemeContrast: contrast), lineWidth: 1)
             }
+    }
+}
+
+/// Elevated main-window card surface with hairline border and subtle light-mode drop shadow.
+struct AppCardSurface: ViewModifier {
+    var radius: CGFloat = AppRadius.row
+    var fill: Color = AppColors.cardBackground
+    var borderColor: Color? = nil
+    var borderWidth: CGFloat = 1
+
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.colorScheme) private var scheme
+
+    func body(content: Content) -> some View {
+        content
+            .background(fill, in: RoundedRectangle(cornerRadius: radius))
+            .overlay {
+                RoundedRectangle(cornerRadius: radius)
+                    .stroke(
+                        borderColor ?? AppColors.cardBorder(colorSchemeContrast: contrast),
+                        lineWidth: borderWidth
+                    )
+            }
+            .shadow(
+                color: .black.opacity(scheme == .dark || contrast == .increased ? 0 : 0.05),
+                radius: 2,
+                y: 1
+            )
+    }
+}
+
+extension View {
+    func appCardSurface(
+        radius: CGFloat = AppRadius.row,
+        fill: Color = AppColors.cardBackground,
+        borderColor: Color? = nil,
+        borderWidth: CGFloat = 1
+    ) -> some View {
+        modifier(
+            AppCardSurface(
+                radius: radius,
+                fill: fill,
+                borderColor: borderColor,
+                borderWidth: borderWidth
+            )
+        )
     }
 }
 

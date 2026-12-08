@@ -33,7 +33,7 @@ struct MainView: View {
             .padding(.vertical, AppSpacing.xl)
             .frame(maxWidth: .infinity)
         }
-        .background(AppColors.windowBackground)
+        .background(AppColors.canvas)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if QueueActionBar.shouldShow(for: viewModel) {
                 QueueActionBar(viewModel: viewModel)

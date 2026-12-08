@@ -9,7 +9,6 @@ struct RecentJobRow: View {
     var onQuickLook: ((URL) -> Void)? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.colorSchemeContrast) private var contrast
 
     @State private var isDeletePresented = false
     // Filesystem stats are captured once per row (and when the summary
@@ -27,11 +26,7 @@ struct RecentJobRow: View {
             diagnosticsSection
         }
         .padding(AppSpacing.md)
-        .background(AppColors.cardBackground, in: RoundedRectangle(cornerRadius: AppRadius.row))
-        .overlay {
-            RoundedRectangle(cornerRadius: AppRadius.row)
-                .stroke(AppColors.hairlineBorder(colorSchemeContrast: contrast), lineWidth: 1)
-        }
+        .appCardSurface(radius: AppRadius.row)
         .confirmationDialog(
             "從列表刪除這筆工作？",
             isPresented: $isDeletePresented,

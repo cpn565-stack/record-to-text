@@ -12,8 +12,27 @@ enum AppColors {
     static let neutral = Color.secondary
 
     static let windowBackground = Color(nsColor: .windowBackgroundColor)
+    static let canvas = Color(nsColor: NSColor(name: "RecordToTextCanvas") { appearance in
+        let match = appearance.bestMatch(from: [
+            .aqua,
+            .darkAqua,
+            .accessibilityHighContrastAqua,
+            .accessibilityHighContrastDarkAqua
+        ])
+        switch match {
+        case .aqua:
+            return NSColor(white: 0.955, alpha: 1)
+        default:
+            return .windowBackgroundColor
+        }
+    })
     static let cardBackground = Color(nsColor: .controlBackgroundColor)
     static let insetSurface = Color(nsColor: .textBackgroundColor).opacity(0.65)
+
+    static func cardBorder(colorSchemeContrast: ColorSchemeContrast = .standard) -> Color {
+        let opacity = colorSchemeContrast == .increased ? 0.9 : 0.35
+        return Color(nsColor: .separatorColor).opacity(opacity)
+    }
 
     static func hairlineBorder(colorSchemeContrast: ColorSchemeContrast = .standard) -> Color {
         let opacity = colorSchemeContrast == .increased ? 0.9 : 0.5
@@ -25,13 +44,9 @@ enum AppColors {
 }
 
 extension View {
-    /// Applies a subtle glass-ready surface on macOS 26+ with a material fallback on macOS 14–15.
-    @ViewBuilder
+    /// Applies a subtle material surface on macOS 14+; converged to a single branch
+    /// until native glass is adopted under a future macOS 26 SDK target.
     func adaptiveGlassSurface<S: Shape>(in shape: S) -> some View {
-        if #available(macOS 26.0, *) {
-            self.background(.regularMaterial, in: shape)
-        } else {
-            self.background(.regularMaterial, in: shape)
-        }
+        self.background(.regularMaterial, in: shape)
     }
 }

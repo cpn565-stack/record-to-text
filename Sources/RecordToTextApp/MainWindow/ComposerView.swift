@@ -6,8 +6,6 @@ struct ComposerView: View {
     @ObservedObject var viewModel: AppViewModel
     let isDropTargeted: Bool
 
-    @Environment(\.colorSchemeContrast) private var contrast
-
     /// Hero drop zone stays open whenever nothing is actively queued or running,
     /// even when completed history items are listed below (fixes D-04).
     private var isCompactDropZone: Bool {
@@ -31,10 +29,6 @@ struct ComposerView: View {
         }
         .padding(AppSpacing.lg)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(AppColors.cardBackground, in: RoundedRectangle(cornerRadius: AppRadius.composer))
-        .overlay {
-            RoundedRectangle(cornerRadius: AppRadius.composer)
-                .stroke(AppColors.hairlineBorder(colorSchemeContrast: contrast), lineWidth: 1)
-        }
+        .appCardSurface(radius: AppRadius.composer)
     }
 }

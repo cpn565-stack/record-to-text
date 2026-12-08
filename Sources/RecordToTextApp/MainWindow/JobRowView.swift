@@ -10,7 +10,6 @@ struct JobRowView: View {
     var onQuickLook: ((URL) -> Void)? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.colorSchemeContrast) private var contrast
 
     @State private var isDeleteRecoveryPresented = false
     @State private var isDeleteJobPresented = false
@@ -36,11 +35,12 @@ struct JobRowView: View {
     var body: some View {
         rowContent
             .padding(AppSpacing.md)
-            .background(rowBackground, in: RoundedRectangle(cornerRadius: AppRadius.row))
-            .overlay {
-                RoundedRectangle(cornerRadius: AppRadius.row)
-                    .stroke(rowBorderColor, lineWidth: isCompletionHighlighted ? 1.5 : 1)
-            }
+            .appCardSurface(
+                radius: AppRadius.row,
+                fill: rowBackground,
+                borderColor: rowBorderColor,
+                borderWidth: isCompletionHighlighted ? 1.5 : 1
+            )
             .overlay(alignment: .leading) {
                 if isRunningJob {
                     Capsule()
@@ -98,11 +98,11 @@ struct JobRowView: View {
         return AppColors.cardBackground
     }
 
-    private var rowBorderColor: Color {
+    private var rowBorderColor: Color? {
         if isCompletionHighlighted {
             return AppColors.success.opacity(0.60)
         }
-        return AppColors.hairlineBorder(colorSchemeContrast: contrast)
+        return nil
     }
 
     private var rowContent: some View {
