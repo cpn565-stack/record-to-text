@@ -111,7 +111,7 @@ public enum OutputContractValidator {
     private static func hasPromptEcho(text: String, prompt: String, explicitTerms: [String]? = nil) -> Bool {
         // App-generated time headings must not hide a leading prompt/glossary echo.
         let text = text.replacingOccurrences(
-            of: #"(?m)^\[\d{2,}:\d{2}:\d{2} - \d{2,}:\d{2}:\d{2}\][\t ]*$"#,
+            of: #"(?m)^\[\d{2,}:\d{2}(?::\d{2})? - \d{2,}:\d{2}(?::\d{2})?\][\t ]*$"#,
             with: "",
             options: .regularExpression
         )
@@ -200,31 +200,49 @@ public enum OutputContractValidator {
         text: String,
         terms: [String]
     ) -> Bool {
+        guard terms.count >= 2 else {
+            return false
+        }
         var remainder = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        var consumedSeparatorAfterTerm = false
 
-        for term in terms {
-            while let first = remainder.first,
-                  isGlossarySeparator(first)
-            {
-                remainder.removeFirst()
-                consumedSeparatorAfterTerm = true
+        for (index, term) in terms.enumerated() {
+            if index >= 1 {
+                var consumedSeparator = false
+                while let first = remainder.first,
+                      isGlossaryListSeparator(first)
+                {
+                    remainder.removeFirst()
+                    consumedSeparator = true
+                }
+                guard consumedSeparator else {
+                    return false
+                }
             }
             guard remainder.hasPrefix(term) else {
                 return false
             }
             remainder.removeFirst(term.count)
-            consumedSeparatorAfterTerm = false
         }
 
+        var consumedTrailingSeparator = false
+        var consumedBlockTerminator = false
         while let first = remainder.first,
-              isGlossarySeparator(first)
+              isGlossaryListSeparator(first) || isGlossaryBlockTerminator(first)
         {
+            if isGlossaryBlockTerminator(first) {
+                consumedBlockTerminator = true
+            }
+            consumedTrailingSeparator = true
             remainder.removeFirst()
-            consumedSeparatorAfterTerm = true
         }
 
-        return remainder.isEmpty || consumedSeparatorAfterTerm
+        if remainder.isEmpty {
+            return true
+        }
+        if terms.count >= 4 {
+            return consumedTrailingSeparator
+        }
+        return consumedBlockTerminator
     }
 
     private static func removingWhitespace(from value: String) -> String {
@@ -235,10 +253,17 @@ public enum OutputContractValidator {
         )
     }
 
-    private static func isGlossarySeparator(_ character: Character) -> Bool {
+    private static func isGlossaryListSeparator(_ character: Character) -> Bool {
         character.unicodeScalars.allSatisfy { scalar in
             CharacterSet.whitespacesAndNewlines.contains(scalar)
-                || "。．.!！?？；;,:：,，、|/".unicodeScalars.contains(scalar)
+                || ",，、;；|/。．.".unicodeScalars.contains(scalar)
+        }
+    }
+
+    private static func isGlossaryBlockTerminator(_ character: Character) -> Bool {
+        character.unicodeScalars.allSatisfy { scalar in
+            CharacterSet.newlines.contains(scalar)
+                || "。．.!！?？；;".unicodeScalars.contains(scalar)
         }
     }
 }

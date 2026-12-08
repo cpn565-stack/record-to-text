@@ -500,7 +500,7 @@ public enum LocalCheckpointPlanner {
         silencePlan: LocalSilencePlan? = nil,
         normalizedPCMSHA256: String? = nil,
         fileManager: FileManager = .default
-    ) throws -> (manifest: LocalCheckpointManifest, loadedExisting: Bool) {
+    ) throws -> (manifest: LocalCheckpointManifest, effectiveIdentity: LocalIdentityDocument, loadedExisting: Bool) {
         let hasIdentity = fileManager.fileExists(atPath: layout.identityURL.path)
         let hasManifest = fileManager.fileExists(atPath: layout.manifestURL.path)
         guard hasIdentity || hasManifest else {
@@ -515,7 +515,7 @@ public enum LocalCheckpointPlanner {
                 normalizedPCMSHA256: normalizedPCMSHA256,
                 fileManager: fileManager
             )
-            return (manifest, false)
+            return (manifest, identity, false)
         }
         guard hasIdentity, hasManifest else {
             throw LocalCheckpointError.invalidField(
@@ -528,7 +528,7 @@ public enum LocalCheckpointPlanner {
             at: layout.identityURL,
             fileManager: fileManager
         )
-        guard loaded.digest == LocalDigest.sha256(identity.canonicalBytes()) else {
+        guard loaded.document.isResumeCompatible(with: identity) else {
             throw LocalPlannerError.frozenIdentityChanged(path: layout.identityURL.path)
         }
         let manifest = try LocalCheckpointValidator.loadManifest(
@@ -540,8 +540,13 @@ public enum LocalCheckpointPlanner {
             identity: loaded.document,
             identityDigest: loaded.digest
         )
-        _ = try LocalSilenceValidation.load(layout: layout, manifest: manifest, identity: loaded.document)
-        return (manifest, true)
+        _ = try LocalSilenceValidation.load(
+            layout: layout,
+            manifest: manifest,
+            identity: loaded.document,
+            fileManager: fileManager
+        )
+        return (manifest, loaded.document, true)
     }
 
     /// Read a frozen manifest without freezing anything.

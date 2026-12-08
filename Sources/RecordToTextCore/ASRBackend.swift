@@ -815,6 +815,7 @@ public final class HelperASRBackend {
             persistentSession = nil
             return current
         }
+        oldSession?.cancel()
         oldSession?.stop()
     }
 
@@ -924,7 +925,7 @@ public final class HelperASRBackend {
     }
 
     public func cancelCurrentJob() {
-        persistentSession?.cancel()
+        recyclePersistentSession()
         runner.cancelCurrent()
     }
 

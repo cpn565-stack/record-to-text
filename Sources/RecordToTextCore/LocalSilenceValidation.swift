@@ -67,11 +67,11 @@ public enum LocalSilenceValidation {
         }
     }
 
-    public static func load(layout: LocalCheckpointLayout, manifest: LocalCheckpointManifest, identity: LocalIdentityDocument) throws -> VerifiedLocalSilence? {
+    public static func load(layout: LocalCheckpointLayout, manifest: LocalCheckpointManifest, identity: LocalIdentityDocument, fileManager: FileManager = .default) throws -> VerifiedLocalSilence? {
         try validateReference(manifest)
         guard let relative = manifest.silencePlanRelativePath, let expected = manifest.silencePlanDigest else { return nil }
         let url = try layout.resolve(relativePath: relative)
-        let bytes = try LocalCheckpointValidator.readBytes(at: url)
+        let bytes = try LocalCheckpointValidator.readBytes(at: url, fileManager: fileManager)
         let actual = LocalDigest.sha256(bytes)
         guard actual == expected else {
             throw LocalCheckpointError.digestMismatch(kind: "silence-plan.json", expected: expected, actual: actual)

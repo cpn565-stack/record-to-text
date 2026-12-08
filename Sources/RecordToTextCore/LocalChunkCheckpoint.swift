@@ -35,7 +35,7 @@ public enum LocalChunkCheckpoint {
         return checkpointDirectory
     }
 
-    public static func containsUsableCheckpoint(
+    public static func containsUsableV1Checkpoint(
         in recoveryDirectory: URL,
         fileManager: FileManager = .default
     ) -> Bool {
@@ -51,6 +51,19 @@ public enum LocalChunkCheckpoint {
             url.lastPathComponent.hasSuffix(fileSuffix)
                 && isStructurallyUsable(url, fileManager: fileManager)
         }
+    }
+
+    public static func containsUsableCheckpoint(
+        in recoveryDirectory: URL,
+        fileManager: FileManager = .default
+    ) -> Bool {
+        containsUsableV1Checkpoint(
+            in: recoveryDirectory,
+            fileManager: fileManager
+        ) || LocalCheckpointValidator.containsUsableCheckpointV2(
+            in: recoveryDirectory,
+            fileManager: fileManager
+        )
     }
 
     private struct Payload: Decodable {

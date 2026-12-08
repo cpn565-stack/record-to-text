@@ -157,6 +157,7 @@ final class AppViewModel: ObservableObject {
     private let fileManager: FileManager
     private let modelDownloadRunner: ProcessRunner
     private let idleEngineReleaseDelay: Duration
+    private let includeSystemAudioTools: Bool
 
     private var queueTask: Task<Void, Never>?
     private var activeExecutionTask: Task<PipelineResult, Error>?
@@ -204,7 +205,8 @@ final class AppViewModel: ObservableObject {
         queueSleep: QueueCompletionSleepCoordinator? = nil,
         outputDirectoryChooser: (() -> URL?)? = nil,
         modelDownloadRunner: ProcessRunner = ProcessRunner(),
-        idleEngineReleaseDelay: Duration = .seconds(300)
+        idleEngineReleaseDelay: Duration = .seconds(300),
+        includeSystemAudioTools: Bool = true
     ) {
         self.paths = paths
         self.systemTempRoot = systemTempRoot
@@ -215,6 +217,7 @@ final class AppViewModel: ObservableObject {
         self.credentialStore = credentialStore
         self.modelDownloadRunner = modelDownloadRunner
         self.idleEngineReleaseDelay = idleEngineReleaseDelay
+        self.includeSystemAudioTools = includeSystemAudioTools
         let settingsRepository = JSONRepository<AppSettings>(url: paths.settings)
         let jobLedgerRepository = JSONRepository<JobLedgerCollection>(url: paths.jobLedger)
         self.settingsRepository = settingsRepository
@@ -1519,9 +1522,18 @@ final class AppViewModel: ObservableObject {
                 return
             }
 
-            let runtime = runtimeCandidate()
+            let ffprobeURL = try RuntimeEnvironment.resolveComponent(
+                .ffprobe,
+                paths: paths,
+                settings: settings,
+                bundledHelperURL: bundledHelperURL,
+                bundledFFmpegURL: bundledFFmpegURL,
+                bundledFFprobeURL: bundledFFprobeURL,
+                includeSystemAudioTools: includeSystemAudioTools,
+                fileManager: fileManager
+            )
             let metadata = try await AudioProbeService(
-                executableURL: runtime.ffprobe
+                executableURL: ffprobeURL
             ).probe(job.sourceURL)
             guard metadata.duration >= 2 else {
                 alert = UserFacingAlert(
@@ -3158,11 +3170,30 @@ final class AppViewModel: ObservableObject {
             modelDownloadProgressLine = "正在下載 \(modelID)…"
         }
 
-        let runtime = runtimeCandidate()
-        guard fileManager.isExecutableFile(atPath: runtime.python.path) else {
-            modelDownloadPhase = .failed(
-                "找不到 Python（\(runtime.python.path)）。請開啟 Developer Mode 並準備 mlx-audio-env。"
+        let pythonURL: URL
+        do {
+            pythonURL = try RuntimeEnvironment.resolveComponent(
+                .python,
+                paths: paths,
+                settings: settings,
+                bundledHelperURL: bundledHelperURL,
+                bundledFFmpegURL: bundledFFmpegURL,
+                bundledFFprobeURL: bundledFFprobeURL,
+                includeSystemAudioTools: includeSystemAudioTools,
+                fileManager: fileManager
             )
+        } catch let error as RuntimeEnvironmentError {
+            if case .missingComponents = error {
+                let candidatePython = runtimeCandidate().python
+                modelDownloadPhase = .failed(
+                    "找不到 Python（\(candidatePython.path)）。請開啟 Developer Mode 並準備 mlx-audio-env。"
+                )
+            } else {
+                modelDownloadPhase = .failed(error.localizedDescription)
+            }
+            return
+        } catch {
+            modelDownloadPhase = .failed(error.localizedDescription)
             return
         }
 
@@ -3179,7 +3210,10 @@ final class AppViewModel: ObservableObject {
         print(path)
         """
 
-        let environment = modelDownloadEnvironment(modelsDirectory: modelsDirectory)
+        let environment = modelDownloadEnvironment(
+            modelsDirectory: modelsDirectory,
+            pythonURL: pythonURL
+        )
         var arguments = ["-u", "-c", script, modelID]
         if let revision, !revision.isEmpty {
             arguments.append(revision)
@@ -3189,7 +3223,7 @@ final class AppViewModel: ObservableObject {
 
         do {
             _ = try await modelDownloadRunner.run(
-                executableURL: runtime.python,
+                executableURL: pythonURL,
                 arguments: arguments,
                 environment: environment,
                 requireSuccess: true,
@@ -3305,7 +3339,8 @@ final class AppViewModel: ObservableObject {
     internal func modelDownloadEnvironment(
         modelsDirectory: URL,
         inheritedEnvironment: [String: String] = ProcessInfo.processInfo.environment,
-        fileManager: FileManager? = nil
+        fileManager: FileManager? = nil,
+        pythonURL: URL? = nil
     ) -> [String: String] {
         var environment: [String: String] = [:]
         for key in [
@@ -3326,8 +3361,9 @@ final class AppViewModel: ObservableObject {
             inherited: inheritedEnvironment,
             fileManager: fileManager ?? self.fileManager
         )
+        let resolvedPython = pythonURL ?? runtimeCandidate().python
         let pathParts = [
-            runtimeCandidate().python.deletingLastPathComponent().path,
+            resolvedPython.deletingLastPathComponent().path,
             "/usr/bin",
             "/bin",
             "/usr/sbin",
@@ -3430,6 +3466,7 @@ final class AppViewModel: ObservableObject {
             bundledHelperURL: bundledHelperURL,
             bundledFFmpegURL: bundledFFmpegURL,
             bundledFFprobeURL: bundledFFprobeURL,
+            includeSystemAudioTools: includeSystemAudioTools,
             fileManager: fileManager
         )
     }

@@ -3352,7 +3352,7 @@ extension TranscriptionEngine {
 
         let metadata = RecoveryMetadata(
             schemaVersion: 1,
-            jobID: job.id,
+            jobID: UUID(uuidString: recoveryDirectory.lastPathComponent) ?? job.id,
             sourcePath: job.sourcePath,
             sourceSlice: job.sourceSlice,
             failureStage: stage.rawValue,
@@ -4056,7 +4056,7 @@ extension TranscriptionEngine {
         let layout = LocalCheckpointLayout(recoveryDirectory: recoveryDirectory)
         let formatter = ISO8601DateFormatter()
         let freezeStarted = Date()
-        let (manifest, loadedExisting) = try LocalCheckpointPlanner.openOrFreeze(
+        let (manifest, effectiveIdentity, loadedExisting) = try LocalCheckpointPlanner.openOrFreeze(
             layout: layout,
             identity: identity,
             roots: rootPlans,
@@ -4105,7 +4105,7 @@ extension TranscriptionEngine {
         }
         return LocalV2Plan(
             layout: layout,
-            identity: identity,
+            identity: effectiveIdentity,
             manifest: manifest,
             roots: effectiveRoots
         )

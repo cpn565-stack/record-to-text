@@ -375,6 +375,83 @@ public enum RuntimeEnvironment {
         return runtime
     }
 
+    public static func resolveComponent(
+        _ component: RuntimeComponent,
+        paths: ApplicationPaths,
+        settings: AppSettings,
+        bundledHelperURL: URL?,
+        bundledFFmpegURL: URL? = nil,
+        bundledFFprobeURL: URL? = nil,
+        includeSystemAudioTools: Bool = true,
+        developerRuntimeDiscovery: DeveloperRuntimeDiscovery? = nil,
+        releaseRuntimeVerifier: ((ResolvedRuntime) throws -> Void)? = nil,
+        fileManager: FileManager = .default
+    ) throws -> URL {
+        let runtime = candidate(
+            paths: paths,
+            settings: settings,
+            bundledHelperURL: bundledHelperURL,
+            bundledFFmpegURL: bundledFFmpegURL,
+            bundledFFprobeURL: bundledFFprobeURL,
+            includeSystemAudioTools: includeSystemAudioTools,
+            developerRuntimeDiscovery: developerRuntimeDiscovery,
+            fileManager: fileManager
+        )
+        let candidateURL: URL?
+        switch component {
+        case .python:
+            candidateURL = runtime.python
+        case .ffmpeg:
+            candidateURL = runtime.ffmpeg
+        case .ffprobe:
+            candidateURL = runtime.ffprobe
+        case .opencc:
+            candidateURL = runtime.opencc
+        case .helper:
+            candidateURL = runtime.helper
+        case .gcloud:
+            candidateURL = runtime.gcloud
+                ?? GCloudAuthService(customGCloudPath: settings.customGCloudPath)
+                    .resolveGCloudURL(fileManager: fileManager)
+        }
+        guard let resolvedURL = candidateURL else {
+            throw RuntimeEnvironmentError.missingComponents([
+                EnvironmentComponentReport(
+                    component: component,
+                    path: "",
+                    isAvailable: false,
+                    detail: "找不到或無法執行"
+                )
+            ])
+        }
+        let executable = component == .helper
+            ? fileManager.fileExists(atPath: resolvedURL.path)
+            : fileManager.isExecutableFile(atPath: resolvedURL.path)
+        guard executable else {
+            throw RuntimeEnvironmentError.missingComponents([
+                EnvironmentComponentReport(
+                    component: component,
+                    path: resolvedURL.path,
+                    isAvailable: false,
+                    detail: "找不到或無法執行"
+                )
+            ])
+        }
+        if runtime.managedComponents.contains(component) {
+            guard let releaseRuntimeVerifier else {
+                throw RuntimeEnvironmentError.releaseRuntimeNotVerified
+            }
+            do {
+                try releaseRuntimeVerifier(runtime)
+            } catch {
+                throw RuntimeEnvironmentError.releaseRuntimeVerificationFailed(
+                    error.localizedDescription
+                )
+            }
+        }
+        return resolvedURL
+    }
+
     public static func inspect(
         _ runtime: ResolvedRuntime,
         backendType: ASRBackendType = .googleAIStudio,

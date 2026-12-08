@@ -346,6 +346,18 @@ public struct LocalIdentityDocument: Codable, Equatable, Sendable, CanonicalJSON
     /// Digest of the whole frozen document. Resume decisions compare the
     /// narrower `inference.digest` so presentation changes stay free.
     public var digest: String { LocalDigest.sha256(self) }
+
+    public func isResumeCompatible(with candidate: LocalIdentityDocument) -> Bool {
+        schemaVersion == candidate.schemaVersion
+            && source.sourceSHA256 == candidate.source.sourceSHA256
+            && source.sourceByteCount == candidate.source.sourceByteCount
+            && source.normalizationProfile == candidate.source.normalizationProfile
+            && source.decoder == candidate.source.decoder
+            && source.workStartSample == candidate.source.workStartSample
+            && source.workEndSample == candidate.source.workEndSample
+            && normalizationProfile == candidate.normalizationProfile
+            && inference.digest == candidate.inference.digest
+    }
 }
 
 extension LocalNormalizationProfile: CanonicalJSONRepresentable {

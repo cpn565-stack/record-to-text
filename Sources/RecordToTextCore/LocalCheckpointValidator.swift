@@ -201,13 +201,68 @@ public enum LocalCheckpointValidator {
             LocalChunkCheckpoint.directoryName,
             isDirectory: true
         )
-        guard LocalChunkCheckpoint.containsUsableCheckpoint(
+        guard LocalChunkCheckpoint.containsUsableV1Checkpoint(
             in: recoveryDirectory,
             fileManager: fileManager
         ) else {
             return nil
         }
         return directory
+    }
+
+    public static func containsUsableCheckpointV2(
+        in recoveryDirectory: URL,
+        fileManager: FileManager = .default
+    ) -> Bool {
+        let layout = LocalCheckpointLayout(recoveryDirectory: recoveryDirectory)
+        guard fileManager.fileExists(atPath: layout.identityURL.path),
+              fileManager.fileExists(atPath: layout.manifestURL.path)
+        else {
+            return false
+        }
+        do {
+            let loadedIdentity = try loadIdentity(
+                at: layout.identityURL,
+                fileManager: fileManager
+            )
+            let manifest = try loadManifest(
+                at: layout.manifestURL,
+                fileManager: fileManager
+            )
+            try validate(
+                manifest: manifest,
+                identity: loadedIdentity.document,
+                identityDigest: loadedIdentity.digest
+            )
+            let silence = try LocalSilenceValidation.load(
+                layout: layout,
+                manifest: manifest,
+                identity: loadedIdentity.document,
+                fileManager: fileManager
+            )
+            for root in manifest.roots {
+                let stateURL = try layout.resolve(relativePath: root.stateRelativePath)
+                guard fileManager.fileExists(atPath: stateURL.path) else {
+                    continue
+                }
+                let rootState = try loadRootState(at: stateURL, fileManager: fileManager)
+                _ = try validate(
+                    rootState: rootState,
+                    plan: root,
+                    manifest: manifest,
+                    silence: silence
+                )
+                let leaves = effectiveLeaves(in: rootState)
+                if leaves.contains(where: {
+                    $0.state == .completed || $0.state == .verifiedSilence || $0.state == .gap
+                }) {
+                    return true
+                }
+            }
+            return false
+        } catch {
+            return false
+        }
     }
 
     // MARK: Manifest validation
