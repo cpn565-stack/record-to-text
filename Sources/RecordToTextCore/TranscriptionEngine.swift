@@ -1669,7 +1669,8 @@ public final class TranscriptionEngine {
         func runSummaryOnAIStudio(
             modelID: String,
             priorRetryCount: Int,
-            routeFallbackReason: String?
+            routeFallbackReason: String?,
+            attemptsBox: CloudModelAttempts = CloudModelAttempts()
         ) async throws -> CloudTranscriptionResult {
             let currentUseFilesAPI = usesCustomGoogleAIStudioBackend
                 ? googleAIStudioBackend.getConfiguration().useFilesAPI
@@ -1688,18 +1689,18 @@ public final class TranscriptionEngine {
                     maxRateLimitSends: 2
                 )
             )
-            return try await CloudNetworkContext.$segmentAttempts.withValue(CloudModelAttempts()) {
+            return try await CloudNetworkContext.$segmentAttempts.withValue(attemptsBox) {
                 try await GeminiGenerationRetry.run(
                     preferredModelID: modelID,
                     fallbackPolicy: .disabled,
                     maxRateLimitSends: 2,
                     serviceName: "Google AI Studio 摘要",
                     logger: logger
-                ) { _, retryCount, _ in
+                ) { _, _, _ in
                     try await self.googleAIStudioBackend.summarizeTranscriptDetailed(
                         completeTranscript,
                         requestedModelIDOverride: primaryModelID,
-                        priorRetryCount: priorRetryCount + retryCount,
+                        priorRetryCount: priorRetryCount,
                         routeFallbackReason: routeFallbackReason,
                         workingDirectory: workingDirectory,
                         logger: logger
@@ -1713,7 +1714,8 @@ public final class TranscriptionEngine {
             preferredLocation: String,
             priorRetryCount: Int,
             routeFallbackReason: String?,
-            fastFailover: Bool
+            fastFailover: Bool,
+            attemptsBox: CloudModelAttempts = CloudModelAttempts()
         ) async throws -> CloudTranscriptionResult {
             let (compatibleLocation, didFallbackToGlobal) = VertexAIGeminiBackend.compatibleLocation(
                 forModelID: modelID,
@@ -1739,18 +1741,18 @@ public final class TranscriptionEngine {
                     rateLimitFastFailover: fastFailover
                 )
             )
-            return try await CloudNetworkContext.$segmentAttempts.withValue(CloudModelAttempts()) {
+            return try await CloudNetworkContext.$segmentAttempts.withValue(attemptsBox) {
                 try await GeminiGenerationRetry.run(
                     preferredModelID: modelID,
                     fallbackPolicy: .disabled,
                     maxRateLimitSends: 2,
                     serviceName: "Vertex Gemini 摘要",
                     logger: logger
-                ) { _, retryCount, _ in
+                ) { _, _, _ in
                     try await self.vertexAIBackend.summarizeTranscriptDetailed(
                         completeTranscript,
                         requestedModelIDOverride: primaryModelID,
-                        priorRetryCount: priorRetryCount + retryCount,
+                        priorRetryCount: priorRetryCount,
                         routeFallbackReason: routeFallbackReason,
                         workingDirectory: workingDirectory,
                         logger: logger
@@ -1763,13 +1765,15 @@ public final class TranscriptionEngine {
             try await CloudNetworkContext.$current.withValue(summaryNetwork) {
                 switch failoverState.route {
                 case .primaryVertex:
+                    let primaryAttempts = CloudModelAttempts()
                     do {
                         return try await runSummaryOnVertex(
                             modelID: primaryModelID,
                             preferredLocation: resolvedLocation,
                             priorRetryCount: 0,
                             routeFallbackReason: nil,
-                            fastFailover: job.snapshot.vertexFastRateLimitFailover
+                            fastFailover: job.snapshot.vertexFastRateLimitFailover,
+                            attemptsBox: primaryAttempts
                         )
                     } catch {
                         if error is CancellationError || Task.isCancelled {
@@ -1780,14 +1784,19 @@ public final class TranscriptionEngine {
                         else {
                             throw error
                         }
-                        var priorSends = max(1, (error as? CloudServiceRecoveryExhausted)?.recovery.attempts ?? 1)
+                        var priorSends = max(
+                            primaryAttempts.totalGenerationSends,
+                            max(1, (error as? CloudServiceRecoveryExhausted)?.recovery.attempts ?? 1)
+                        )
                         if resolvedAIStudioKey != nil {
                             summaryNetwork.service.beginRouteFailover()
+                            let studioAttempts = CloudModelAttempts()
                             do {
                                 return try await runSummaryOnAIStudio(
                                     modelID: primaryModelID,
                                     priorRetryCount: priorSends,
-                                    routeFallbackReason: "Vertex AI HTTP 429，自動切換至 Google AI Studio"
+                                    routeFallbackReason: "Vertex AI HTTP 429，自動切換至 Google AI Studio",
+                                    attemptsBox: studioAttempts
                                 )
                             } catch {
                                 if error is CancellationError || Task.isCancelled {
@@ -1796,7 +1805,10 @@ public final class TranscriptionEngine {
                                 guard Self.shouldFailoverFromAIStudioToBackupVertex(error) else {
                                     throw error
                                 }
-                                priorSends += max(1, (error as? CloudServiceRecoveryExhausted)?.recovery.attempts ?? 1)
+                                priorSends += max(
+                                    studioAttempts.totalGenerationSends,
+                                    max(1, (error as? CloudServiceRecoveryExhausted)?.recovery.attempts ?? 1)
+                                )
                             }
                         }
                         summaryNetwork.service.beginRouteFailover()
@@ -1810,11 +1822,42 @@ public final class TranscriptionEngine {
                     }
 
                 case let .googleAIStudio(stickyModelID):
-                    return try await runSummaryOnAIStudio(
-                        modelID: stickyModelID,
-                        priorRetryCount: 0,
-                        routeFallbackReason: "Vertex AI HTTP 429，自動切換至 Google AI Studio"
-                    )
+                    let studioAttempts = CloudModelAttempts()
+                    do {
+                        return try await runSummaryOnAIStudio(
+                            modelID: stickyModelID,
+                            priorRetryCount: 0,
+                            routeFallbackReason: "Vertex AI HTTP 429，自動切換至 Google AI Studio",
+                            attemptsBox: studioAttempts
+                        )
+                    } catch {
+                        if error is CancellationError || Task.isCancelled {
+                            throw CancellationError()
+                        }
+                        guard job.snapshot.vertexFastRateLimitFailover,
+                              Self.shouldFailoverFromAIStudioToBackupVertex(error)
+                        else {
+                            throw error
+                        }
+                        let priorSends = max(
+                            studioAttempts.totalGenerationSends,
+                            max(1, (error as? CloudServiceRecoveryExhausted)?.recovery.attempts ?? 1)
+                        )
+                        update(
+                            .log(
+                                level: "warning",
+                                message: "Google AI Studio 全文摘要失敗（\(error.localizedDescription)），自動改用 Vertex AI 備援模型（\(backupModelID)）完成摘要。"
+                            )
+                        )
+                        summaryNetwork.service.beginRouteFailover()
+                        return try await runSummaryOnVertex(
+                            modelID: backupModelID,
+                            preferredLocation: resolvedLocation,
+                            priorRetryCount: priorSends,
+                            routeFallbackReason: "Vertex AI HTTP 429，自動改用備援模型 \(backupModelID)",
+                            fastFailover: false
+                        )
+                    }
 
                 case let .backupVertex(stickyModelID):
                     return try await runSummaryOnVertex(
@@ -2508,6 +2551,15 @@ public final class TranscriptionEngine {
             }
             segmentManifest.speakerRoster = speakerRoster
         }
+        func encodedPendingDiscarded(
+            _ map: [UUID: [CloudDiscardedModelUsage]]
+        ) -> [String: [CloudDiscardedModelUsage]]? {
+            let nonEmpty = map.filter { !$0.value.isEmpty }
+            guard !nonEmpty.isEmpty else { return nil }
+            return Dictionary(uniqueKeysWithValues: nonEmpty.map { ($0.key.uuidString, $0.value) })
+        }
+        var pendingDiscardedByRoot: [UUID: [CloudDiscardedModelUsage]] = resumeCheckpoint?.pendingDiscardedByRoot ?? [:]
+        segmentManifest.pendingDiscardedByRoot = encodedPendingDiscarded(pendingDiscardedByRoot)
         try writeSegmentManifest(segmentManifest, to: segmentManifestURL)
 
         if segmentPlan.requiresSplitting {
@@ -2523,7 +2575,6 @@ public final class TranscriptionEngine {
             inherited: resumeCheckpoint?.failureHistory ?? job.cloudDiagnostics?.failureHistory)
         var budgets: [UUID: CloudSegmentBudget] = [:]
         var networkContexts: [UUID: CloudNetworkRecoveryContext] = [:]
-        var pendingDiscardedUsageByRoot: [UUID: CloudUsageMetadata] = [:]
         var zeroBasedIndex = 0
         while zeroBasedIndex < segmentManifest.segments.count {
             try Task.checkCancellation()
@@ -2751,11 +2802,13 @@ public final class TranscriptionEngine {
                 )
                 try budget.commit {
                 try AtomicFileWriter.writeText(validatedText, to: transcriptURL)
-                let recordedMetadata = result.metadata.withDiscardedTruncatedUsage(
-                    pendingDiscardedUsageByRoot.removeValue(forKey: rootID)
+                let absorbedDiscarded = pendingDiscardedByRoot.removeValue(forKey: rootID)
+                let recordedMetadata = result.metadata.withDiscardedTruncatedEntries(
+                    absorbedDiscarded
                 )
                 segmentManifest.segments[segmentIndex - 1].cloudMetadata =
                     recordedMetadata
+                segmentManifest.pendingDiscardedByRoot = encodedPendingDiscarded(pendingDiscardedByRoot)
                 segmentManifest.speakerRoster = speakerRoster
                 try segmentManifest.mark(
                     segmentIndex: segmentIndex,
@@ -2794,9 +2847,15 @@ public final class TranscriptionEngine {
                 zeroBasedIndex += 1
             } catch let truncation as CloudOutputTruncatedError {
                 diagnosticCollector.recordDiscardedUsage(truncation.usage)
+                let truncatedModel = truncation.effectiveModelID
+                    ?? diagnosticCollector.currentModelID
+                    ?? job.snapshot.requestedModelID
                 if let truncatedUsage = truncation.usage {
-                    pendingDiscardedUsageByRoot[rootID] = pendingDiscardedUsageByRoot[rootID]?
-                        .merged(with: truncatedUsage) ?? truncatedUsage
+                    pendingDiscardedByRoot[rootID] = CloudTranscriptionMetadata.mergedDiscardedEntries(
+                        pendingDiscardedByRoot[rootID],
+                        [CloudDiscardedModelUsage(modelID: truncatedModel, usage: truncatedUsage)]
+                    )
+                    segmentManifest.pendingDiscardedByRoot = encodedPendingDiscarded(pendingDiscardedByRoot)
                 }
                 do {
                 try budget.checkRemaining(stage: "split")
@@ -2862,7 +2921,8 @@ public final class TranscriptionEngine {
                             record.durationSeconds, record.splitDepth ?? 0,
                             CloudAdaptiveSegmentPlanner.productionMaximumSplitDepth,
                             cloudAdaptiveMinimumChildDuration),
-                    usage: truncation.usage
+                    usage: truncation.usage,
+                    effectiveModelID: truncatedModel
                 )
                 captureFailure(terminalError, outcome: .failed)
                 try? segmentManifest.mark(
@@ -3495,6 +3555,7 @@ extension TranscriptionEngine {
         recoveredManifestValue.failureHistory = sourceManifest.failureHistory
         recoveredManifestValue.networkRecovery = sourceManifest.networkRecovery
         recoveredManifestValue.serviceRecovery = sourceManifest.serviceRecovery
+        recoveredManifestValue.pendingDiscardedByRoot = sourceManifest.pendingDiscardedByRoot
         let recoveredManifest = recoveryDirectory.appendingPathComponent(
             RecoveryScanner.segmentManifestFileName
         )

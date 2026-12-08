@@ -29,6 +29,7 @@ public struct CloudResumeCheckpoint: Equatable, Sendable {
     public var rootSegmentIDs: [Int: UUID] = [:]
     public var discardedDiagnostics: [CloudSegmentDiagnostic] = []
     public var failureHistory: CloudFailureHistory?
+    public var pendingDiscardedByRoot: [UUID: [CloudDiscardedModelUsage]] = [:]
     public let splitDepths: [Int: Int]
     public let speakerRoster: SpeakerRoster?
 
@@ -297,6 +298,38 @@ public enum CloudResumeCheckpointLoader {
         checkpoint.rootSegmentIDs = rootSegmentIDs
         checkpoint.discardedDiagnostics = manifest.discardedDiagnostics ?? []
         checkpoint.failureHistory = manifest.failureHistory
+        if let storedPending = manifest.pendingDiscardedByRoot {
+            var parsed: [UUID: [CloudDiscardedModelUsage]] = [:]
+            for (key, entries) in storedPending {
+                guard let uuid = UUID(uuidString: key), !entries.isEmpty else { continue }
+                parsed[uuid] = CloudTranscriptionMetadata.mergedDiscardedEntries(parsed[uuid], entries)
+            }
+            checkpoint.pendingDiscardedByRoot = parsed
+        } else if let discardedDiagnostics = manifest.discardedDiagnostics, !discardedDiagnostics.isEmpty {
+            var recovered: [UUID: [CloudDiscardedModelUsage]] = [:]
+            for diag in discardedDiagnostics where diag.outcome == .split {
+                guard let usage = diag.discardedUsage else { continue }
+                let covering = ordered.filter { record in
+                    record.startSeconds >= diag.startSeconds - 0.75
+                        && record.endSeconds <= diag.endSeconds + 0.75
+                }
+                let rootIDs = Set(covering.compactMap(\.rootSegmentID))
+                guard rootIDs.count == 1, let rootID = rootIDs.first else { continue }
+                let alreadyAbsorbed = covering.contains { record in
+                    guard reusable[record.segmentIndex] != nil else { return false }
+                    return record.cloudMetadata?.discardedTruncatedUsage != nil
+                        || !(record.cloudMetadata?.discardedTruncatedByModel?.isEmpty ?? true)
+                }
+                guard !alreadyAbsorbed else { continue }
+                let inferredModel = diag.attempts?.last(where: { $0.modelID != nil })?.modelID
+                    ?? job.snapshot.requestedModelID
+                recovered[rootID] = CloudTranscriptionMetadata.mergedDiscardedEntries(
+                    recovered[rootID],
+                    [CloudDiscardedModelUsage(modelID: inferredModel, usage: usage)]
+                )
+            }
+            checkpoint.pendingDiscardedByRoot = recovered
+        }
         return checkpoint
     }
 

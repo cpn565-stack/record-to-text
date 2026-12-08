@@ -101,6 +101,16 @@ public struct CloudUsageMetadata: Codable, Equatable, Sendable {
     }
 }
 
+public struct CloudDiscardedModelUsage: Codable, Equatable, Sendable {
+    public let modelID: String
+    public let usage: CloudUsageMetadata
+
+    public init(modelID: String, usage: CloudUsageMetadata) {
+        self.modelID = modelID
+        self.usage = usage
+    }
+}
+
 public struct CloudTranscriptionMetadata: Codable, Equatable, Sendable {
     public let requestedModelID: String
     public let effectiveModelID: String
@@ -113,6 +123,7 @@ public struct CloudTranscriptionMetadata: Codable, Equatable, Sendable {
     public let latencySeconds: Double?
     public let usage: CloudUsageMetadata?
     public let discardedTruncatedUsage: CloudUsageMetadata?
+    public let discardedTruncatedByModel: [CloudDiscardedModelUsage]?
     public let isSummary: Bool?
 
     public init(
@@ -127,6 +138,7 @@ public struct CloudTranscriptionMetadata: Codable, Equatable, Sendable {
         latencySeconds: Double? = nil,
         usage: CloudUsageMetadata? = nil,
         discardedTruncatedUsage: CloudUsageMetadata? = nil,
+        discardedTruncatedByModel: [CloudDiscardedModelUsage]? = nil,
         isSummary: Bool? = nil
     ) {
         self.requestedModelID = requestedModelID
@@ -140,11 +152,31 @@ public struct CloudTranscriptionMetadata: Codable, Equatable, Sendable {
         self.latencySeconds = latencySeconds
         self.usage = usage
         self.discardedTruncatedUsage = discardedTruncatedUsage
+        self.discardedTruncatedByModel = discardedTruncatedByModel
         self.isSummary = isSummary
     }
 
     public var usedFallback: Bool {
         requestedModelID != effectiveModelID || fallbackReason != nil
+    }
+
+    public static func mergedDiscardedEntries(
+        _ lhs: [CloudDiscardedModelUsage]?,
+        _ rhs: [CloudDiscardedModelUsage]?
+    ) -> [CloudDiscardedModelUsage]? {
+        let combined = (lhs ?? []) + (rhs ?? [])
+        guard !combined.isEmpty else { return nil }
+        var order: [String] = []
+        var byModel: [String: CloudUsageMetadata] = [:]
+        for entry in combined {
+            if let existing = byModel[entry.modelID] {
+                byModel[entry.modelID] = existing.merged(with: entry.usage)
+            } else {
+                order.append(entry.modelID)
+                byModel[entry.modelID] = entry.usage
+            }
+        }
+        return order.compactMap { id in byModel[id].map { CloudDiscardedModelUsage(modelID: id, usage: $0) } }
     }
 
     public func withDiscardedTruncatedUsage(
@@ -153,6 +185,15 @@ public struct CloudTranscriptionMetadata: Codable, Equatable, Sendable {
         guard let additionalDiscardedUsage else { return self }
         let combinedDiscarded = discardedTruncatedUsage?.merged(with: additionalDiscardedUsage)
             ?? additionalDiscardedUsage
+        let updatedByModel: [CloudDiscardedModelUsage]?
+        if let existing = discardedTruncatedByModel, !existing.isEmpty {
+            updatedByModel = Self.mergedDiscardedEntries(
+                existing,
+                [CloudDiscardedModelUsage(modelID: effectiveModelID, usage: additionalDiscardedUsage)]
+            )
+        } else {
+            updatedByModel = nil
+        }
         return CloudTranscriptionMetadata(
             requestedModelID: requestedModelID,
             effectiveModelID: effectiveModelID,
@@ -165,6 +206,43 @@ public struct CloudTranscriptionMetadata: Codable, Equatable, Sendable {
             latencySeconds: latencySeconds,
             usage: usage,
             discardedTruncatedUsage: combinedDiscarded,
+            discardedTruncatedByModel: updatedByModel,
+            isSummary: isSummary
+        )
+    }
+
+    public func withDiscardedTruncatedEntries(
+        _ entries: [CloudDiscardedModelUsage]?
+    ) -> CloudTranscriptionMetadata {
+        guard let entries, !entries.isEmpty else { return self }
+        let baseEntries: [CloudDiscardedModelUsage]?
+        if let existing = discardedTruncatedByModel, !existing.isEmpty {
+            baseEntries = existing
+        } else if let legacy = discardedTruncatedUsage {
+            baseEntries = [CloudDiscardedModelUsage(modelID: effectiveModelID, usage: legacy)]
+        } else {
+            baseEntries = nil
+        }
+        let mergedByModel = Self.mergedDiscardedEntries(baseEntries, entries)
+        let addedUsage = entries.reduce(nil as CloudUsageMetadata?) { partial, entry in
+            partial?.merged(with: entry.usage) ?? entry.usage
+        }
+        let combinedDiscarded = addedUsage.map {
+            discardedTruncatedUsage?.merged(with: $0) ?? $0
+        } ?? discardedTruncatedUsage
+        return CloudTranscriptionMetadata(
+            requestedModelID: requestedModelID,
+            effectiveModelID: effectiveModelID,
+            effectiveBackendType: effectiveBackendType,
+            modelVersion: modelVersion,
+            responseID: responseID,
+            retryCount: retryCount,
+            fallbackReason: fallbackReason,
+            thinkingLevel: thinkingLevel,
+            latencySeconds: latencySeconds,
+            usage: usage,
+            discardedTruncatedUsage: combinedDiscarded,
+            discardedTruncatedByModel: mergedByModel,
             isSummary: isSummary
         )
     }
@@ -185,17 +263,20 @@ public struct CloudOutputTruncatedError: LocalizedError, Equatable, Sendable {
     public let finishMessage: String?
     let localDetail: String?
     public let usage: CloudUsageMetadata?
+    public let effectiveModelID: String?
 
     public init(
         partialText: String,
         finishMessage: String? = nil,
         localDetail: String? = nil,
-        usage: CloudUsageMetadata? = nil
+        usage: CloudUsageMetadata? = nil,
+        effectiveModelID: String? = nil
     ) {
         self.partialText = partialText
         self.finishMessage = finishMessage
         self.localDetail = localDetail
         self.usage = usage
+        self.effectiveModelID = effectiveModelID
     }
 
     public var errorDescription: String? {
@@ -259,23 +340,28 @@ public enum CloudTranscriptionMetadataAggregator {
         var totalCost = 0.0
         var hasAnyCost = false
         for item in metadata {
-            let combinedUsage: CloudUsageMetadata?
-            switch (item.usage, item.discardedTruncatedUsage) {
-            case let (u?, d?):
-                combinedUsage = u.merged(with: d)
-            case let (u?, nil):
-                combinedUsage = u
-            case let (nil, d?):
-                combinedUsage = d
-            case (nil, nil):
-                combinedUsage = nil
+            if let usage = item.usage {
+                guard let segmentCost = usage.estimatedCostUSD(modelID: item.effectiveModelID) else {
+                    return nil
+                }
+                totalCost += segmentCost
+                hasAnyCost = true
             }
-            guard let usage = combinedUsage else { continue }
-            guard let segmentCost = usage.estimatedCostUSD(modelID: item.effectiveModelID) else {
-                return nil
+            if let entries = item.discardedTruncatedByModel, !entries.isEmpty {
+                for entry in entries {
+                    guard let entryCost = entry.usage.estimatedCostUSD(modelID: entry.modelID) else {
+                        return nil
+                    }
+                    totalCost += entryCost
+                    hasAnyCost = true
+                }
+            } else if let legacyDiscarded = item.discardedTruncatedUsage {
+                guard let discardedCost = legacyDiscarded.estimatedCostUSD(modelID: item.effectiveModelID) else {
+                    return nil
+                }
+                totalCost += discardedCost
+                hasAnyCost = true
             }
-            totalCost += segmentCost
-            hasAnyCost = true
         }
         return hasAnyCost ? totalCost : nil
     }

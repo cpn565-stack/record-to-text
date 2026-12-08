@@ -130,6 +130,7 @@ public struct AudioSegmentManifest: Codable, Equatable, Sendable {
     public var failureHistory: CloudFailureHistory?
     public var networkRecovery: CloudNetworkRecovery?
     public var serviceRecovery: CloudServiceRecovery?
+    public var pendingDiscardedByRoot: [String: [CloudDiscardedModelUsage]]?
 
     public init(
         schemaVersion: Int = 1,
@@ -148,6 +149,7 @@ public struct AudioSegmentManifest: Codable, Equatable, Sendable {
         self.segments = segments
         self.speakerRoster = speakerRoster
         self.discardedDiagnostics = nil
+        self.pendingDiscardedByRoot = nil
     }
 
     public mutating func mark(

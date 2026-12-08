@@ -1123,7 +1123,8 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
                 partialText: truncated.partialText,
                 finishMessage: truncated.finishMessage,
                 localDetail: truncated.localDetail,
-                usage: truncated.usage ?? truncatedUsage
+                usage: truncated.usage ?? truncatedUsage,
+                effectiveModelID: truncated.effectiveModelID ?? effectiveModelID
             )
         }
         let localRetryCount = max(retryCount, (CloudNetworkContext.generation?.count ?? 1) - 1)

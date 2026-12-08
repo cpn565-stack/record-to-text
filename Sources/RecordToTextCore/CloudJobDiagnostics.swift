@@ -242,6 +242,10 @@ final class CloudDiagnosticCollector: @unchecked Sendable {
         lock.withLock { modelID = safe }
     }
 
+    var currentModelID: String? {
+        lock.withLock { modelID }
+    }
+
     @discardableResult
     func requestStarted(stage: CloudDiagnosticStage, responseMode: CloudResponseMode? = nil, sendSequence: Int? = nil) -> UUID {
         lock.withLock {
