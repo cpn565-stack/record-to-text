@@ -162,12 +162,11 @@ struct ToolbarThinkingMenu: View {
                 }
             } label: {
                 HStack(spacing: 5) {
+                    // Text-only below xhigh: with no Image in the label, the AppKit
+                    // toolbar bridge has nothing to hoist and only adds its own ⌄.
                     if isXHigh {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .foregroundStyle(AppColors.warning)
-                    } else {
-                        Image(systemName: "brain")
-                            .foregroundStyle(.secondary)
                     }
                     Text(badgeText)
                         .lineLimit(1)
