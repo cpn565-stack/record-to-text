@@ -21,6 +21,10 @@
 
 ### Fixed
 
+- 0.2.1 build 29：完成續跑復原繼承、子程序 TTY 防凍、多代續跑快照還原、Vertex 摘要備援、設定頁憑證防護與計費／隱私遮罩 6 項核心修補（見 `docs/optimization-spec-2026-12-08-build28.md`，項目 01–06）：
+  - **續跑復原目錄繼承與多代設定還原（項目 01、03）**：受管 `Temp-Recovery/<UUID>` 驗證與「自身有效 manifest 優先、繼承父目錄次之」解析下沉至 `ApplicationPaths`，修補啟動重啟、冷卻取消、前置失敗與既有斷鏈紀錄的父檢查點自癒，並修正 `cancellationRecoveryFailure` 對父目錄 `metadata.jobID` 的驗證相容；多代雲端續跑點祖先列「用原工作設定重試」時透過 `withCloudContinuationSnapshot` 精確還原被點擊列引擎／模型／思考設定並自動重算配額冷卻鎖定，同時沿用末代子工作最新完成分段。
+  - **子程序 `stdin` 防凍與 Vertex 摘要備援（項目 02、04）**：`ProcessRunner.run` 預設綁定 `FileHandle.nullDevice`，並為所有音訊轉檔、切片、靜音偵測與 `PipelineSelfTest` 之 `ffmpeg` 呼叫補上 `-nostdin`（保留 `LocalDecoderIdentity.capture` 原 `-version` 參數與簽章 100% 相容）；補齊 Vertex 全文摘要於 sticky `Google AI Studio` 失敗時降級至 Tier-2 `backupVertex`，並移除摘要重試 `priorRetryCount + retryCount` 雙倍累加。
+  - **設定頁憑證防護、跨模型截斷計費與隱私遮罩（項目 05、06）**：追蹤已測試失敗 API Key 草稿，避免關閉視窗或執行環境檢查時自動覆寫原本可用金鑰，統一自動儲存提示文案並將 `setGoogleAIStudioAPIKey` 改為 `@MainActor` 串列排隊不丟棄；新增 `CloudDiscardedModelUsage` 與 manifest `pendingDiscardedByRoot` 持久化，修正 `MAX_TOKENS` 捨棄段跨模型降級與跨暫停續跑計費及 `RecentJobSummary` 費用徽章讀取；除錯與復原剪貼簿補齊 GCS Bucket／`gs://` URI、切半衍生檔名、2 字中文私密裸檔名與跨帳號 `/Users/<name>`／`systemTempRoot` 遮罩。
 - 0.2.1 build 26：完成 15 項端對端可靠性、資安隱私與打包品質強化（見 `docs/optimization-spec-2026-12-08.md`）：
   - **雲端 Gemini Failover、路由與認證**：過濾 Google AI Studio `MAX_TOKENS`／逾時／斷網／內容安全攔截錯誤不再誤降級至備援模型，跨模型備援依目標模型預設或已記住偏好套用 `thinkingLevel`；完整保留跨後端 `requestedModelID`、`effectiveBackendType`、累計重試次數與 `MAX_TOKENS` 捨棄嘗試之已計費 Token（主視窗顯示 `Vertex AI → AI Studio` 標示）；補齊 Vertex AI 區域前置預檢、備援自動回退 `global`、摘要跟隨有效路由、`GCloudAuthService` Single-Flight 併發去重與 GCS 上傳 HTTP 401 自動刷新；解鎖第 1 段截斷草稿重試、強化自適應切段中點視窗與最短靜音門檻，並區分「用原工作設定重試」與「改用目前雲端設定續跑」及跨專案冷卻解鎖。
   - **本機 Qwen v2 斷點、詞庫防回吐與資源管理**：v2 檢查點全面納入取消保護與跨 Job `isResumeCompatible` 續跑；已驗證靜音片段回吐 Prompt 不再誤殺整份逐字稿；Swift 與 Python 對齊講者冒號與 `2–3` 詞短詞庫保護規則；取消本機工作立即回收長駐 Helper 程序並在 `--server` 每段完成後釋放 MLX 暫存快取；模型下載與佇列切半補齊受管理 Runtime `resolveComponent` 信任鏈驗證。
