@@ -18,7 +18,11 @@ def main():
     version = (root / "Config/version.env").read_text()
     current = int(re.search(r"^DEFAULT_BUILD_NUMBER=(\d+)$", version, re.M)[1])
     marketing = re.search(r"^MARKETING_VERSION=([\d.]+)$", version, re.M)[1]
-    candidates = [root / ".build", root / "runtime/macos-arm64/downloads"]
+    candidates = [
+        root / ".build",
+        root / "runtime/macos-arm64/downloads",
+        root / "runtime/macos-x86_64/downloads",
+    ]
     # Keep the current and any newer builds. Do not sweep arbitrary files in
     # dist: it also contains historical transcripts and recovery evidence.
     for dmg in sorted((root / "dist").glob("record-to-text-*-build*-development.dmg")):

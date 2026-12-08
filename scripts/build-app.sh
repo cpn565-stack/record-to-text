@@ -13,6 +13,58 @@ COMPACT_APP="${COMPACT_APP:-1}"
 BUILD_DIR="${PROJECT_DIR}/.build"
 DIST_DIR="${PROJECT_DIR}/dist"
 APP_PATH="${DIST_DIR}/record-to-text.app"
+LICENSE_SIDECAR="${APP_PATH}.ffmpeg-license"
+RUNTIME_ROOT="${BUNDLED_FFMPEG_RUNTIME_ROOT:-${PROJECT_DIR}/runtime}"
+
+normalize_arch() {
+  case "$1" in
+    arm64|aarch64) print "arm64" ;;
+    x86_64|amd64) print "x86_64" ;;
+    *)
+      print -u2 "Unsupported macOS architecture: $1"
+      return 1
+      ;;
+  esac
+}
+
+normalized_lipo_archs() {
+  local raw
+  raw="$(lipo -archs "$1" 2>/dev/null)" || return 1
+  print -r -- "${(j: :)${=raw}}"
+}
+
+read_license_marker() {
+  local license_file="$1"
+  if [[ ! -f "${license_file}" ]]; then
+    print "gpl-dev-only"
+    return 0
+  fi
+  local value
+  value="$(tr -d '[:space:]' < "${license_file}")"
+  if [[ -z "${value}" ]]; then
+    print "gpl-dev-only"
+    return 0
+  fi
+  print -r -- "${value}"
+}
+
+combine_licenses() {
+  local first="$1"
+  local second="$2"
+  if [[ "${first}" == "gpl-dev-only" || "${second}" == "gpl-dev-only" ]]; then
+    print "gpl-dev-only"
+  elif [[ "${first}" == "${second}" ]]; then
+    print -r -- "${first}"
+  else
+    print "gpl-dev-only"
+  fi
+}
+
+is_universal_binary() {
+  local archs
+  archs="$(normalized_lipo_archs "$1")" || return 1
+  [[ " ${archs} " == *" arm64 "* && " ${archs} " == *" x86_64 "* ]]
+}
 
 cd "${PROJECT_DIR}"
 
@@ -41,6 +93,7 @@ if [[ ! -x "${EXECUTABLE}" ]]; then
 fi
 
 rm -rf "${APP_PATH}"
+rm -f "${LICENSE_SIDECAR}"
 mkdir -p "${APP_PATH}/Contents/MacOS" "${APP_PATH}/Contents/Resources"
 ditto "${EXECUTABLE}" "${APP_PATH}/Contents/MacOS/record-to-text"
 ditto "${PROJECT_DIR}/Config/Info.plist" "${APP_PATH}/Contents/Info.plist"
@@ -70,12 +123,75 @@ find "${APP_PATH}/Contents/Resources" \
 find "${APP_PATH}/Contents/Resources" \
   -type f -name '*.pyc' -delete
 
-"${SCRIPT_DIR}/fetch-bundled-ffmpeg.sh"
 HELPERS_DIR="${APP_PATH}/Contents/Helpers"
 mkdir -p "${HELPERS_DIR}"
-ditto "${PROJECT_DIR}/runtime/macos-arm64/bin/ffmpeg" "${HELPERS_DIR}/ffmpeg"
-ditto "${PROJECT_DIR}/runtime/macos-arm64/bin/ffprobe" "${HELPERS_DIR}/ffprobe"
-chmod 755 "${HELPERS_DIR}/ffmpeg" "${HELPERS_DIR}/ffprobe"
+FFMPEG_LICENSE="gpl-dev-only"
+
+if [[ "${UNIVERSAL}" == "1" ]]; then
+  USE_DIRECT_UNIVERSAL_SOURCE=0
+  if [[ -n "${BUNDLED_FFMPEG_SOURCE_DIR:-}" \
+        && ! -d "${BUNDLED_FFMPEG_SOURCE_DIR}/arm64" \
+        && ! -d "${BUNDLED_FFMPEG_SOURCE_DIR}/x86_64" \
+        && -f "${BUNDLED_FFMPEG_SOURCE_DIR}/ffmpeg" \
+        && -f "${BUNDLED_FFMPEG_SOURCE_DIR}/ffprobe" ]]; then
+    if is_universal_binary "${BUNDLED_FFMPEG_SOURCE_DIR}/ffmpeg" \
+       && is_universal_binary "${BUNDLED_FFMPEG_SOURCE_DIR}/ffprobe"; then
+      USE_DIRECT_UNIVERSAL_SOURCE=1
+    fi
+  fi
+
+  if (( USE_DIRECT_UNIVERSAL_SOURCE == 1 )); then
+    FFMPEG_LICENSE="${BUNDLED_FFMPEG_LICENSE:-gpl-dev-only}"
+    case "${FFMPEG_LICENSE}" in
+      lgpl|gpl-dev-only) ;;
+      *)
+        print -u2 "Unsupported BUNDLED_FFMPEG_LICENSE: ${FFMPEG_LICENSE} (expected: lgpl or gpl-dev-only)"
+        exit 1
+        ;;
+    esac
+    for tool in ffmpeg ffprobe; do
+      cp -fL "${BUNDLED_FFMPEG_SOURCE_DIR}/${tool}" "${HELPERS_DIR}/${tool}"
+      chmod 755 "${HELPERS_DIR}/${tool}"
+      if ! is_universal_binary "${HELPERS_DIR}/${tool}"; then
+        print -u2 "Direct universal helper ${tool} is missing arm64 or x86_64"
+        exit 1
+      fi
+    done
+    if ! ENCODERS_OUTPUT="$("${HELPERS_DIR}/ffmpeg" -hide_banner -encoders 2>/dev/null)"; then
+      print -u2 "Direct universal ffmpeg failed to execute -encoders self-check"
+      exit 1
+    fi
+    if [[ "${ENCODERS_OUTPUT}" != *libmp3lame* ]]; then
+      print -u2 "Direct universal ffmpeg is missing libmp3lame"
+      exit 1
+    fi
+    if ! "${HELPERS_DIR}/ffprobe" -version >/dev/null 2>&1; then
+      print -u2 "Direct universal ffprobe failed -version self-check"
+      exit 1
+    fi
+  else
+    TARGET_ARCHS=universal "${SCRIPT_DIR}/fetch-bundled-ffmpeg.sh"
+    for tool in ffmpeg ffprobe; do
+      lipo -create \
+        "${RUNTIME_ROOT}/macos-arm64/bin/${tool}" \
+        "${RUNTIME_ROOT}/macos-x86_64/bin/${tool}" \
+        -output "${HELPERS_DIR}/${tool}"
+      chmod 755 "${HELPERS_DIR}/${tool}"
+    done
+    ARM64_LICENSE="$(read_license_marker "${RUNTIME_ROOT}/macos-arm64/bin/.ffmpeg-license")"
+    X86_64_LICENSE="$(read_license_marker "${RUNTIME_ROOT}/macos-x86_64/bin/.ffmpeg-license")"
+    FFMPEG_LICENSE="$(combine_licenses "${ARM64_LICENSE}" "${X86_64_LICENSE}")"
+  fi
+else
+  HOST_ARCH="$(normalize_arch "$(uname -m)")"
+  TARGET_ARCHS="${HOST_ARCH}" "${SCRIPT_DIR}/fetch-bundled-ffmpeg.sh"
+  ditto "${RUNTIME_ROOT}/macos-${HOST_ARCH}/bin/ffmpeg" "${HELPERS_DIR}/ffmpeg"
+  ditto "${RUNTIME_ROOT}/macos-${HOST_ARCH}/bin/ffprobe" "${HELPERS_DIR}/ffprobe"
+  chmod 755 "${HELPERS_DIR}/ffmpeg" "${HELPERS_DIR}/ffprobe"
+  FFMPEG_LICENSE="$(read_license_marker "${RUNTIME_ROOT}/macos-${HOST_ARCH}/bin/.ffmpeg-license")"
+fi
+
+print -r -- "${FFMPEG_LICENSE}" > "${LICENSE_SIDECAR}"
 
 if [[ "${ADHOC_SIGN}" == "1" ]]; then
   codesign --force --sign - "${HELPERS_DIR}/ffmpeg"

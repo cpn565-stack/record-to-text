@@ -15,6 +15,8 @@ Models/
 Runtimes/
 runtime/macos-arm64/bin/
 runtime/macos-arm64/downloads/
+runtime/macos-x86_64/bin/
+runtime/macos-x86_64/downloads/
 .env
 *.p12
 *.cer
