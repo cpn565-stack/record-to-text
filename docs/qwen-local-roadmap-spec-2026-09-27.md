@@ -2,7 +2,7 @@
 
 日期：2026-09-27
 
-狀態：階段 0／1／1.1 已實作，`SKIP_APP_BUNDLE=1 ./scripts/run-checks.sh` 全綠（Swift 506／Python 134）；本機測試 App 已安裝為 0.2.1（build 8）。階段 1 的**程式收尾**完成，但真實模型 A/B 與預設放行仍未執行，功能維持「進階設定可主動開啟、新工作預設關閉」。階段 2／3 仍待實作。交付證據見[階段 1.1 交付說明](qwen-local-01-hardening-delivery-2026-09-27.md)。
+狀態：階段 0／1／1.1 已實作，`SKIP_APP_BUNDLE=1 ./scripts/run-checks.sh` 全綠（Swift 506／Python 134）；本機測試 App 已安裝為 0.2.1（build 8）。階段 1 的**程式收尾**完成，但真實模型 A/B 與預設放行仍未執行，功能維持「進階設定可主動開啟、新工作預設關閉」。階段 2／3 仍待實作。交付證據見[階段 1.1 交付說明](archive/qwen-local-01-hardening-delivery-2026-09-27.md)。
 
 適用：Apple Silicon／MLX Qwen；Intel Experimental、Gemini 雲端行為不在本輪範圍。
 
@@ -12,10 +12,10 @@
 
 | 階段 | 規格 | 主要結果 | 前置條件 | 狀態 |
 | --- | --- | --- | --- | --- |
-| 0 | [音訊身分驗證＋實際切塊起訖紀錄](qwen-local-00-identity-spans-spec-2026-09-27.md) | 安全的 v2 checkpoint、明確時間座標、leaf 狀態 | 現有固定切塊流程 | 已實作，自動化驗收通過 |
-| 1 | [靜音感知切點](qwen-local-01-silence-boundaries-spec-2026-09-27.md) | 外層、120 秒內層與 token 重切都使用適合的停頓 | 階段 0 | 已實作；經[審查](qwen-local-01-review-and-hardening-spec-2026-09-27.md)與 [1.1 收尾](qwen-local-01-hardening-delivery-2026-09-27.md)。A/B 未執行，預設關閉 |
-| 2 | [段級續跑與前處理跳過](qwen-local-02-segment-resume-spec-2026-09-27.md) | 已完成區間不再轉檔、載入音訊或推論 | 階段 0、1 | 待實作 |
-| 3 | [token 缺口保留與定點補稿](qwen-local-03-gap-repair-spec-2026-09-27.md) | 有限重試、保留可用稿、只補未完成區間 | 階段 0～2 | 待實作 |
+| 0 | [音訊身分驗證＋實際切塊起訖紀錄](archive/qwen-local-00-identity-spans-spec-2026-09-27.md) | 安全的 v2 checkpoint、明確時間座標、leaf 狀態 | 現有固定切塊流程 | 已實作，自動化驗收通過 |
+| 1 | [靜音感知切點](archive/qwen-local-01-silence-boundaries-spec-2026-09-27.md) | 外層、120 秒內層與 token 重切都使用適合的停頓 | 階段 0 | 已實作；經[審查](archive/qwen-local-01-review-and-hardening-spec-2026-09-27.md)與 [1.1 收尾](archive/qwen-local-01-hardening-delivery-2026-09-27.md)。A/B 未執行，預設關閉 |
+| 2 | [段級續跑與前處理跳過](archive/qwen-local-02-segment-resume-spec-2026-09-27.md) | 已完成區間不再轉檔、載入音訊或推論 | 階段 0、1 | 待實作 |
+| 3 | [token 缺口保留與定點補稿](archive/qwen-local-03-gap-repair-spec-2026-09-27.md) | 有限重試、保留可用稿、只補未完成區間 | 階段 0～2 | 待實作 |
 
 各階段先通過自己的驗收再開下一階段；不得用第四階段的 UI 掩蓋第一階段尚未成立的來源驗證。四份文件使用同一份 v2 資料契約，不各自新增一套續跑格式。
 
@@ -50,7 +50,7 @@
 - 安裝包另走既有 [交付流程](development-delivery.md)；寫完規格或通過 mock 不等於已更新安裝版。
 - 回退不得把 v2 結果交給舊 helper 猜讀。v2 採新目錄，不覆蓋 v1；舊版可保留查看已輸出的 TXT，但不能宣稱能續跑 v2。
 - 階段 1 關閉靜音設定只影響新工作。已有工作使用自己的方案；不在續跑中途換切點。
-- [2026-09-04 雲端缺段由地端補稿規格](local-segment-fill-spec-2026-09-04.md)是另一個功能，不能把它的模糊文字錨點或雲端混稿流程套到本次地端精確區間補稿。
+- [2026-09-04 雲端缺段由地端補稿規格](archive/local-segment-fill-spec-2026-09-04.md)是另一個功能，不能把它的模糊文字錨點或雲端混稿流程套到本次地端精確區間補稿。
 
 ## 5. 最終驗收門檻
 

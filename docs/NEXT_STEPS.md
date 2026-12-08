@@ -14,7 +14,7 @@
 
 ## 2026-10-29：AI Studio 空回應復原實作交接
 
-目前分支 `codex/ai-studio-empty-response-recovery` 接續 [AI Studio 空回應復原與雲端診斷規格](ai-studio-empty-response-recovery-spec-2026-10-29.md)，工作樹為 0.2.1（17），變更尚未提交。AI Studio 明確 STOP 但正文空白時，沿用同一模型與已準備音訊，在既有每片段／模型最多 4 次的實際生成額度及原 root deadline 內重試；網路／限流與空 STOP 共用額度。安全攔截與 OTHER 不走空結果重試。增加生成回應的固定代碼診斷、失敗後續跑與費用估算提示；回應未知代碼顯示 UNKNOWN，錯誤與日誌避免顯示服務自由文字，包含部分引用背景的 HTTP 錯誤。未發送真實音訊或 Google API。
+目前分支 `codex/ai-studio-empty-response-recovery` 接續 [AI Studio 空回應復原與雲端診斷規格](archive/ai-studio-empty-response-recovery-spec-2026-10-29.md)，工作樹為 0.2.1（17），變更尚未提交。AI Studio 明確 STOP 但正文空白時，沿用同一模型與已準備音訊，在既有每片段／模型最多 4 次的實際生成額度及原 root deadline 內重試；網路／限流與空 STOP 共用額度。安全攔截與 OTHER 不走空結果重試。增加生成回應的固定代碼診斷、失敗後續跑與費用估算提示；回應未知代碼顯示 UNKNOWN，錯誤與日誌避免顯示服務自由文字，包含部分引用背景的 HTTP 錯誤。未發送真實音訊或 Google API。
 
 2026-10-29 驗證與建置：`SKIP_APP_BUNDLE=1 REQUIRE_XCTEST=1 scripts/run-checks.sh` 通過，Swift 592 項、1 項因未提供本機模型與音訊 smoke-test 參數而跳過、0 失敗；Python 134 項、72 項 self-test、10 個 pipeline 情境通過。Swift release 編譯與 `scripts/verify-release.sh` 通過，App 為 ad-hoc 簽章的 Apple Silicon 測試版，DMG 未公證。Build 17：`dist/record-to-text.app`、`dist/record-to-text-0.2.1-build17-development.dmg` 及 `.sha256`；App 執行檔 SHA-256 `e91f70f4bfbaa15a404476d0b0875bda3995d325b975616e2fe44f1732d486e8`，DMG SHA-256 `6c868f3b5e19f7f2d515ae6e548bba8e938c907597613073bd2b70e69e896480`。原 dist Build 16 備份在 `dist/install-backups/before-ai-studio-build17-20261029.noindex/record-to-text.app`；依使用者要求已正常退出舊版並安裝、啟動 `/Applications/record-to-text.app` Build 17；安裝後執行檔雜湊與 dist 一致、簽章驗證通過。原安裝版 Build 16 在 `dist/install-backups/installed-before-build17-20261029.noindex/record-to-text.app`。升級前後 journal 均為 22 筆（10 完成、10 失敗、2 中斷），未自動啟動工作。未執行真實模型 smoke test，也未呼叫真實 Google API。
 
@@ -22,17 +22,17 @@
 
 ## 2026-10-29：AI Studio 空回應復原規格
 
-[AI Studio 空回應復原與雲端診斷補強規格](ai-studio-empty-response-recovery-spec-2026-10-29.md) 已撰寫；後續實作狀態見上節。必要性列 P1，建議下一個維護版完成「明確空 STOP 的有限重試＋unary JSON 原因代碼＋錯誤摘要」。沿用每 segment/model 最多 4 次實際生成及原 root budget；網路、429、空結果共用額度，明確 Google 攔截不重試。規格包含 T01–T15 驗收、資料相容性、費用估算界線及隱私要求。代理 SSE、合蓋提示、來源失效與 Vertex 活躍串流 300 秒期限分開立案。
+[AI Studio 空回應復原與雲端診斷補強規格](archive/ai-studio-empty-response-recovery-spec-2026-10-29.md) 已撰寫；後續實作狀態見上節。必要性列 P1，建議下一個維護版完成「明確空 STOP 的有限重試＋unary JSON 原因代碼＋錯誤摘要」。沿用每 segment/model 最多 4 次實際生成及原 root budget；網路、429、空結果共用額度，明確 Google 攔截不重試。規格包含 T01–T15 驗收、資料相容性、費用估算界線及隱私要求。代理 SSE、合蓋提示、來源失效與 Vertex 活躍串流 300 秒期限分開立案。
 
 ## 2026-10-29：最近雲端執行錯誤分類
 
-已核對本機 journal／recovery、安裝版及系統睡眠紀錄，見 [10/28–29 調查](cloud-run-diagnosis-2026-10-29.md)。截至 13:58 的保留資料，去除沿用與終止摘要重複後有 19 次異常操作：8 次 Google prompt 攔截、5 次空回應、4 次同片段代理路徑斷線、1 次睡眠期間上傳初始化逾時、1 次來源路徑失效。這不是完整失敗率；歷史成功清單只有 10 筆。
+已核對本機 journal／recovery、安裝版及系統睡眠紀錄，見 `cloud-run-diagnosis-2026-10-29.md`（歷史調查已保留於 Git 歷史）。截至 13:58 的保留資料，去除沿用與終止摘要重複後有 19 次異常操作：8 次 Google prompt 攔截、5 次空回應、4 次同片段代理路徑斷線、1 次睡眠期間上傳初始化逾時、1 次來源路徑失效。這不是完整失敗率；歷史成功清單只有 10 筆。
 
 確認 App 既有缺口：AI Studio 空 STOP 被歸為一般 emptyResponse 而直接停止，Vertex 同型結果則有重試；unary JSON 的 finishReason 也未寫入結構化診斷。相關兩項既有離線測試通過，尚未修改程式或安裝版本。多份 Google 攔截工作背景為空，不能歸因為新增背景功能的普遍回歸。長達近一小時的等待已對上合蓋／DarkWake，該工作之後續跑三段完整成功；不是 Google 連續推論近一小時。優先補 AI Studio 空 STOP 復原與診斷，再評估代理／串流相容性。
 
 ## 2026-10-24：Vertex SAFETY 攔截調查
 
-兩份 Vertex `gemini-3.8-flash` 錄音均在第 2 段收到 Google `promptFeedback.blockReason=SAFETY`；第 1、3 段及復原檢查點保留。安全設定與 Flash 的 300 秒請求期限均未在 build 16 改變，但兩份工作都有相同的非空背景，尚無真實有／無背景對照可排除提示影響。調查細節與重送界線見 [調查紀錄](vertex-safety-diagnosis-2026-10-24.md)。
+兩份 Vertex `gemini-3.8-flash` 錄音均在第 2 段收到 Google `promptFeedback.blockReason=SAFETY`；第 1、3 段及復原檢查點保留。安全設定與 Flash 的 300 秒請求期限均未在 build 16 改變，但兩份工作都有相同的非空背景，尚無真實有／無背景對照可排除提示影響。調查細節與重送界線見 `vertex-safety-diagnosis-2026-10-24.md`（歷史調查已保留於 Git 歷史）。
 
 已修正複製診斷只寫「完成」而遺失 `hasGaps` 標籤的顯示問題，改為「完成（含缺口）」，涵蓋工作及最近工作。相關 20 項 XCTest 通過，0 跳過、0 失敗；本輪未重建安裝包、重啟 App 或發送 Google API 請求。此修正與測試／文件仍在工作樹。
 
@@ -48,7 +48,7 @@ AI Studio 對照更新：錄音 B 的三段一次完成，原本 Vertex 反覆�
 
 ## 2026-10-23：雲端錄音背景 build 16
 
-[雲端轉錄錄音背景規格](cloud-recording-context-spec-2026-10-23.md) 已在分支 `codex/cloud-recording-context` 實作並提交為 `7bd8021`。可留空的雲端背景在加入佇列時寫入 snapshot；分段、重試與續跑沿用原背景，只有「使用目前設定」重建才捕捉新草稿，本機不套用。回吐檢查在 Markdown 清理前比對原始背景包裝；錯誤與診斷會先拿掉背景原文。
+[雲端轉錄錄音背景規格](archive/cloud-recording-context-spec-2026-10-23.md) 已在分支 `codex/cloud-recording-context` 實作並提交為 `7bd8021`。可留空的雲端背景在加入佇列時寫入 snapshot；分段、重試與續跑沿用原背景，只有「使用目前設定」重建才捕捉新草稿，本機不套用。回吐檢查在 Markdown 清理前比對原始背景包裝；錯誤與診斷會先拿掉背景原文。
 
 `SKIP_APP_BUNDLE=1 REQUIRE_XCTEST=1 scripts/run-checks.sh` 於 2026-10-23 22:10 通過：Swift 568 項、1 項預設跳過、0 失敗，含 Python、self-test 與 10 個 pipeline 情境。已以 Apple Silicon release、ad-hoc 簽章安裝 `/Applications/record-to-text.app` 0.2.1（16）。執行檔 SHA-256 `cf2b10c86ba440f3598a84ad14af0339fbd71f6e2e0e897b12cf8a2ce7768457`，與 `dist/record-to-text.app` 一致。測試包為 `dist/record-to-text-0.2.1-build16-development.dmg`，DMG 未用 Developer ID 簽署，不是公證發行版。build 15 備份在 `dist/install-backups/before-recording-context-build16-20261023.noindex/record-to-text.app`。未做規格第 11 節的音訊 A/B，不能把功能可用說成辨識變準。
 
@@ -56,7 +56,7 @@ AI Studio 對照更新：錄音 B 的三段一次完成，原本 Vertex 反覆�
 
 ## 2026-10-17：build 14–15 Vertex 串流回應實作與 thinking 期間保活修正
 
-已依 [Vertex AI 串流回應修復規格](vertex-streaming-response-spec-2026-10-17.md) 完成實作（build 14），並針對真實 20 分鐘訪談錄音在 `gemini-4-argon`／`gemini-3.8-flash`（`thinkingLevel=high`）深度思考階段可能長達 80–130 秒、導致本機代理（如 `127.0.0.1:7890`）因約 60 秒無回應位元組而主動斷線（`NSURLErrorDomain -1005`）的問題，在 build 15 為 Vertex SSE 請求啟用 `thinkingConfig.includeThoughts = true`。
+已依 [Vertex AI 串流回應修復規格](archive/vertex-streaming-response-spec-2026-10-17.md) 完成實作（build 14），並針對真實 20 分鐘訪談錄音在 `gemini-4-argon`／`gemini-3.8-flash`（`thinkingLevel=high`）深度思考階段可能長達 80–130 秒、導致本機代理（如 `127.0.0.1:7890`）因約 60 秒無回應位元組而主動斷線（`NSURLErrorDomain -1005`）的問題，在 build 15 為 Vertex SSE 請求啟用 `thinkingConfig.includeThoughts = true`。
 
 實測確認啟用 `includeThoughts = true` 後，Vertex `:streamGenerateContent?alt=sse` 會在請求上傳完成後約 2–5 秒即回傳 HTTP 200 並每 3–4 秒持續送出 `thought: true` SSE 事件，使連線在整個思考階段保持活躍，不再觸發代理 60 秒閒置斷線；`GeminiStreamingResponseAccumulator` 仍嚴格過濾所有 `thought: true` 與 `thoughtSignature`，不進入逐字稿、日誌或持久化，且 `firstResponseByteSeconds` 與 `firstTextDeltaSeconds` 分別精準記錄首個回應位元組與首個實際逐字稿文字片段時間。S01–S16 全部 16 項測試、59 項相關單元測試及 72 項 self-test 均通過，已打包並安裝 `/Applications/record-to-text.app` 0.2.1（15）。
 
@@ -66,11 +66,11 @@ AI Studio 對照更新：錄音 B 的三段一次完成，原本 Vertex 反覆�
 
 完整檢查 Swift 527 項（1 項預設跳過、0 失敗）、Python 134 項、self-test 72 項、pipeline 10 個情境通過；模型選單修改後相關 54 項測試及隔離 AppKit 實際操作通過。已安裝並開啟 `/Applications/record-to-text.app` 0.2.1（13），保留設定及 14 筆工作狀態，沒有自動開始排隊工作；build 12 已封存。未新增真實 Google API 轉錄驗證。
 
-後續優先序：測試所選模型的可用性 → 可選較短音訊分段 → 按實際模型／思考 token 修正成本估算 → 顯示目前 App 路徑。這些建議尚未實作，詳見[功能檢視與驗證紀錄](functional-review-2026-10-17.md)。
+後續優先序：測試所選模型的可用性 → 可選較短音訊分段 → 按實際模型／思考 token 修正成本估算 → 顯示目前 App 路徑。這些建議尚未實作，詳見 `functional-review-2026-10-17.md`（歷史檢視已保留於 Git 歷史）。
 
 ## 2026-10-15：build 12 Gemini 4 Argon
 
-使用者指定只新增模型，沿用既有逐字稿格式。設定與主視窗加入 Argon，送出實際思考強度，直接非串流 REST 採 32,768 輸出上限；單次推論 20 分鐘／原始音訊段共用 30 分鐘期限。保留現有分段、截斷處理與清理，不加入 JSON 或摘要。詳見 [Argon 支援紀錄](gemini-4-argon-support-2026-10-15.md)。
+使用者指定只新增模型，沿用既有逐字稿格式。設定與主視窗加入 Argon，送出實際思考強度，直接非串流 REST 採 32,768 輸出上限；單次推論 20 分鐘／原始音訊段共用 30 分鐘期限。保留現有分段、截斷處理與清理，不加入 JSON 或摘要。詳見 [Argon 支援紀錄](archive/gemini-4-argon-support-2026-10-15.md)。
 
 完整檢查通過（Swift 522 項、1 項預設跳過、0 失敗；Python 134 項、72 項 self-test、10 個 pipeline 情境），快速選單追加驗證 12 項通過。已安裝並開啟 `/Applications/record-to-text.app` build 12，保留原設定、工作與 build 11 備份；未做真實 Google API 辨識或帳號權限驗證。
 
@@ -78,7 +78,7 @@ AI Studio 對照更新：錄音 B 的三段一次完成，原本 Vertex 反覆�
 
 修正 checkpoint 的模型驗證漏用 `Models/hub`，以及 Hugging Face snapshot 符號連結被跳過的問題；未解析的連結拒絕產生 manifest，取消驗證仍視為取消。原「找不到 snapshot」訊息只停用跨次續跑，與工作取消分開判讀。模型已在本機，不需重新下載。
 
-驗證：相關111個 Swift 測試通過；真實模型的12秒音訊，經隔離的完整本機 pipeline、兩個6秒段及文字輸出離線測試通過。未重跑完整長錄音。版本0.2.1（11），詳見[本機模型驗證修正](local-model-cache-fix-2026-10-13.md)。
+驗證：相關111個 Swift 測試通過；真實模型的12秒音訊，經隔離的完整本機 pipeline、兩個6秒段及文字輸出離線測試通過。未重跑完整長錄音。版本0.2.1（11），詳見[本機模型驗證修正](archive/local-model-cache-fix-2026-10-13.md)。
 
 已依使用者要求，在原轉錄完成後更新 `/Applications/record-to-text.app` 並重開 build 11；既有工作與完成紀錄保留，build 10 已封存備份。
 
@@ -92,7 +92,7 @@ AI Studio 對照更新：錄音 B 的三段一次完成，原本 Vertex 反覆�
 
 ## 2026-09-27：build 9 退出儲存修正
 
-已修正 Keychain 載入阻擋一般工作紀錄儲存，以及取消退出後無法再啟動佇列的問題；取消退出也不會使之前等待儲存的雲端重送自動復活。保留舊憑證遷移與損壞 journal 的防覆寫保護，退出錯誤改為顯示實際原因。驗證紀錄見[修正與發佈界線](quit-persistence-fix-2026-09-27.md)。
+已修正 Keychain 載入阻擋一般工作紀錄儲存，以及取消退出後無法再啟動佇列的問題；取消退出也不會使之前等待儲存的雲端重送自動復活。保留舊憑證遷移與損壞 journal 的防覆寫保護，退出錯誤改為顯示實際原因。驗證紀錄見[修正與發佈界線](archive/quit-persistence-fix-2026-09-27.md)。
 
 完整驗證通過 Swift 514／Python 134 tests。本機 App 已更新為 0.2.1／build 9，已產出 `dist/record-to-text-0.2.1-build9-development.dmg` 與核對碼；build 8 保留於 `.noindex` 備份資料夾，使用者 journal 未更動。本機缺少 Developer ID Application 憑證，這是未公證測試包，不宣稱完成 Stable 發佈。Qwen 階段 2／3 與真實模型 A/B 仍未完成。
 
@@ -101,7 +101,7 @@ AI Studio 對照更新：錄音 B 的三段一次完成，原本 Vertex 反覆�
 最新本機強化規劃見 [四階段規格入口](qwen-local-roadmap-spec-2026-09-27.md)。依序為「音訊身分驗證＋實際切塊起訖紀錄」→「靜音感知切點」→「段級續跑」→「token 缺口保留與補稿」。
 
 **功能進度：階段 0／1／1.1 已實作。以下是 build 8 的驗證與安裝紀錄；後續 build 9 退出修正見上一節。**
-`SKIP_APP_BUNDLE=1 ./scripts/run-checks.sh` 全綠：Swift 506 tests／0 failures／0 skipped，Python 134 tests。階段 1 審查列出的 F1–F5 已修正，另修掉兩個審查未列出的 P1（非零切片的 `identity.json` 自己讀不回來、`checkpointCommitted` 被當成 `invalid_jsonl` 而使任何走真實 backend 的 v2 執行中止）。證據見[階段 1.1 交付說明](qwen-local-01-hardening-delivery-2026-09-27.md)。
+`SKIP_APP_BUNDLE=1 ./scripts/run-checks.sh` 全綠：Swift 506 tests／0 failures／0 skipped，Python 134 tests。階段 1 審查列出的 F1–F5 已修正，另修掉兩個審查未列出的 P1（非零切片的 `identity.json` 自己讀不回來、`checkpointCommitted` 被當成 `invalid_jsonl` 而使任何走真實 backend 的 v2 執行中止）。證據見[階段 1.1 交付說明](archive/qwen-local-01-hardening-delivery-2026-09-27.md)。
 
 獨立審查後已補上持久化整數的跨語言驗證：Swift 拒絕整數欄位中的浮點／指數表示，Python 拒絕 Int64 溢位；新增一個 XCTest，讓兩邊 production loader 讀取同一批 113 份檔案並比對判定與錯誤碼。詳見交付說明 §1.4。
 
@@ -121,7 +121,7 @@ AI Studio 對照更新：錄音 B 的三段一次完成，原本 Vertex 反覆�
 基準 commit：`9c21834`（`codex/record-to-text-reliability-v2`）
 目前 checkpoint：**0.2.0 / Reliability v2 自動化收尾完成** — 仍不是可交付一般使用者的 Stable DMG。
 
-全盤優化與後續優先序見 [`post-0.2-optimization-spec-2026-08-30.md`](post-0.2-optimization-spec-2026-08-30.md)。
+全盤優化與後續優先序見 [`post-0.2-optimization-spec-2026-08-30.md`](archive/post-0.2-optimization-spec-2026-08-30.md)。
 
 ---
 
@@ -197,7 +197,7 @@ AI Studio 對照更新：錄音 B 的三段一次完成，原本 Vertex 反覆�
 
 | 項目 | 尚缺證據 |
 |---|---|
-| **真實 Gemini 自適應切段** | 以受控 **≥ 8 分鐘**（建議 8–12 分鐘）音檔驗證真實 AI Studio／Vertex `MAX_TOKENS`、子段 `STOP`、segment coverage 與成本。5 分鐘檔不夠測 production 240 秒最小子段。規格見 [`real-gemini-adaptive-split-spec-2026-08-30.md`](real-gemini-adaptive-split-spec-2026-08-30.md)（待實作）。 |
+| **真實 Gemini 自適應切段** | 以受控 **≥ 8 分鐘**（建議 8–12 分鐘）音檔驗證真實 AI Studio／Vertex `MAX_TOKENS`、子段 `STOP`、segment coverage 與成本。5 分鐘檔不夠測 production 240 秒最小子段。規格見 [`real-gemini-adaptive-split-spec-2026-08-30.md`](archive/real-gemini-adaptive-split-spec-2026-08-30.md)（待實作）。 |
 | **Speaker roster** | 30 分鐘多人錄音、相似姓名、中途加入第三位講者，確認 heuristic 不會錯併。 |
 | **Qwen soak／復原** | 30 分鐘與原 173 分鐘 BF16；timeout restart、手動 chunk resume、成功後 recovery cleanup。 |
 | **GUI／輔助使用** | 真實 active cloud job 的 90% 進度、High Contrast、Reduce Motion、recovery scan／resume／取消。 |

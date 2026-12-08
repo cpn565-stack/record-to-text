@@ -4,7 +4,7 @@
 - **基準版本**：`0.2.1`（`DEFAULT_BUILD_NUMBER=25`，commit `2256b42`）
 - **目標版本**：`0.2.1`（`DEFAULT_BUILD_NUMBER=26`）
 - **目標平台**：macOS 14.0+（Swift 5.10 / SwiftPM，零外部套件依賴）
-- **前序參考規格**：[`OPTIMIZATION_SPEC_20261125.md`](OPTIMIZATION_SPEC_20261125.md)（`OPT-01`～`OPT-11`）
+- **前序參考規格**：[`OPTIMIZATION_SPEC_20261125.md`](archive/OPTIMIZATION_SPEC_20261125.md)（`OPT-01`～`OPT-11`）
 
 ---
 
