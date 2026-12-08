@@ -1,7 +1,12 @@
+import AppKit
 import RecordToTextCore
 import SwiftUI
 
 struct RecentJobRow: View {
+    private enum SecondaryAction: Hashable {
+        case quickLook
+        case openText
+    }
     let summary: RecentJobSummary
     @ObservedObject var viewModel: AppViewModel
     @Binding var isDiagnosticsExpanded: Bool
@@ -10,7 +15,9 @@ struct RecentJobRow: View {
     var onOutputAvailabilityResolved: ((UUID, Bool) -> Void)? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
 
+    @FocusState private var focusedSecondaryAction: SecondaryAction?
     @State private var isDeletePresented = false
     @State private var isHovered = false
     // Filesystem stats are captured once per row (and when the summary
@@ -321,7 +328,8 @@ struct RecentJobRow: View {
                 let revealed = RowActionVisibility.revealsSecondaryActions(
                     isPrimary: isPrimaryCompleted && outputIsAvailable,
                     isHovered: isHovered,
-                    assistiveAccessActive: RowActionVisibility.isAssistiveAccessActive
+                    isFocused: focusedSecondaryAction != nil,
+                    assistiveAccessActive: voiceOverEnabled || NSApplication.shared.isFullKeyboardAccessEnabled
                 )
 
                 HStack(spacing: AppSpacing.sm) {
@@ -331,6 +339,7 @@ struct RecentJobRow: View {
                     ) { url in
                         onQuickLook?(url)
                     }
+                    .focused($focusedSecondaryAction, equals: .quickLook)
 
                     if isPrimaryCompleted && outputIsAvailable {
                         Button("打開文字檔") {
@@ -338,6 +347,7 @@ struct RecentJobRow: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
+                        .focused($focusedSecondaryAction, equals: .openText)
                     } else {
                         Button("打開文字檔") {
                             viewModel.openOutput(for: summary)
@@ -345,6 +355,7 @@ struct RecentJobRow: View {
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                         .disabled(!outputIsAvailable)
+                        .focused($focusedSecondaryAction, equals: .openText)
                     }
                 }
                 .opacity(revealed ? 1 : 0)

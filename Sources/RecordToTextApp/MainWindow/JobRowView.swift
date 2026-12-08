@@ -1,7 +1,12 @@
+import AppKit
 import RecordToTextCore
 import SwiftUI
 
 struct JobRowView: View {
+    private enum SecondaryAction: Hashable {
+        case quickLook
+        case openText
+    }
     let job: TranscriptionJob
     @ObservedObject var viewModel: AppViewModel
     @Binding var isLogExpanded: Bool
@@ -11,7 +16,9 @@ struct JobRowView: View {
     var onOutputAvailabilityResolved: ((UUID, Bool) -> Void)? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
 
+    @FocusState private var focusedSecondaryAction: SecondaryAction?
     @State private var isDeleteRecoveryPresented = false
     @State private var isDeleteJobPresented = false
     @State private var isPromptPresented = false
@@ -559,7 +566,8 @@ struct JobRowView: View {
                 let revealed = RowActionVisibility.revealsSecondaryActions(
                     isPrimary: isPrimaryCompleted && outputIsAvailable,
                     isHovered: isHovered,
-                    assistiveAccessActive: RowActionVisibility.isAssistiveAccessActive
+                    isFocused: focusedSecondaryAction != nil,
+                    assistiveAccessActive: voiceOverEnabled || NSApplication.shared.isFullKeyboardAccessEnabled
                 )
 
                 HStack(spacing: AppSpacing.sm) {
@@ -569,6 +577,7 @@ struct JobRowView: View {
                     ) { url in
                         onQuickLook?(url)
                     }
+                    .focused($focusedSecondaryAction, equals: .quickLook)
 
                     if isPrimaryCompleted && outputIsAvailable {
                         Button("打開文字檔") {
@@ -576,6 +585,7 @@ struct JobRowView: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
+                        .focused($focusedSecondaryAction, equals: .openText)
                     } else {
                         Button("打開文字檔") {
                             viewModel.openOutput(for: job)
@@ -583,6 +593,7 @@ struct JobRowView: View {
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                         .disabled(!outputIsAvailable)
+                        .focused($focusedSecondaryAction, equals: .openText)
                     }
                 }
                 .opacity(revealed ? 1 : 0)

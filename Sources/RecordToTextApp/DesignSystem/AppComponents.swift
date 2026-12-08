@@ -154,13 +154,10 @@ enum RowActionVisibility {
     static func revealsSecondaryActions(
         isPrimary: Bool,
         isHovered: Bool,
+        isFocused: Bool,
         assistiveAccessActive: Bool
     ) -> Bool {
-        isPrimary || isHovered || assistiveAccessActive
-    }
-
-    @MainActor static var isAssistiveAccessActive: Bool {
-        NSWorkspace.shared.isVoiceOverEnabled || NSApplication.shared.isFullKeyboardAccessEnabled
+        isPrimary || isHovered || isFocused || assistiveAccessActive
     }
 }
 

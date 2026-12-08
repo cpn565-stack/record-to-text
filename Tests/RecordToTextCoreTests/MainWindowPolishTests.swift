@@ -33,17 +33,20 @@ final class MainWindowPolishTests: XCTestCase {
     func testRowActionVisibilityTruthTable() {
         for isPrimary in [false, true] {
             for isHovered in [false, true] {
-                for assistive in [false, true] {
-                    let expected = isPrimary || isHovered || assistive
-                    XCTAssertEqual(
-                        RowActionVisibility.revealsSecondaryActions(
-                            isPrimary: isPrimary,
-                            isHovered: isHovered,
-                            assistiveAccessActive: assistive
-                        ),
-                        expected,
-                        "Mismatch for isPrimary=\(isPrimary), isHovered=\(isHovered), assistive=\(assistive)"
-                    )
+                for isFocused in [false, true] {
+                    for assistive in [false, true] {
+                        let expected = isPrimary || isHovered || isFocused || assistive
+                        XCTAssertEqual(
+                            RowActionVisibility.revealsSecondaryActions(
+                                isPrimary: isPrimary,
+                                isHovered: isHovered,
+                                isFocused: isFocused,
+                                assistiveAccessActive: assistive
+                            ),
+                            expected,
+                            "Mismatch for isPrimary=\(isPrimary), isHovered=\(isHovered), isFocused=\(isFocused), assistive=\(assistive)"
+                        )
+                    }
                 }
             }
         }
