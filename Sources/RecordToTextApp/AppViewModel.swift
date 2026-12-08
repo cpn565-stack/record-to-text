@@ -4158,3 +4158,14 @@ final class AppViewModel: ObservableObject {
         return formatter
     }()
 }
+
+#if DEBUG
+extension AppViewModel {
+    /// Snapshot/test seam only: installs in-memory jobs without persisting,
+    /// scheduling the queue, or starting an engine.
+    func installSnapshotFixture(jobs fixtureJobs: [TranscriptionJob], activeJobID fixtureActiveID: UUID?) {
+        jobs = fixtureJobs
+        activeJobID = fixtureActiveID
+    }
+}
+#endif

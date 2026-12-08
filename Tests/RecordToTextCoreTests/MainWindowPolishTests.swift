@@ -52,6 +52,225 @@ final class MainWindowPolishTests: XCTestCase {
         }
     }
 
+    func testResolvePrimaryCompletedIDSkipsMissingAndNonSeamlessRows() {
+        let first = UUID()
+        let second = UUID()
+        let third = UUID()
+
+        // (a) First available seamless row wins.
+        XCTAssertEqual(
+            JobListView.resolvePrimaryCompletedID(
+                candidates: [
+                    (id: first, isSeamlessCompleted: true),
+                    (id: second, isSeamlessCompleted: true)
+                ],
+                missingOutputIDs: []
+            ),
+            first
+        )
+
+        // (b) When the newest completed row's output is missing, pick the next available one.
+        XCTAssertEqual(
+            JobListView.resolvePrimaryCompletedID(
+                candidates: [
+                    (id: first, isSeamlessCompleted: true),
+                    (id: second, isSeamlessCompleted: true)
+                ],
+                missingOutputIDs: [first]
+            ),
+            second
+        )
+
+        // (c) Skip non-seamless rows (e.g. completed with gaps or failed).
+        XCTAssertEqual(
+            JobListView.resolvePrimaryCompletedID(
+                candidates: [
+                    (id: first, isSeamlessCompleted: false),
+                    (id: second, isSeamlessCompleted: true)
+                ],
+                missingOutputIDs: []
+            ),
+            second
+        )
+
+        // (d) Return nil when all seamless rows are missing or none exist.
+        XCTAssertNil(
+            JobListView.resolvePrimaryCompletedID(
+                candidates: [
+                    (id: first, isSeamlessCompleted: true),
+                    (id: second, isSeamlessCompleted: false),
+                    (id: third, isSeamlessCompleted: true)
+                ],
+                missingOutputIDs: [first, third]
+            )
+        )
+    }
+
+    func testOrganizeMenuTitleAndPausedCount() async throws {
+        XCTAssertEqual(
+            JobListView.organizeMenuTitle(finishedUnsuccessfulCount: 3, cleanableRecoveryItemCount: 0),
+            "整理 · 3 筆未成功"
+        )
+        XCTAssertEqual(
+            JobListView.organizeMenuTitle(finishedUnsuccessfulCount: 0, cleanableRecoveryItemCount: 2),
+            "整理 · 2 項暫存"
+        )
+        XCTAssertEqual(
+            JobListView.organizeMenuTitle(finishedUnsuccessfulCount: 0, cleanableRecoveryItemCount: 0),
+            "整理"
+        )
+        XCTAssertEqual(
+            JobListView.organizeMenuTitle(finishedUnsuccessfulCount: 1, cleanableRecoveryItemCount: 5),
+            "整理 · 1 筆未成功"
+        )
+
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let paths = ApplicationPaths(root: root.appendingPathComponent("Support", isDirectory: true))
+        let isolatedTemp = root.appendingPathComponent("SysTemp", isDirectory: true)
+        try paths.createDirectories()
+        try FileManager.default.createDirectory(at: isolatedTemp, withIntermediateDirectories: true)
+
+        let snapshot = JobSnapshot(
+            modelID: ASRModelDescriptor.appleSiliconDefault.id,
+            glossaryID: nil,
+            glossaryName: nil,
+            terms: [],
+            prompt: "",
+            outputLocationMode: .fixedDirectory,
+            outputDirectory: root.path,
+            keepRawTranscript: false,
+            backendType: .googleAIStudio,
+            googleAIStudioModelID: "gemini-4-carbon"
+        )
+
+        var interruptedCloud = TranscriptionJob(
+            sourcePath: root.appendingPathComponent("paused-cloud.m4a").path,
+            snapshot: snapshot,
+            stage: .transcribing
+        )
+        interruptedCloud.startedAt = Date().addingTimeInterval(-120)
+
+        var completed = TranscriptionJob(
+            sourcePath: root.appendingPathComponent("done-cloud.m4a").path,
+            snapshot: snapshot,
+            stage: .completed
+        )
+        completed.startedAt = Date().addingTimeInterval(-300)
+        completed.completedAt = Date().addingTimeInterval(-200)
+        completed.outputPath = root.appendingPathComponent("done-cloud_逐字稿.txt").path
+        completed.outputCompleteness = .complete
+
+        try JobPersistenceStore(ledgerURL: paths.jobLedger, recentURL: paths.recentJobs).write(
+            .init(
+                revision: 1,
+                jobs: [interruptedCloud, completed],
+                recentJobs: [],
+                recentHistoryLimit: 20
+            )
+        )
+
+        let model = AppViewModel(
+            paths: paths,
+            systemTempRoot: isolatedTemp,
+            credentialStore: PolishTestCredentialStore()
+        )
+        await model.waitForCredentialLoading()
+
+        XCTAssertEqual(model.pausedUnsuccessfulJobCount, 1)
+        XCTAssertEqual(model.unsuccessfulJobCount - model.pausedUnsuccessfulJobCount, 0)
+
+        await model.stopAllForTermination()
+    }
+
+    func testTerminalRetryActionsMatrix() {
+        XCTAssertEqual(
+            JobRowView.terminalRetryActions(
+                isCloud: true,
+                localResumeAvailable: false,
+                differsFromCurrentCloud: true,
+                includeHeaderPrimary: false
+            ),
+            [.resendWithCurrentCloud, .resendWithOriginalCloud]
+        )
+        XCTAssertEqual(
+            JobRowView.terminalRetryActions(
+                isCloud: true,
+                localResumeAvailable: false,
+                differsFromCurrentCloud: true,
+                includeHeaderPrimary: true
+            ),
+            [.resendWithCurrentCloud, .resendWithOriginalCloud]
+        )
+        XCTAssertEqual(
+            JobRowView.terminalRetryActions(
+                isCloud: true,
+                localResumeAvailable: false,
+                differsFromCurrentCloud: false,
+                includeHeaderPrimary: false
+            ),
+            [.resendWithOriginalCloud]
+        )
+        XCTAssertEqual(
+            JobRowView.terminalRetryActions(
+                isCloud: true,
+                localResumeAvailable: false,
+                differsFromCurrentCloud: false,
+                includeHeaderPrimary: true
+            ),
+            [.resendWithOriginalCloud]
+        )
+        XCTAssertEqual(
+            JobRowView.terminalRetryActions(
+                isCloud: false,
+                localResumeAvailable: true,
+                differsFromCurrentCloud: false,
+                includeHeaderPrimary: false
+            ),
+            [.restartLocalFromScratch]
+        )
+        XCTAssertEqual(
+            JobRowView.terminalRetryActions(
+                isCloud: false,
+                localResumeAvailable: true,
+                differsFromCurrentCloud: false,
+                includeHeaderPrimary: true
+            ),
+            [.resumeLocalCheckpoint, .restartLocalFromScratch]
+        )
+        XCTAssertEqual(
+            JobRowView.terminalRetryActions(
+                isCloud: false,
+                localResumeAvailable: false,
+                differsFromCurrentCloud: false,
+                includeHeaderPrimary: false
+            ),
+            []
+        )
+        XCTAssertEqual(
+            JobRowView.terminalRetryActions(
+                isCloud: false,
+                localResumeAvailable: false,
+                differsFromCurrentCloud: false,
+                includeHeaderPrimary: true
+            ),
+            [.retryLocal]
+        )
+    }
+
+    func testSnapshotFixtureKeepsRunningStateForRendering() async throws {
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let model = try await makeQueuedActiveScenarioModel(root: root)
+        XCTAssertEqual(model.jobs.first?.stage, .transcribing)
+        XCTAssertEqual(model.activeJobID, model.jobs.first?.id)
+        XCTAssertTrue(QueueActionBar.shouldShow(for: model))
+
+        await model.stopAllForTermination()
+    }
+
     func testThinkingCapsuleLeadingSymbolTracksLevelAndExists() {
         XCTAssertEqual(ToolbarThinkingMenu.leadingSymbolName(for: .low), "gauge.with.dots.needle.33percent")
         XCTAssertEqual(ToolbarThinkingMenu.leadingSymbolName(for: .medium), "gauge.with.dots.needle.50percent")
@@ -132,11 +351,15 @@ final class MainWindowPolishTests: XCTestCase {
         let queuedActiveModel = try await makeQueuedActiveScenarioModel(
             root: root.appendingPathComponent("queued-active", isDirectory: true)
         )
+        let pausedModel = try await makePausedScenarioModel(
+            root: root.appendingPathComponent("paused", isDirectory: true)
+        )
 
         let scenarios: [(name: String, model: AppViewModel)] = [
             ("empty", emptyModel),
             ("history", historyModel),
-            ("queued-active", queuedActiveModel)
+            ("queued-active", queuedActiveModel),
+            ("paused", pausedModel)
         ]
 
         let appearances: [(suffix: String, name: NSAppearance.Name, isDark: Bool)] = [
@@ -164,6 +387,7 @@ final class MainWindowPolishTests: XCTestCase {
         await emptyModel.stopAllForTermination()
         await historyModel.stopAllForTermination()
         await queuedActiveModel.stopAllForTermination()
+        await pausedModel.stopAllForTermination()
     }
 
     // MARK: - Fixture Builders (Synthetic Names Only)
@@ -215,7 +439,7 @@ final class MainWindowPolishTests: XCTestCase {
             )
         )
 
-        // 1. Completed (both source and output exist) — newest seamless primary row
+        // 1. Completed (both source and output exist) — next available row becomes primary
         let sourceA = root.appendingPathComponent("interview-a.m4a")
         let outputA = root.appendingPathComponent("interview-a_逐字稿.txt")
         try Data("synthetic-audio-a".utf8).write(to: sourceA)
@@ -248,7 +472,7 @@ final class MainWindowPolishTests: XCTestCase {
         completedSourceMissing.outputPath = outputB.path
         completedSourceMissing.outputCompleteness = .complete
 
-        // 3. Completed (output missing, source and output both removed) -> unavailable row
+        // 3. Completed (output missing, newest) -> unavailable row so completedAvailable stays promoted
         let missingSourceC = root.appendingPathComponent("seminar-c.m4a")
         let missingOutputC = root.appendingPathComponent("seminar-c_逐字稿.txt")
         var completedOutputMissing = TranscriptionJob(
@@ -257,8 +481,8 @@ final class MainWindowPolishTests: XCTestCase {
             stage: .completed,
             cloudSegmentMetadata: [usageMeta]
         )
-        completedOutputMissing.startedAt = now.addingTimeInterval(-1_500)
-        completedOutputMissing.completedAt = now.addingTimeInterval(-1_200)
+        completedOutputMissing.startedAt = now.addingTimeInterval(-120)
+        completedOutputMissing.completedAt = now.addingTimeInterval(-30)
         completedOutputMissing.outputPath = missingOutputC.path
         completedOutputMissing.outputCompleteness = .complete
 
@@ -361,6 +585,59 @@ final class MainWindowPolishTests: XCTestCase {
     }
 
     private func makeQueuedActiveScenarioModel(root: URL) async throws -> AppViewModel {
+        let fixture = try makePendingScenarioComponents(root: root)
+        try JobPersistenceStore(ledgerURL: fixture.paths.jobLedger, recentURL: fixture.paths.recentJobs).write(
+            .init(
+                revision: 1,
+                jobs: [],
+                recentJobs: [fixture.archivedDone],
+                recentHistoryLimit: 20
+            )
+        )
+
+        let model = AppViewModel(
+            paths: fixture.paths,
+            systemTempRoot: fixture.isolatedTemp,
+            credentialStore: PolishTestCredentialStore()
+        )
+        await model.waitForCredentialLoading()
+        model.selectQuickTranscriptionChoice(.aiStudioGemini4Carbon)
+        model.installSnapshotFixture(
+            jobs: [fixture.runningJob, fixture.queuedOne, fixture.queuedTwo],
+            activeJobID: fixture.runningJob.id
+        )
+        return model
+    }
+
+    private func makePausedScenarioModel(root: URL) async throws -> AppViewModel {
+        let fixture = try makePendingScenarioComponents(root: root)
+        try JobPersistenceStore(ledgerURL: fixture.paths.jobLedger, recentURL: fixture.paths.recentJobs).write(
+            .init(
+                revision: 1,
+                jobs: [fixture.runningJob, fixture.queuedOne, fixture.queuedTwo],
+                recentJobs: [fixture.archivedDone],
+                recentHistoryLimit: 20
+            )
+        )
+
+        let model = AppViewModel(
+            paths: fixture.paths,
+            systemTempRoot: fixture.isolatedTemp,
+            credentialStore: PolishTestCredentialStore()
+        )
+        await model.waitForCredentialLoading()
+        model.selectQuickTranscriptionChoice(.aiStudioGemini4Carbon)
+        return model
+    }
+
+    private func makePendingScenarioComponents(root: URL) throws -> (
+        paths: ApplicationPaths,
+        isolatedTemp: URL,
+        runningJob: TranscriptionJob,
+        queuedOne: TranscriptionJob,
+        queuedTwo: TranscriptionJob,
+        archivedDone: RecentJobSummary
+    ) {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let paths = ApplicationPaths(root: root.appendingPathComponent("Support", isDirectory: true))
         let isolatedTemp = root.appendingPathComponent("SysTemp", isDirectory: true)
@@ -418,23 +695,7 @@ final class MainWindowPolishTests: XCTestCase {
             outputCompleteness: .complete
         )
 
-        try JobPersistenceStore(ledgerURL: paths.jobLedger, recentURL: paths.recentJobs).write(
-            .init(
-                revision: 1,
-                jobs: [runningJob, queuedOne, queuedTwo],
-                recentJobs: [archivedDone],
-                recentHistoryLimit: 20
-            )
-        )
-
-        let model = AppViewModel(
-            paths: paths,
-            systemTempRoot: isolatedTemp,
-            credentialStore: PolishTestCredentialStore()
-        )
-        await model.waitForCredentialLoading()
-        model.selectQuickTranscriptionChoice(.aiStudioGemini4Carbon)
-        return model
+        return (paths, isolatedTemp, runningJob, queuedOne, queuedTwo, archivedDone)
     }
 
     // MARK: - Offscreen Snapshot Helper
