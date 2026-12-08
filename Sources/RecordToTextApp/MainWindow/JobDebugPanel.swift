@@ -246,10 +246,27 @@ enum JobDebugClipboard {
 
         addSystemRoots(to: &replacements)
 
+        if let rawBucket = job.snapshot.vertexAIGCSBucket?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawBucket.isEmpty
+        {
+            var cleanBucket = rawBucket
+            if cleanBucket.lowercased().hasPrefix("gs://") {
+                cleanBucket = String(cleanBucket.dropFirst(5))
+            }
+            cleanBucket = cleanBucket.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if let slashIndex = cleanBucket.firstIndex(of: "/") {
+                cleanBucket = String(cleanBucket[..<slashIndex])
+            }
+            if !cleanBucket.isEmpty {
+                replacements.append(("gs://\(cleanBucket)", "gs://<gcs-bucket>"))
+                replacements.append((cleanBucket, "<gcs-bucket>"))
+            }
+        }
+
         let sourceLastComponent = sourceURL.lastPathComponent
         let ext = sourceURL.pathExtension
         let stem = sourceURL.deletingPathExtension().lastPathComponent
-        if !ext.isEmpty, sourceLastComponent.count >= 3 {
+        if !ext.isEmpty {
             replacements.append((sourceLastComponent, "<source-file>"))
         }
         if !stem.isEmpty {
@@ -257,6 +274,13 @@ enum JobDebugClipboard {
             replacements.append((derivedFinal, "<source-file>"))
             let derivedRaw = "\(stem)\(job.snapshot.rawFilenameSuffix).txt"
             replacements.append((derivedRaw, "<source-file>"))
+            if let slice = job.sourceSlice {
+                let partSuffix = "_第\(slice.partIndex)-\(slice.partCount)段"
+                replacements.append(("\(stem)\(job.snapshot.outputFilenameSuffix)\(partSuffix).txt", "<source-file>"))
+                replacements.append(("\(stem)\(job.snapshot.rawFilenameSuffix)\(partSuffix).txt", "<source-file>"))
+                replacements.append(("\(stem)\(job.snapshot.outputFilenameSuffix)\(partSuffix)", "<source-file>"))
+                replacements.append(("\(stem) · \(slice.displayName)", "<source-file>"))
+            }
         }
         if let outputPath = job.outputPath {
             let outputName = URL(fileURLWithPath: outputPath).lastPathComponent
@@ -312,13 +336,17 @@ enum JobDebugClipboard {
                 addPath(sourceDir, replacement: "<source-dir>")
             }
             let fileName = sourceURL.lastPathComponent
-            if !sourceURL.pathExtension.isEmpty, fileName.count >= 3 {
+            if !sourceURL.pathExtension.isEmpty {
                 replacements.append((fileName, "<source-file>"))
             }
             let stem = sourceURL.deletingPathExtension().lastPathComponent
             if shouldRedactBareStem(stem) {
                 replacements.append((stem, "<source-file>"))
             }
+        }
+
+        if let dirHome = extractUserHomePrefix(from: item.directoryPath) {
+            replacements.append((dirHome, "<home>"))
         }
 
         if let systemTempRoot, !systemTempRoot.isEmpty, !isSharedSystemTempRoot(systemTempRoot) {
@@ -385,14 +413,19 @@ enum JobDebugClipboard {
         "retry", "failed", "completed", "cancelled", "queued", "start",
         "output", "input", "source", "temp", "file", "path", "utf8",
         "開始", "完成", "失敗", "取消", "警告", "重試", "預估", "耗時",
-        "狀態", "版本", "工作", "後端", "模型", "執行日誌", "分段診斷"
+        "狀態", "版本", "工作", "後端", "模型", "摘要", "片段", "分段",
+        "音訊", "轉錄", "設定", "測試", "檢查", "錯誤", "未知", "正常",
+        "等待", "暫停", "續跑", "重送", "切片", "詞庫", "提示", "環境",
+        "網路", "服務", "時間", "長度", "費用", "格式", "來源", "輸出",
+        "目錄", "檔案", "診斷", "日誌", "總計", "思考", "備援", "區域",
+        "端點", "上傳", "下載", "驗證", "清理", "休眠", "執行日誌", "分段診斷"
     ]
 
     private static func shouldRedactBareStem(_ stem: String) -> Bool {
         let trimmed = stem.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
         let hasNonASCII = trimmed.unicodeScalars.contains { !$0.isASCII }
-        guard trimmed.count >= 4 || (hasNonASCII && trimmed.count >= 3) else {
+        guard trimmed.count >= 4 || (hasNonASCII && trimmed.count >= 2) else {
             return false
         }
         let numericOrTimecodeChars = CharacterSet(charactersIn: "0123456789:-_. ")
@@ -403,6 +436,42 @@ enum JobDebugClipboard {
             return false
         }
         return true
+    }
+
+    private static let gcsURIWithObjectRegex = try? NSRegularExpression(
+        pattern: #"gs://(?!<gcs-bucket>(?:$|/))[A-Za-z0-9._-]+/[^\s"'<>；，。、）)]+"#
+    )
+    private static let gcsURIBucketOnlyRegex = try? NSRegularExpression(
+        pattern: #"gs://(?!<gcs-bucket>(?:$|/))[A-Za-z0-9._-]+/?"#
+    )
+    private static let gcsRedactedBucketObjectRegex = try? NSRegularExpression(
+        pattern: #"gs://<gcs-bucket>/(?!<redacted>(?:$|[\s"'<>；，。、）)]))[^\s"'<>；，。、）)]+"#
+    )
+    private static let userHomePrefixRegex = try? NSRegularExpression(
+        pattern: #"(?:/private)?/Users/(?!Shared(?:/|$))[A-Za-z0-9._-]+"#
+    )
+
+    private static func redactGCSURIs(in text: String) -> String {
+        var result = text
+        if let regex = gcsURIWithObjectRegex {
+            let range = NSRange(result.startIndex..<result.endIndex, in: result)
+            result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: "gs://<gcs-bucket>/<redacted>")
+        }
+        if let regex = gcsURIBucketOnlyRegex {
+            let range = NSRange(result.startIndex..<result.endIndex, in: result)
+            result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: "gs://<gcs-bucket>")
+        }
+        if let regex = gcsRedactedBucketObjectRegex {
+            let range = NSRange(result.startIndex..<result.endIndex, in: result)
+            result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: "gs://<gcs-bucket>/<redacted>")
+        }
+        return result
+    }
+
+    private static func redactUserHomes(in text: String) -> String {
+        guard let regex = userHomePrefixRegex else { return text }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.stringByReplacingMatches(in: text, range: range, withTemplate: "<home>")
     }
 
     private static func applyReplacements(
@@ -418,10 +487,12 @@ enum JobDebugClipboard {
                 }
                 return lhs.needle.count > rhs.needle.count
             }
-        var redacted = text
+        var redacted = redactGCSURIs(in: text)
         for pair in ordered {
             redacted = redacted.replacingOccurrences(of: pair.needle, with: pair.replacement)
         }
+        redacted = redactGCSURIs(in: redacted)
+        redacted = redactUserHomes(in: redacted)
         return redacted
     }
 
@@ -494,8 +565,10 @@ enum JobDebugClipboard {
         if let retries = summary.cloudRetryCount, retries > 0 {
             badges.append("重試 \(retries)")
         }
-        if let usage = summary.cloudUsage,
-           let cost = usage.estimatedCostUSD(modelID: summary.effectiveModelIDs?.first ?? summary.modelID)
+        if let cost = summary.cloudEstimatedCostUSD
+            ?? summary.cloudUsage?.estimatedCostUSD(
+                modelID: summary.effectiveModelIDs?.first ?? summary.modelID
+            )
         {
             badges.append("預估 \(CloudUsageMetadata.formatCostUSD(cost))")
         }

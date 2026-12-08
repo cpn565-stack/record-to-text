@@ -37,6 +37,7 @@ struct RecoveryScanView: View {
                         ForEach(report.items) { item in
                             RecoveryScanRow(
                                 item: item,
+                                systemTempRoot: viewModel.systemTempRootPath,
                                 onOpenPartial: { viewModel.openRecoveryPartialTranscript(item) },
                                 onReveal: { viewModel.revealRecoveryScanItem(item) },
                                 onRequeue: { viewModel.requeueRecoverableSource(item) },
@@ -235,6 +236,7 @@ struct RecoveryScanView: View {
 
 private struct RecoveryScanRow: View {
     let item: RecoveryScanItem
+    let systemTempRoot: String?
     let onOpenPartial: () -> Void
     let onReveal: () -> Void
     let onRequeue: () -> Void
@@ -320,7 +322,7 @@ private struct RecoveryScanRow: View {
         .onChange(of: item.sourcePath) { _, _ in refreshSourceAvailability() }
         .contextMenu {
             Button("複製復原資訊") {
-                let text = JobDebugClipboard.dump(item)
+                let text = JobDebugClipboard.dump(item, systemTempRoot: systemTempRoot)
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(text, forType: .string)
             }

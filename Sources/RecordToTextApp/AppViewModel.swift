@@ -71,6 +71,8 @@ final class AppViewModel: ObservableObject {
     @Published private(set) var isModelCacheStatusRefreshing = false
     @Published private(set) var isGoogleAIStudioCredentialLoading = true { didSet { refreshQueueSleep() } }
     private var credentialLoadingTask: Task<Void, Never>?
+    private var credentialMutationTask: Task<Bool, Never>?
+    private var activeCredentialMutationCount = 0
     @Published private(set) var isGoogleAIStudioCredentialSaving = false { didSet { refreshQueueSleep() } }
     @Published private(set) var googleAIStudioCredentialStorageState:
         GoogleAIStudioCredentialStorageState = .absent
@@ -143,6 +145,7 @@ final class AppViewModel: ObservableObject {
     private var fileOperations = 0 { didSet { refreshQueueSleep() } }
     private let paths: ApplicationPaths
     private let systemTempRoot: URL?
+    var systemTempRootPath: String? { systemTempRoot?.path }
     private let engineFactory: ((ResolvedRuntime) -> TranscriptionEngine)?
     private let settingsRepository: JSONRepository<AppSettings>
     private let glossaryRepository: JSONRepository<GlossaryCollection>
@@ -549,6 +552,16 @@ final class AppViewModel: ObservableObject {
         try? await flushJobPersistence()
     }
 
+    func waitForPendingCredentialSaves() async {
+        await credentialLoadingTask?.value
+        while let pending = credentialMutationTask {
+            _ = await pending.value
+            if credentialMutationTask == pending {
+                break
+            }
+        }
+    }
+
     deinit {
         credentialLoadingTask?.cancel()
         queueTask?.cancel()
@@ -836,7 +849,7 @@ final class AppViewModel: ObservableObject {
         }
         switch googleAIStudioCredentialStorageState {
         case .absent:
-            return "尚未儲存憑證。貼上後請按「儲存到 Keychain」。"
+            return "尚未儲存憑證。貼上後按 Return、點「儲存到 Keychain」或關閉視窗即自動儲存。"
         case .stored:
             if hasPendingGoogleAIStudioCredentialMigration {
                 return "API Key 已儲存於 macOS Keychain，但舊版設定或工作記錄尚未完成去密；請使用同一內容再按一次「儲存到 Keychain」。"
@@ -858,12 +871,38 @@ final class AppViewModel: ObservableObject {
     /// copy for UI display and transient request execution.
     @discardableResult
     func setGoogleAIStudioAPIKey(_ apiKey: String?) async -> Bool {
-        guard !isGoogleAIStudioCredentialLoading, !isGoogleAIStudioCredentialSaving else { return false }
+        let previousMutation = credentialMutationTask
+        let loadingTask = credentialLoadingTask
+        activeCredentialMutationCount += 1
         isGoogleAIStudioCredentialSaving = true
-        defer { isGoogleAIStudioCredentialSaving = false }
+
+        let task = Task { @MainActor [weak self] () -> Bool in
+            await loadingTask?.value
+            _ = await previousMutation?.value
+            guard let self else { return false }
+            return await self.performSetGoogleAIStudioAPIKeyBody(apiKey)
+        }
+        credentialMutationTask = task
+        defer {
+            activeCredentialMutationCount = max(0, activeCredentialMutationCount - 1)
+            isGoogleAIStudioCredentialSaving = activeCredentialMutationCount > 0
+            if credentialMutationTask == task {
+                credentialMutationTask = nil
+            }
+        }
+        return await task.value
+    }
+
+    private func performSetGoogleAIStudioAPIKeyBody(_ apiKey: String?) async -> Bool {
         let normalized = Self.normalizedAPIKey(apiKey)
         if normalized == nil {
             return await clearGoogleAIStudioAPIKey()
+        }
+        if normalized == Self.normalizedAPIKey(settings.googleAIStudioAPIKey),
+           googleAIStudioCredentialStorageState == .stored,
+           !hasPendingGoogleAIStudioCredentialMigration
+        {
+            return true
         }
 
         let saveOutcome = await performCredentialIO { store in

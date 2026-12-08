@@ -122,7 +122,7 @@ final class AppCredentialMigrationTests: XCTestCase {
         await model.waitForCredentialLoading()
     }
 
-    func testLoadingKeepsUIEditableAndRejectsConflictingCredentialWrites() async throws {
+    func testLoadingKeepsUIEditableAndSerializesCredentialWritesAfterLoad() async throws {
         let fixture = try makeLegacyFixture()
         defer { try? FileManager.default.removeItem(at: fixture.paths.root) }
         let store = FakeCredentialStore(storedAPIKey: "loaded-key")
@@ -131,13 +131,17 @@ final class AppCredentialMigrationTests: XCTestCase {
         XCTAssertTrue(model.isGoogleAIStudioCredentialLoading)
         model.setSetting(\.recentJobLimit, to: 17)
         XCTAssertEqual(model.settings.recentJobLimit, 17)
-        do { let result = await model.setGoogleAIStudioAPIKey("must-not-overwrite"); XCTAssertFalse(result) }
-        XCTAssertTrue(try fileContainsSecret(fixture.paths.settings))
+        // Item 05: credential writes submitted during startup loading queue behind loadingTask
+        // rather than dropping silently or racing with legacy migration.
+        let result = await model.setGoogleAIStudioAPIKey("queued-after-load")
+        XCTAssertTrue(result)
         await model.waitForCredentialLoading()
         XCTAssertFalse(model.isGoogleAIStudioCredentialLoading)
+        XCTAssertFalse(model.isGoogleAIStudioCredentialSaving)
         XCTAssertEqual(model.settings.recentJobLimit, 17)
-        XCTAssertEqual(model.settings.googleAIStudioAPIKey, "loaded-key")
-        XCTAssertEqual(store.saveCallCount, 0)
+        XCTAssertEqual(model.settings.googleAIStudioAPIKey, "queued-after-load")
+        XCTAssertEqual(store.storedAPIKey, "queued-after-load")
+        XCTAssertEqual(store.saveCallCount, 1)
         XCTAssertFalse(try fileContainsSecret(fixture.paths.settings))
     }
 

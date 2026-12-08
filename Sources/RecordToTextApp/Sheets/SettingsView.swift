@@ -28,11 +28,23 @@ enum GoogleAIStudioAPIKeyDraftPolicy {
         return inMemoryAPIKey ?? attemptedDraft
     }
 
+    static func isConfirmedFailedDraft(
+        normalizedDraft: String?,
+        testState: SettingsConnectionTestState
+    ) -> Bool {
+        guard let normalizedDraft else { return false }
+        return testState.succeeded == false && testState.testedInput == normalizedDraft
+    }
+
     static func pendingAutoSaveDraft(
         normalizedDraft: String?,
-        normalizedInMemoryAPIKey: String?
+        normalizedInMemoryAPIKey: String?,
+        testState: SettingsConnectionTestState = .init()
     ) -> String? {
-        guard let normalizedDraft, normalizedDraft != normalizedInMemoryAPIKey else {
+        guard let normalizedDraft,
+              normalizedDraft != normalizedInMemoryAPIKey,
+              !isConfirmedFailedDraft(normalizedDraft: normalizedDraft, testState: testState)
+        else {
             return nil
         }
         return normalizedDraft
@@ -40,13 +52,17 @@ enum GoogleAIStudioAPIKeyDraftPolicy {
 
     static func unsavedDraftHint(
         normalizedDraft: String?,
-        normalizedInMemoryAPIKey: String?
+        normalizedInMemoryAPIKey: String?,
+        testState: SettingsConnectionTestState = .init()
     ) -> String? {
         guard normalizedDraft != normalizedInMemoryAPIKey else {
             return nil
         }
+        if isConfirmedFailedDraft(normalizedDraft: normalizedDraft, testState: testState) {
+            return "此金鑰測試未通過，關閉視窗不會自動覆蓋原設定；若仍要套用請按「儲存到 Keychain」"
+        }
         if normalizedDraft != nil {
-            return "尚未儲存，按 Return、關閉視窗或點儲存即寫入 Keychain"
+            return "尚未儲存，按 Return、關閉視窗或點儲存即自動寫入 Keychain"
         }
         return "請按『清除』以從 Keychain 移除已存金鑰"
     }
@@ -56,14 +72,16 @@ struct SettingsConnectionTestState: Equatable, Sendable {
     private(set) var isTesting = false
     private(set) var result: String?
     private(set) var succeeded: Bool?
+    private(set) var testedInput: String?
     private(set) var generation = UUID()
 
-    mutating func begin() -> UUID {
+    mutating func begin(testedInput: String? = nil) -> UUID {
         let token = UUID()
         generation = token
         isTesting = true
         result = nil
         succeeded = nil
+        self.testedInput = testedInput
         return token
     }
 
@@ -82,16 +100,19 @@ struct SettingsConnectionTestState: Equatable, Sendable {
     mutating func cancelForDisappear() {
         generation = UUID()
         isTesting = false
+        testedInput = nil
     }
 
     mutating func clearResult() {
         result = nil
         succeeded = nil
+        testedInput = nil
     }
 
-    mutating func setImmediateFailure(_ message: String) {
+    mutating func setImmediateFailure(_ message: String, testedInput: String? = nil) {
         result = message
         succeeded = false
+        self.testedInput = testedInput
     }
 }
 
@@ -167,7 +188,8 @@ struct SettingsView: View {
             commitPendingDrafts()
             if let pendingAPIKey = GoogleAIStudioAPIKeyDraftPolicy.pendingAutoSaveDraft(
                 normalizedDraft: normalizedAPIKeyDraft,
-                normalizedInMemoryAPIKey: normalizedInMemoryAPIKey
+                normalizedInMemoryAPIKey: normalizedInMemoryAPIKey,
+                testState: apiKeyTestState
             ) {
                 let targetViewModel = viewModel
                 Task { @MainActor in
@@ -353,7 +375,8 @@ struct SettingsView: View {
                             commitPendingDrafts()
                             if let pendingAPIKey = GoogleAIStudioAPIKeyDraftPolicy.pendingAutoSaveDraft(
                                 normalizedDraft: normalizedAPIKeyDraft,
-                                normalizedInMemoryAPIKey: normalizedInMemoryAPIKey
+                                normalizedInMemoryAPIKey: normalizedInMemoryAPIKey,
+                                testState: apiKeyTestState
                             ) {
                                 Task { @MainActor in
                                     await viewModel.setGoogleAIStudioAPIKey(pendingAPIKey)
@@ -361,8 +384,11 @@ struct SettingsView: View {
                                     isLocalEnvironmentPresented = true
                                 }
                             } else {
-                                viewModel.refreshEnvironment()
-                                isLocalEnvironmentPresented = true
+                                Task { @MainActor in
+                                    await viewModel.waitForPendingCredentialSaves()
+                                    viewModel.refreshEnvironment()
+                                    isLocalEnvironmentPresented = true
+                                }
                             }
                         }
                         Spacer()
@@ -396,7 +422,8 @@ struct SettingsView: View {
 
             if let unsavedHint = GoogleAIStudioAPIKeyDraftPolicy.unsavedDraftHint(
                 normalizedDraft: normalizedAPIKeyDraft,
-                normalizedInMemoryAPIKey: normalizedInMemoryAPIKey
+                normalizedInMemoryAPIKey: normalizedInMemoryAPIKey,
+                testState: apiKeyTestState
             ) {
                 Text(unsavedHint)
                     .font(.caption)
@@ -1184,7 +1211,7 @@ struct SettingsView: View {
         let selectedModelID = viewModel.settings.googleAIStudioModelID
 
         apiKeyTestTask?.cancel()
-        let generation = apiKeyTestState.begin()
+        let generation = apiKeyTestState.begin(testedInput: key)
 
         let needsSaveWarning = GoogleAIStudioAPIKeyDraftPolicy.shouldDisableSave(
             normalizedDraft: key,
@@ -1210,7 +1237,7 @@ struct SettingsView: View {
                 }
                 let modelSummary = probe.displayName.map { "\($0)（\(probe.modelID)）" } ?? probe.modelID
                 let message = needsSaveWarning
-                    ? "連線成功：API Key 與模型 \(modelSummary) 可用（請記得按「儲存到 Keychain」以套用至工作）。"
+                    ? "連線成功：API Key 與模型 \(modelSummary) 可用（按 Return、點「儲存到 Keychain」或關閉視窗即自動套用）。"
                     : "連線成功：API Key 與模型 \(modelSummary) 可用。"
                 await MainActor.run {
                     apiKeyTestState.complete(

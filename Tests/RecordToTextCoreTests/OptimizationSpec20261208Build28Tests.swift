@@ -9,6 +9,43 @@ private struct Build28FixedCredentialStore: GoogleAIStudioCredentialStoring {
     func saveAPIKey(_ apiKey: String?) throws {}
 }
 
+private final class SlowSerialCredentialStore: GoogleAIStudioCredentialStoring, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _stored: String?
+    private var _savedSequence: [String?] = []
+    private var firstSaveDelayed = false
+    let firstSaveDelaySeconds: TimeInterval
+
+    init(initialKey: String? = nil, firstSaveDelaySeconds: TimeInterval = 0.08) {
+        self._stored = initialKey
+        self.firstSaveDelaySeconds = firstSaveDelaySeconds
+    }
+
+    var storedAPIKey: String? { lock.withLock { _stored } }
+    var savedSequence: [String?] { lock.withLock { _savedSequence } }
+
+    func loadAPIKey() throws -> String? {
+        lock.withLock { _stored }
+    }
+
+    func saveAPIKey(_ apiKey: String?) throws {
+        let shouldDelay: Bool = lock.withLock {
+            if !firstSaveDelayed {
+                firstSaveDelayed = true
+                return true
+            }
+            return false
+        }
+        if shouldDelay && firstSaveDelaySeconds > 0 {
+            Thread.sleep(forTimeInterval: firstSaveDelaySeconds)
+        }
+        lock.withLock {
+            _stored = apiKey
+            _savedSequence.append(apiKey)
+        }
+    }
+}
+
 @MainActor
 final class OptimizationSpec20261208Build28Tests: XCTestCase {
     private let busy429JSON = Data(
@@ -1098,5 +1135,258 @@ final class OptimizationSpec20261208Build28Tests: XCTestCase {
             + (try XCTUnwrap(parentTruncatedUsage.estimatedCostUSD(modelID: "gemini-3.8-flash")))
             + 2 * (try XCTUnwrap(childUsage.estimatedCostUSD(modelID: "gemini-3.6-flash")))
         XCTAssertEqual(actualCost, expectedCost, accuracy: 1e-12)
+    }
+
+    // MARK: - AC-05: Failed API Key Draft Protection, Copy Consistency & Serialized Saves
+
+    func testAC05_ConfirmedFailedDraftBlocksAutoSaveAndNoStaleManualSaveCopyRemains() throws {
+        var testState = SettingsConnectionTestState()
+        let token = testState.begin(testedInput: "AIzaBrokenKey222")
+        testState.complete(generation: token, succeeded: false, message: "驗證失敗：HTTP 403")
+
+        XCTAssertTrue(
+            GoogleAIStudioAPIKeyDraftPolicy.isConfirmedFailedDraft(
+                normalizedDraft: "AIzaBrokenKey222",
+                testState: testState
+            )
+        )
+        XCTAssertNil(
+            GoogleAIStudioAPIKeyDraftPolicy.pendingAutoSaveDraft(
+                normalizedDraft: "AIzaBrokenKey222",
+                normalizedInMemoryAPIKey: "AIzaValidKey111",
+                testState: testState
+            ),
+            "Confirmed failed draft must NOT overwrite existing Keychain key on window close"
+        )
+        let failedHint = try XCTUnwrap(
+            GoogleAIStudioAPIKeyDraftPolicy.unsavedDraftHint(
+                normalizedDraft: "AIzaBrokenKey222",
+                normalizedInMemoryAPIKey: "AIzaValidKey111",
+                testState: testState
+            )
+        )
+        XCTAssertTrue(failedHint.contains("關閉視窗不會自動覆蓋原設定"))
+
+        // Editing the draft resumes auto-save eligibility.
+        XCTAssertEqual(
+            GoogleAIStudioAPIKeyDraftPolicy.pendingAutoSaveDraft(
+                normalizedDraft: "AIzaEditedKey333",
+                normalizedInMemoryAPIKey: "AIzaValidKey111",
+                testState: testState
+            ),
+            "AIzaEditedKey333"
+        )
+        let editedHint = try XCTUnwrap(
+            GoogleAIStudioAPIKeyDraftPolicy.unsavedDraftHint(
+                normalizedDraft: "AIzaEditedKey333",
+                normalizedInMemoryAPIKey: "AIzaValidKey111",
+                testState: testState
+            )
+        )
+        XCTAssertTrue(editedHint.contains("自動寫入 Keychain"))
+
+        // Successful test on a draft still allows auto-save.
+        let token2 = testState.begin(testedInput: "AIzaEditedKey333")
+        testState.complete(generation: token2, succeeded: true, message: "連線成功")
+        XCTAssertEqual(
+            GoogleAIStudioAPIKeyDraftPolicy.pendingAutoSaveDraft(
+                normalizedDraft: "AIzaEditedKey333",
+                normalizedInMemoryAPIKey: "AIzaValidKey111",
+                testState: testState
+            ),
+            "AIzaEditedKey333"
+        )
+
+        testState.cancelForDisappear()
+        XCTAssertNil(testState.testedInput)
+
+        // Verify stale manual-save copy is completely removed from Sources/.
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let sourcesDir = repoRoot.appendingPathComponent("Sources")
+        let enumerator = try XCTUnwrap(FileManager.default.enumerator(at: sourcesDir, includingPropertiesForKeys: nil))
+        let forbiddenPhrases = [
+            "請記得按「儲存到 Keychain」",
+            "貼上後請按「儲存到 Keychain」"
+        ]
+        for case let fileURL as URL in enumerator where fileURL.pathExtension == "swift" {
+            let content = try String(contentsOf: fileURL, encoding: .utf8)
+            for phrase in forbiddenPhrases {
+                XCTAssertFalse(
+                    content.contains(phrase),
+                    "Stale copy '\(phrase)' must not remain in \(fileURL.lastPathComponent)"
+                )
+            }
+        }
+    }
+
+    func testAC05_ConcurrentSetGoogleAIStudioAPIKeySerializesWithoutDroppingRequests() async throws {
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = ApplicationPaths(root: root.appendingPathComponent("Support"))
+        try paths.createDirectories()
+
+        let store = SlowSerialCredentialStore(initialKey: nil, firstSaveDelaySeconds: 0.08)
+        let model = AppViewModel(paths: paths, credentialStore: store)
+        await model.waitForCredentialLoading()
+        XCTAssertTrue(model.googleAIStudioCredentialStorageDescription.contains("關閉視窗即自動儲存"))
+
+        let firstTask = Task { @MainActor in
+            await model.setGoogleAIStudioAPIKey("AIzaFirst")
+        }
+        await Task.yield()
+        let secondTask = Task { @MainActor in
+            await model.setGoogleAIStudioAPIKey("AIzaSecond")
+        }
+        let firstResult = await firstTask.value
+        let secondResult = await secondTask.value
+
+        XCTAssertTrue(firstResult)
+        XCTAssertTrue(secondResult, "Second concurrent save must NOT be dropped")
+        XCTAssertEqual(store.savedSequence, ["AIzaFirst", "AIzaSecond"])
+        XCTAssertEqual(store.storedAPIKey, "AIzaSecond")
+        XCTAssertEqual(model.settings.googleAIStudioAPIKey, "AIzaSecond")
+        XCTAssertFalse(model.isGoogleAIStudioCredentialSaving)
+
+        // Verify waitForPendingCredentialSaves awaits an in-flight save before returning.
+        let slowStore2 = SlowSerialCredentialStore(initialKey: "AIzaOld", firstSaveDelaySeconds: 0.08)
+        let model2 = AppViewModel(paths: paths, credentialStore: slowStore2)
+        await model2.waitForCredentialLoading()
+        let bgSave = Task { @MainActor in
+            await model2.setGoogleAIStudioAPIKey("AIzaFresh")
+        }
+        await Task.yield()
+        await model2.waitForPendingCredentialSaves()
+        XCTAssertEqual(model2.settings.googleAIStudioAPIKey, "AIzaFresh")
+        XCTAssertEqual(slowStore2.storedAPIKey, "AIzaFresh")
+        _ = await bgSave.value
+
+        await model.stopAllForTermination()
+        await model2.stopAllForTermination()
+    }
+
+    // MARK: - AC-06.3 & AC-06.4: RecentJobSummary Cost Badge & Privacy Redaction
+
+    func testAC06_3_RecentJobSummaryDeveloperBadgesUseStoredMultiModelCost() throws {
+        let proUsage = CloudUsageMetadata(promptTokenCount: 10_000, candidatesTokenCount: 64_000, totalTokenCount: 74_000)
+        let flashUsage = CloudUsageMetadata(promptTokenCount: 5_000, candidatesTokenCount: 8_000, totalTokenCount: 13_000)
+        let seg1 = CloudTranscriptionMetadata(
+            requestedModelID: "gemini-3.1-pro",
+            effectiveModelID: "gemini-3.6-flash",
+            retryCount: 1,
+            usage: flashUsage
+        ).withDiscardedTruncatedEntries([
+            CloudDiscardedModelUsage(modelID: "gemini-3.1-pro", usage: proUsage)
+        ])
+        let seg2 = CloudTranscriptionMetadata(
+            requestedModelID: "gemini-3.1-pro",
+            effectiveModelID: "gemini-3.6-flash",
+            usage: flashUsage
+        )
+
+        let snapshot = makeCloudSnapshot(backendType: .googleAIStudio, modelID: "gemini-3.1-pro")
+        var job = TranscriptionJob(sourcePath: "/tmp/fixture.m4a", snapshot: snapshot, stage: .completed)
+        job.cloudSegmentMetadata = [seg1, seg2]
+
+        let summary = RecentJobSummary(job: job)
+        let expectedCost = try XCTUnwrap(CloudTranscriptionMetadataAggregator.totalEstimatedCostUSD([seg1, seg2]))
+        XCTAssertEqual(try XCTUnwrap(summary.cloudEstimatedCostUSD), expectedCost, accuracy: 1e-12)
+
+        let jobBadges = JobDebugClipboard.developerBadges(for: job)
+        let summaryBadges = JobDebugClipboard.developerBadges(for: summary)
+        XCTAssertEqual(summaryBadges, jobBadges)
+        XCTAssertTrue(summaryBadges.contains("預估 \(CloudUsageMetadata.formatCostUSD(expectedCost))"))
+
+        // Confirm it did NOT fall back to single-model gemini-3.6-flash rate.
+        let wrongSingleModelCost = try XCTUnwrap(summary.cloudUsage?.estimatedCostUSD(modelID: "gemini-3.6-flash"))
+        XCTAssertNotEqual(
+            CloudUsageMetadata.formatCostUSD(expectedCost),
+            CloudUsageMetadata.formatCostUSD(wrongSingleModelCost)
+        )
+    }
+
+    func testAC06_4_DebugClipboardRedactsGCSBucketSliceDerivedNamesTwoCharChineseAndOrphanRecoveryHome() throws {
+        let snapshot = JobSnapshot(
+            modelID: "local-placeholder",
+            glossaryID: nil,
+            glossaryName: nil,
+            terms: [],
+            prompt: "",
+            outputLocationMode: .fixedDirectory,
+            outputDirectory: "/Users/chen/機密輸出",
+            keepRawTranscript: false,
+            outputFilenameSuffix: "_逐字稿",
+            backendType: .vertexAI,
+            vertexAIProjectID: "proj-1",
+            vertexAILocation: "global",
+            vertexAIModelID: "gemini-4-neon",
+            vertexAIGCSBucket: "corp-secret-audio-bucket"
+        )
+        let slice = TranscriptionSourceSlice(startSeconds: 0, durationSeconds: 600, partIndex: 1, partCount: 2)
+        var job = TranscriptionJob(
+            sourcePath: "/Users/chen/機密客戶/王總.m4a",
+            snapshot: snapshot,
+            sourceSlice: slice,
+            stage: .failed
+        )
+        job.failure = JobFailure(
+            stage: .transcribing,
+            userMessage: "上傳失敗：王總_逐字稿_第1-2段.txt",
+            technicalDetails: "上傳至 gs://corp-secret-audio-bucket/jobs/123/王總.mp3 失敗；備援 gs://another-bucket/path/file.mp3；裸桶 corp-secret-audio-bucket；目標輸出 王總_逐字稿_第1-2段.txt；裸名 王總",
+            recoverable: true
+        )
+        job.logLines = [
+            "上傳至 gs://corp-secret-audio-bucket/jobs/123/王總.mp3 失敗；目標輸出 王總_逐字稿_第1-2段.txt；裸名 王總；摘要狀態檢查完成"
+        ]
+
+        let dumped = JobDebugClipboard.dump(job)
+        for forbidden in [
+            "chen",
+            "機密客戶",
+            "機密輸出",
+            "corp-secret-audio-bucket",
+            "another-bucket",
+            "王總_逐字稿_第1-2段.txt",
+            "王總"
+        ] {
+            XCTAssertFalse(dumped.contains(forbidden), "Redacted dump must not leak '\(forbidden)'")
+        }
+        XCTAssertTrue(dumped.contains("狀態：失敗"))
+        XCTAssertTrue(dumped.contains("模型："))
+        XCTAssertTrue(dumped.contains("摘要"))
+        XCTAssertTrue(dumped.contains("gs://<gcs-bucket>/<redacted>"))
+
+        // Reserved 2-char Chinese stem ("狀態.m4a") must redact filename while keeping "狀態：" header intact.
+        var reservedJob = TranscriptionJob(sourcePath: "/Users/chen/狀態.m4a", snapshot: snapshot, stage: .failed)
+        reservedJob.logLines = ["處理 狀態.m4a 時模型檢查失敗"]
+        let reservedDump = JobDebugClipboard.dump(reservedJob)
+        XCTAssertFalse(reservedDump.contains("狀態.m4a"))
+        XCTAssertTrue(reservedDump.contains("狀態：失敗"))
+
+        // Orphan RecoveryScanItem (sourcePath == nil) redacts /Users/<otheruser> and custom systemTempRoot.
+        let orphanID = UUID()
+        let orphanItem = RecoveryScanItem(
+            jobID: orphanID,
+            location: .tempRecovery,
+            kind: .orphaned,
+            directoryPath: "/Users/otheruser/Library/Application Support/record-to-text/Temp-Recovery/\(orphanID.uuidString)",
+            summary: "孤立目錄位於 /Volumes/WorkScratch/rec2t-tmp/\(orphanID.uuidString)",
+            detail: "額外參考路徑 /Users/thirduser/Desktop/secret.wav 與 /Users/Shared/public.wav",
+            sourcePath: nil,
+            hasNormalizedWAV: false,
+            hasRecoveryJSON: false,
+            hasSegmentManifest: false,
+            recognizedFileNames: [],
+            unknownEntryNames: []
+        )
+        let orphanDump = JobDebugClipboard.dump(orphanItem, systemTempRoot: "/Volumes/WorkScratch/rec2t-tmp")
+        XCTAssertFalse(orphanDump.contains("otheruser"))
+        XCTAssertFalse(orphanDump.contains("thirduser"))
+        XCTAssertFalse(orphanDump.contains("WorkScratch"))
+        XCTAssertTrue(orphanDump.contains("<home>/Library/Application Support/record-to-text/Temp-Recovery/"))
+        XCTAssertTrue(orphanDump.contains("<tmp>/\(orphanID.uuidString)"))
+        XCTAssertTrue(orphanDump.contains("/Users/Shared/public.wav"), "/Users/Shared must stay unredacted")
     }
 }
