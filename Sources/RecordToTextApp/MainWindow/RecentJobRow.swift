@@ -7,6 +7,7 @@ struct RecentJobRow: View {
     @Binding var isDiagnosticsExpanded: Bool
     var isPrimaryCompleted: Bool = false
     var onQuickLook: ((URL) -> Void)? = nil
+    var onOutputAvailabilityResolved: ((UUID, Bool) -> Void)? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -97,7 +98,7 @@ struct RecentJobRow: View {
     // MARK: - Header & Metadata
 
     private var headerRow: some View {
-        HStack(alignment: .top, spacing: AppSpacing.md) {
+        HStack(alignment: isOutputUnavailable ? .center : .top, spacing: AppSpacing.md) {
             Image(systemName: statusSymbol)
                 .font(.system(size: 17, weight: .semibold))
                 .foregroundStyle(statusColor)
@@ -249,12 +250,12 @@ struct RecentJobRow: View {
             InlineCallout(color: AppColors.warning) {
                 VStack(alignment: .leading, spacing: AppSpacing.xs) {
                     if let gapReason {
-                        Label(gapReason, systemImage: "exclamationmark.triangle.fill")
+                        Text(gapReason)
                             .font(.caption)
                             .foregroundStyle(AppColors.warning)
                     }
                     if let timestampNotice {
-                        Label(timestampNotice, systemImage: "clock.badge.exclamationmark")
+                        Text(timestampNotice)
                             .font(.caption)
                             .foregroundStyle(AppColors.warning)
                     }
@@ -446,6 +447,9 @@ struct RecentJobRow: View {
             fileStatus = computed.status
             sourceIsAvailable = computed.sourceExists
             outputIsAvailable = computed.outputExists
+            if snapshotSummary.stage == .completed {
+                onOutputAvailabilityResolved?(snapshotSummary.id, computed.outputExists)
+            }
         }
     }
 

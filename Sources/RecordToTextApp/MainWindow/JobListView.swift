@@ -16,6 +16,7 @@ struct JobListView: View {
     @State private var previousActiveJobID: UUID?
     @State private var recentlyCompletedHighlightID: UUID?
     @State private var highlightClearTask: Task<Void, Never>?
+    @State private var missingOutputIDs: Set<UUID> = []
 
     private static let visibleFinishedLimit = 5
 
@@ -55,7 +56,10 @@ struct JobListView: View {
         let active = activeJobs
         let queued = queuedJobs
         let finished = finishedItems
-        let primaryCompletedID = finished.first(where: \.isSeamlessCompleted)?.id
+        let primaryCompletedID = Self.resolvePrimaryCompletedID(
+            candidates: finished.map { (id: $0.id, isSeamlessCompleted: $0.isSeamlessCompleted) },
+            missingOutputIDs: missingOutputIDs
+        )
 
         VStack(alignment: .leading, spacing: AppSpacing.xl) {
             if !active.isEmpty {
@@ -173,9 +177,11 @@ struct JobListView: View {
         }
         .onChange(of: Set(viewModel.jobs.map(\.id))) { _, liveIDs in
             logExpansion.prune(retaining: liveIDs)
+            pruneMissingOutputIDs()
         }
         .onChange(of: Set(viewModel.recentJobs.map(\.id))) { _, recentIDs in
             recentDiagnosticsExpansion.prune(retaining: recentIDs)
+            pruneMissingOutputIDs()
         }
         .onDisappear {
             highlightClearTask?.cancel()
@@ -207,7 +213,8 @@ struct JobListView: View {
                 isLogExpanded: expansionBinding(in: $logExpansion, for: job.id),
                 isPrimaryCompleted: job.id == primaryCompletedID,
                 isCompletionHighlighted: job.id == recentlyCompletedHighlightID,
-                onQuickLook: { previewURL = $0 }
+                onQuickLook: { previewURL = $0 },
+                onOutputAvailabilityResolved: handleOutputAvailabilityResolved
             )
         case let .archived(summary):
             RecentJobRow(
@@ -215,9 +222,32 @@ struct JobListView: View {
                 viewModel: viewModel,
                 isDiagnosticsExpanded: expansionBinding(in: $recentDiagnosticsExpansion, for: summary.id),
                 isPrimaryCompleted: summary.id == primaryCompletedID,
-                onQuickLook: { previewURL = $0 }
+                onQuickLook: { previewURL = $0 },
+                onOutputAvailabilityResolved: handleOutputAvailabilityResolved
             )
         }
+    }
+
+    static func resolvePrimaryCompletedID(
+        candidates: [(id: UUID, isSeamlessCompleted: Bool)],
+        missingOutputIDs: Set<UUID>
+    ) -> UUID? {
+        candidates.first { $0.isSeamlessCompleted && !missingOutputIDs.contains($0.id) }?.id
+    }
+
+    private func handleOutputAvailabilityResolved(_ id: UUID, isAvailable: Bool) {
+        if isAvailable {
+            if missingOutputIDs.contains(id) {
+                missingOutputIDs.remove(id)
+            }
+        } else if !missingOutputIDs.contains(id) {
+            missingOutputIDs.insert(id)
+        }
+    }
+
+    private func pruneMissingOutputIDs() {
+        let validIDs = Set(viewModel.jobs.map(\.id)).union(viewModel.recentJobs.map(\.id))
+        missingOutputIDs.formIntersection(validIDs)
     }
 
     // MARK: - Section Partitioning

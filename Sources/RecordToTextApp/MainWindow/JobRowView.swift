@@ -8,6 +8,7 @@ struct JobRowView: View {
     var isPrimaryCompleted: Bool = false
     var isCompletionHighlighted: Bool = false
     var onQuickLook: ((URL) -> Void)? = nil
+    var onOutputAvailabilityResolved: ((UUID, Bool) -> Void)? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -161,7 +162,7 @@ struct JobRowView: View {
     // MARK: - Header & Metadata
 
     private var headerRow: some View {
-        HStack(alignment: .top, spacing: AppSpacing.md) {
+        HStack(alignment: isOutputUnavailable ? .center : .top, spacing: AppSpacing.md) {
             statusIconView
                 .frame(width: 22, height: 22)
 
@@ -389,12 +390,12 @@ struct JobRowView: View {
             InlineCallout(color: AppColors.warning) {
                 VStack(alignment: .leading, spacing: AppSpacing.xs) {
                     if let gapMessage {
-                        Label(gapMessage, systemImage: "exclamationmark.triangle.fill")
+                        Text(gapMessage)
                             .font(.caption)
                             .foregroundStyle(AppColors.warning)
                     }
                     if let timestampNotice {
-                        Label(timestampNotice, systemImage: "clock.badge.exclamationmark")
+                        Text(timestampNotice)
                             .font(.caption)
                             .foregroundStyle(AppColors.warning)
                     }
@@ -929,6 +930,7 @@ struct JobRowView: View {
     // MARK: - Cached State & Status Styling
 
     private func refreshCachedState() {
+        let jobID = job.id
         let sourcePath = job.sourcePath
         let outputPath = job.outputPath
         let stage = job.stage
@@ -984,6 +986,9 @@ struct JobRowView: View {
             outputIsAvailable = computed.outExists
             fileStatus = computed.status
             localQwenResumeIsAvailable = computed.localResume
+            if stage == .completed {
+                onOutputAvailabilityResolved?(jobID, computed.outExists)
+            }
         }
     }
 
