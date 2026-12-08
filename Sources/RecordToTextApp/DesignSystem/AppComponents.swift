@@ -106,10 +106,46 @@ struct StatusBadge: View {
     var body: some View {
         Text(text)
             .font(.caption2.weight(.medium))
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
             .foregroundStyle(color)
             .padding(.horizontal, AppSpacing.sm)
             .padding(.vertical, 3)
             .background(color.opacity(AppColors.statusTintOpacity), in: RoundedRectangle(cornerRadius: AppRadius.badge))
+    }
+}
+
+/// Neutral trailing overflow menu for job rows; must never inherit the window accent tint.
+struct RowOverflowMenu<Content: View>: View {
+    var help: String = "更多操作"
+    @ViewBuilder let content: Content
+
+    init(
+        help: String = "更多操作",
+        @ViewBuilder content: () -> Content
+    ) {
+        self.help = help
+        self.content = content()
+    }
+
+    var body: some View {
+        Menu {
+            content
+        } label: {
+            Image(systemName: "ellipsis")
+                .foregroundStyle(.secondary)
+                .frame(minWidth: 24, minHeight: 20)
+                .contentShape(Rectangle())
+        }
+        .menuStyle(.button)
+        .buttonStyle(.borderless)
+        .menuIndicator(.hidden)
+        .tint(.secondary)
+        .frame(width: 24)
+        .frame(minHeight: 20)
+        .contentShape(Rectangle())
+        .help(help)
+        .accessibilityLabel("更多操作")
     }
 }
 

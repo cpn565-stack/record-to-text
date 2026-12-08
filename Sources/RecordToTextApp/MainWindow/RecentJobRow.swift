@@ -227,6 +227,7 @@ struct RecentJobRow: View {
                             .font(.caption)
                             .foregroundStyle(.tertiary)
                             .lineLimit(1)
+                            .help(extras.joined(separator: " · "))
                     }
                 }
 
@@ -363,7 +364,7 @@ struct RecentJobRow: View {
     }
 
     private var overflowMenu: some View {
-        Menu {
+        RowOverflowMenu {
             if outputIsAvailable {
                 Button {
                     viewModel.revealOutput(for: summary)
@@ -404,14 +405,7 @@ struct RecentJobRow: View {
             } label: {
                 Label("從列表刪除", systemImage: "trash")
             }
-        } label: {
-            Image(systemName: "ellipsis")
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .frame(width: 24)
-        .help("更多操作")
-        .accessibilityLabel("更多操作")
     }
 
     // MARK: - Availability & Status Styling

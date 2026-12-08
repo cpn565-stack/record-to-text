@@ -128,10 +128,10 @@ struct JobListView: View {
                             } label: {
                                 Text(organizeMenuTitle)
                             }
+                            // Deliberately retain accent tint on borderlessButton so the section action stands out (deviation from UI-06).
                             .menuStyle(.borderlessButton)
                             .fixedSize()
                             .font(.callout)
-                            .foregroundStyle(.secondary)
                             .help("清除未成功項目與殘留暫存，或從列表移除全部已結束紀錄（不刪檔案）")
                             .accessibilityLabel("整理已結束紀錄")
                         }

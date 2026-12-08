@@ -367,6 +367,7 @@ struct JobRowView: View {
                             .font(.caption)
                             .foregroundStyle(.tertiary)
                             .lineLimit(1)
+                            .help(extras.joined(separator: " · "))
                     }
                 }
 
@@ -528,7 +529,7 @@ struct JobRowView: View {
             .accessibilityLabel("取消目前工作")
         } else if job.stage == .queued {
             if job.sourceSlice == nil {
-                Menu {
+                RowOverflowMenu(help: "更多佇列操作") {
                     Button {
                         viewModel.splitQueuedAudioFileInHalf(job.id, autoStart: false)
                     } label: {
@@ -540,13 +541,7 @@ struct JobRowView: View {
                     } label: {
                         Label("檢視轉錄提示", systemImage: "doc.text.magnifyingglass")
                     }
-                } label: {
-                    Image(systemName: "ellipsis")
                 }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .frame(width: 24)
-                .help("更多佇列操作")
             }
 
             Button {
@@ -657,7 +652,7 @@ struct JobRowView: View {
     }
 
     private var completedOverflowMenu: some View {
-        Menu {
+        RowOverflowMenu {
             if outputIsAvailable {
                 Button {
                     viewModel.revealOutput(for: job)
@@ -706,14 +701,7 @@ struct JobRowView: View {
             } label: {
                 Label("從列表刪除", systemImage: "trash")
             }
-        } label: {
-            Image(systemName: "ellipsis")
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .frame(width: 24)
-        .help("更多操作")
-        .accessibilityLabel("更多操作")
     }
 
     private var cloudJobDiffersFromCurrentCloudSettings: Bool {
@@ -750,7 +738,7 @@ struct JobRowView: View {
     }
 
     private var terminalOverflowMenu: some View {
-        Menu {
+        RowOverflowMenu {
             if job.snapshot.backendType != .localQwen {
                 let resendStatus = viewModel.cloudResendStatus(job.id)
                 if cloudJobDiffersFromCurrentCloudSettings {
@@ -824,14 +812,7 @@ struct JobRowView: View {
             } label: {
                 Label("從列表刪除", systemImage: "trash")
             }
-        } label: {
-            Image(systemName: "ellipsis")
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .frame(width: 24)
-        .help("更多操作")
-        .accessibilityLabel("更多操作")
     }
 
     @ViewBuilder
