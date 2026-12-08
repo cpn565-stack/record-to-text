@@ -49,6 +49,20 @@ final class MainWindowPolishTests: XCTestCase {
         }
     }
 
+    func testThinkingCapsuleLeadingSymbolTracksLevelAndExists() {
+        XCTAssertEqual(ToolbarThinkingMenu.leadingSymbolName(for: .low), "gauge.with.dots.needle.33percent")
+        XCTAssertEqual(ToolbarThinkingMenu.leadingSymbolName(for: .medium), "gauge.with.dots.needle.50percent")
+        XCTAssertEqual(ToolbarThinkingMenu.leadingSymbolName(for: .high), "gauge.with.dots.needle.67percent")
+        XCTAssertEqual(ToolbarThinkingMenu.leadingSymbolName(for: .xhigh), "exclamationmark.triangle.fill")
+        for level in GeminiThinkingLevel.allCases {
+            let name = ToolbarThinkingMenu.leadingSymbolName(for: level)
+            XCTAssertNotNil(
+                NSImage(systemSymbolName: name, accessibilityDescription: nil),
+                "SF Symbol \(name) must exist on the macOS 14+ runtime"
+            )
+        }
+    }
+
     func testMainViewRendersPolishedHistoryStatesAtMinimumAndDefaultWindowSizes() async throws {
         let root = try TestSupport.makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }

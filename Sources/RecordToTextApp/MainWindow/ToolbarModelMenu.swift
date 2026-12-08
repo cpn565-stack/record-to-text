@@ -141,6 +141,20 @@ struct ToolbarThinkingMenu: View {
         JobModelDisplayHelper.supportedThinkingLevels(viewModel.settings)
     }
 
+    /// Gauge needle position mirrors the thinking level; xhigh keeps the warning triangle.
+    static func leadingSymbolName(for level: GeminiThinkingLevel) -> String {
+        switch level {
+        case .low:
+            return "gauge.with.dots.needle.33percent"
+        case .medium:
+            return "gauge.with.dots.needle.50percent"
+        case .high:
+            return "gauge.with.dots.needle.67percent"
+        case .xhigh:
+            return "exclamationmark.triangle.fill"
+        }
+    }
+
     var body: some View {
         if let badgeText = JobModelDisplayHelper.currentThinkingBadgeText(viewModel.settings) {
             let activeLevel = viewModel.settings.geminiThinkingLevel
@@ -162,12 +176,10 @@ struct ToolbarThinkingMenu: View {
                 }
             } label: {
                 HStack(spacing: 5) {
-                    // Text-only below xhigh: with no Image in the label, the AppKit
-                    // toolbar bridge has nothing to hoist and only adds its own ⌄.
-                    if isXHigh {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(AppColors.warning)
-                    }
+                    // The AppKit toolbar bridge hoists the first Image to the leading
+                    // slot, so keep exactly one meaningful leading symbol per level.
+                    Image(systemName: Self.leadingSymbolName(for: activeLevel))
+                        .foregroundStyle(isXHigh ? AppColors.warning : .secondary)
                     Text(badgeText)
                         .lineLimit(1)
                 }
