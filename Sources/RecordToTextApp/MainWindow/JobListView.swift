@@ -105,28 +105,35 @@ struct JobListView: View {
 
                         Spacer()
 
-                        if viewModel.hasUnsuccessfulItemsToClean {
-                            Button(role: .destructive) {
-                                viewModel.requestUnsuccessfulCleanup()
+                        if viewModel.hasUnsuccessfulItemsToClean || viewModel.hasFinishedJobs {
+                            Menu {
+                                if viewModel.hasUnsuccessfulItemsToClean {
+                                    Button {
+                                        viewModel.requestUnsuccessfulCleanup()
+                                    } label: {
+                                        Label(unsuccessfulCleanupButtonTitle + "…", systemImage: "xmark.bin")
+                                    }
+                                    .disabled(viewModel.isUnsuccessfulCleanupRunning)
+                                }
+                                if viewModel.hasUnsuccessfulItemsToClean && viewModel.hasFinishedJobs {
+                                    Divider()
+                                }
+                                if viewModel.hasFinishedJobs {
+                                    Button(role: .destructive) {
+                                        isClearFinishedJobsPresented = true
+                                    } label: {
+                                        Label("刪除全部已結束…", systemImage: "trash")
+                                    }
+                                }
                             } label: {
-                                Label(unsuccessfulCleanupButtonTitle, systemImage: "xmark.bin")
+                                Text(organizeMenuTitle)
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .disabled(viewModel.isUnsuccessfulCleanupRunning)
-                            .help("一鍵清除失敗、取消、中斷紀錄與 App 暫存／Temp-Recovery 殘留檔；保留已完成紀錄、文字稿與原始錄音")
-                        }
-
-                        if viewModel.hasFinishedJobs {
-                            Button(role: .destructive) {
-                                isClearFinishedJobsPresented = true
-                            } label: {
-                                Label("刪除全部已結束", systemImage: "trash")
-                            }
-                            .buttonStyle(.borderless)
-                            .font(.caption)
-                            .foregroundStyle(AppColors.danger)
-                            .help("從列表移除所有已結束的工作紀錄（含已完成項目；不刪檔案）")
+                            .menuStyle(.borderlessButton)
+                            .fixedSize()
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .help("清除未成功項目與殘留暫存，或從列表移除全部已結束紀錄（不刪檔案）")
+                            .accessibilityLabel("整理已結束紀錄")
                         }
                     }
 
@@ -288,6 +295,14 @@ struct JobListView: View {
             get: { storage.wrappedValue.isExpanded(id) },
             set: { storage.wrappedValue.setExpanded($0, for: id) }
         )
+    }
+
+    private var organizeMenuTitle: String {
+        let count = viewModel.unsuccessfulJobCount
+        if count > 0 {
+            return "整理 · \(count) 筆未成功"
+        }
+        return "整理"
     }
 
     private var unsuccessfulCleanupButtonTitle: String {

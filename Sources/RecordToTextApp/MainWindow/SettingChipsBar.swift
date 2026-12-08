@@ -32,6 +32,7 @@ struct SettingChipsBar: View {
         let selectedName = viewModel.selectedGlossary?.name
         return SettingChip(
             isActive: selectedName != nil,
+            isPlaceholder: selectedName == nil,
             action: { isGlossaryPopoverPresented.toggle() }
         ) {
             HStack(spacing: 5) {
@@ -116,11 +117,12 @@ struct SettingChipsBar: View {
             if hasRawInput {
                 return "補充詞彙：已填寫"
             }
-            return "+ 補充詞彙"
+            return "補充詞彙"
         }()
 
         return SettingChip(
             isActive: count > 0,
+            isPlaceholder: count == 0 && !hasRawInput && !hasError,
             isError: hasError,
             action: { isTemporaryTermsPopoverPresented.toggle() }
         ) {
@@ -214,6 +216,7 @@ struct SettingChipsBar: View {
 
         return SettingChip(
             isActive: count > 0,
+            isPlaceholder: count == 0 && !hasError,
             isError: hasError,
             action: { isRecordingContextPopoverPresented.toggle() }
         ) {

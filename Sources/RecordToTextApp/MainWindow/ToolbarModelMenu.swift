@@ -70,9 +70,6 @@ struct ToolbarModelMenu: View {
                     .foregroundStyle(AppColors.accent)
                 Text(JobModelDisplayHelper.currentEngineSummary(viewModel.settings))
                     .lineLimit(1)
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(.secondary)
             }
             .font(AppTypography.chipLabel)
         }
@@ -168,12 +165,12 @@ struct ToolbarThinkingMenu: View {
                     if isXHigh {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .foregroundStyle(AppColors.warning)
+                    } else {
+                        Image(systemName: "brain")
+                            .foregroundStyle(.secondary)
                     }
                     Text(badgeText)
                         .lineLimit(1)
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(.secondary)
                 }
                 .font(AppTypography.chipLabel)
             }

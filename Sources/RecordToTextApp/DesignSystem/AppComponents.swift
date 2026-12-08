@@ -158,6 +158,7 @@ struct InlineCallout<Content: View>: View {
 /// Capsule chip button styling primitive for Composer settings.
 struct SettingChip<LabelContent: View>: View {
     let isActive: Bool
+    let isPlaceholder: Bool
     let isError: Bool
     let isLocked: Bool
     let action: () -> Void
@@ -167,12 +168,14 @@ struct SettingChip<LabelContent: View>: View {
 
     init(
         isActive: Bool = false,
+        isPlaceholder: Bool = false,
         isError: Bool = false,
         isLocked: Bool = false,
         action: @escaping () -> Void,
         @ViewBuilder label: () -> LabelContent
     ) {
         self.isActive = isActive
+        self.isPlaceholder = isPlaceholder
         self.isError = isError
         self.isLocked = isLocked
         self.action = action
@@ -203,7 +206,7 @@ struct SettingChip<LabelContent: View>: View {
         if isError {
             return AppColors.danger
         }
-        if isLocked {
+        if isLocked || isPlaceholder {
             return .secondary
         }
         return .primary
@@ -214,9 +217,9 @@ struct SettingChip<LabelContent: View>: View {
             return AppColors.danger.opacity(AppColors.statusTintOpacity)
         }
         if isActive {
-            return AppColors.accent.opacity(0.10)
+            return AppColors.accent.opacity(0.06)
         }
-        return AppColors.windowBackground.opacity(0.75)
+        return AppColors.cardBackground
     }
 
     private var chipBorder: Color {
@@ -224,7 +227,7 @@ struct SettingChip<LabelContent: View>: View {
             return AppColors.danger
         }
         if isActive {
-            return AppColors.accent.opacity(0.45)
+            return AppColors.accent.opacity(0.28)
         }
         return AppColors.hairlineBorder(colorSchemeContrast: contrast)
     }
