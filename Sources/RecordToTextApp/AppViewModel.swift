@@ -400,11 +400,24 @@ final class AppViewModel: ObservableObject {
                     recovery.state = .paused; recovery.stopReason = .appRestarted
                     loadedLedger.jobs[index].networkRecovery = recovery
                 }
-                let directory = paths.tempRecovery.appendingPathComponent(interruptedJob.id.uuidString)
-                loadedLedger.jobs[index].failure = JobFailure(stage: .interrupted,
+                let resolvedDirectory = paths.resolveCloudRecoveryDirectory(
+                    jobID: interruptedJob.id,
+                    explicitRecoveryPath: interruptedJob.failure?.recoveryDirectory,
+                    inheritedRecoveryPath: interruptedJob.resumeFromRecoveryDirectory,
+                    fileManager: fileManager
+                )
+                let partialTranscriptPath = resolvedDirectory.flatMap { directory -> String? in
+                    let partialURL = directory.appendingPathComponent(RecoveryScanner.partialTranscriptFileName)
+                    return fileManager.fileExists(atPath: partialURL.path) ? partialURL.path : nil
+                }
+                loadedLedger.jobs[index].failure = JobFailure(
+                    stage: .interrupted,
                     userMessage: "上次雲端工作尚未完成，已保留工作；請手動重新嘗試或續跑。",
-                    technicalDetails: "Cloud job interrupted by app restart.", recoverable: true,
-                    recoveryDirectory: fileManager.fileExists(atPath: directory.path) ? directory.path : nil)
+                    technicalDetails: "Cloud job interrupted by app restart.",
+                    recoverable: true,
+                    recoveryDirectory: resolvedDirectory?.path,
+                    partialTranscriptPath: partialTranscriptPath
+                )
             }
             if interruptedJob.snapshot.backendType == .localQwen {
                 let candidateDirectories: [URL] = [
@@ -1994,6 +2007,7 @@ final class AppViewModel: ObservableObject {
         permittingMissingPrompt: Bool = false
     ) {
         guard !isTerminating, cloudResendStatus(requestedID) == nil else { return }
+        let requestedJob = jobs.first(where: { $0.id == requestedID })
         var id = requestedID
         var visited = Set<UUID>()
         while let parent = jobs.first(where: { $0.id == id }), let childID = parent.cloudContinuationID,
@@ -2007,23 +2021,31 @@ final class AppViewModel: ObservableObject {
               jobs[index].snapshot.backendType != .localQwen, jobs[index].stage.isTerminal else { return }
         let original = jobs[index]
         let preferredCloudSettings: AppSettings?
+        let preservedSnapshot: JobSnapshot?
         switch routeMode {
         case .preserveOriginal:
             preferredCloudSettings = nil
+            preservedSnapshot = (
+                requestedJob?.id != original.id
+                    && requestedJob?.snapshot.backendType != .localQwen
+            ) ? requestedJob?.snapshot : nil
         case .currentSettings:
             preferredCloudSettings = settings.backendType != .localQwen ? settings : nil
+            preservedSnapshot = nil
         case .automatic:
             preferredCloudSettings = (
                 settings.backendType != .localQwen
                     && (explicitCloudSelectionChangedSinceStartup || settings.backendType != original.snapshot.backendType)
             ) ? settings : nil
+            preservedSnapshot = nil
         }
         let continuation: TranscriptionJob
         do {
             let recomputed = try CloudJobContinuation.make(
                 from: original,
                 paths: paths,
-                preferredCloudSettings: preferredCloudSettings
+                preferredCloudSettings: preferredCloudSettings,
+                preservedSnapshot: preservedSnapshot
             )
             if let existing = original.cloudContinuationID,
                let queuedIndex = jobs.firstIndex(where: { $0.id == existing && $0.stage == .queued })
@@ -3184,15 +3206,23 @@ final class AppViewModel: ObservableObject {
                 preferredRecoveryDirectory: jobs[index].resumeFromRecoveryDirectory
             )
         } else {
-            jobs[index].cloudDiagnostics = CloudJobDiagnostics.load(manifestURL:
-                paths.tempRecovery.appendingPathComponent(id.uuidString)
-                    .appendingPathComponent(RecoveryScanner.segmentManifestFileName))
             recoveryFailure = Self.cancellationRecoveryFailure(
                 jobID: id,
                 paths: paths,
                 fileManager: fileManager,
-                technicalDetails: String(reflecting: error)
+                technicalDetails: String(reflecting: error),
+                preferredRecoveryDirectory: jobs[index].resumeFromRecoveryDirectory
             )
+            let diagnosticsDirectory = recoveryFailure?.recoveryDirectory.map {
+                URL(fileURLWithPath: $0, isDirectory: true)
+            } ?? paths.tempRecovery.appendingPathComponent(id.uuidString, isDirectory: true)
+            if let loadedDiagnostics = CloudJobDiagnostics.load(
+                manifestURL: diagnosticsDirectory.appendingPathComponent(
+                    RecoveryScanner.segmentManifestFileName
+                )
+            ) {
+                jobs[index].cloudDiagnostics = loadedDiagnostics
+            }
         }
         jobs[index].stage = .cancelled
         jobs[index].progressCurrent = nil
@@ -3228,70 +3258,79 @@ final class AppViewModel: ObservableObject {
         jobID: UUID,
         paths: ApplicationPaths,
         fileManager: FileManager = .default,
-        technicalDetails: String = "CancellationError"
+        technicalDetails: String = "CancellationError",
+        preferredRecoveryDirectory: String? = nil
     ) -> JobFailure? {
-        let directory = paths.tempRecovery.appendingPathComponent(
+        let ownDirectory = paths.tempRecovery.appendingPathComponent(
             jobID.uuidString,
             isDirectory: true
         )
-        let metadataURL = directory.appendingPathComponent(
-            RecoveryScanner.recoveryJSONFileName
-        )
-        let manifestURL = directory.appendingPathComponent(
-            RecoveryScanner.segmentManifestFileName
-        )
-        let partialURL = directory.appendingPathComponent(
-            RecoveryScanner.partialTranscriptFileName
-        )
-        guard
-            fileManager.fileExists(atPath: metadataURL.path),
-            fileManager.fileExists(atPath: manifestURL.path),
-            fileManager.fileExists(atPath: partialURL.path),
-            (try? TextFileValidator.readNonEmptyUTF8(at: partialURL)) != nil,
-            let metadataData = try? Data(contentsOf: metadataURL)
-        else {
-            return nil
-        }
+        let inheritedDirectory = paths.managedTempRecoveryDirectory(at: preferredRecoveryDirectory)
+        var seen = Set<String>()
+        let candidateDirectories = [ownDirectory, inheritedDirectory]
+            .compactMap { $0 }
+            .filter {
+                seen.insert($0.standardizedFileURL.resolvingSymlinksInPath().path).inserted
+            }
 
+        let inheritedResolvedPath = inheritedDirectory?.standardizedFileURL.resolvingSymlinksInPath().path
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        guard
-            let metadata = try? decoder.decode(
-                RecoveryScanner.RecoveryMetadata.self,
-                from: metadataData
-            ),
-            metadata.schemaVersion >= 2,
-            metadata.jobID == jobID,
-            metadata.recoveryKind == "cloudCheckpoint"
-        else {
-            return nil
+
+        for directory in candidateDirectories {
+            let metadataURL = directory.appendingPathComponent(
+                RecoveryScanner.recoveryJSONFileName
+            )
+            let manifestURL = directory.appendingPathComponent(
+                RecoveryScanner.segmentManifestFileName
+            )
+            let partialURL = directory.appendingPathComponent(
+                RecoveryScanner.partialTranscriptFileName
+            )
+            guard
+                fileManager.fileExists(atPath: metadataURL.path),
+                fileManager.fileExists(atPath: manifestURL.path),
+                fileManager.fileExists(atPath: partialURL.path),
+                (try? TextFileValidator.readNonEmptyUTF8(at: partialURL)) != nil,
+                let metadataData = try? Data(contentsOf: metadataURL)
+            else {
+                continue
+            }
+
+            let directoryJobID = UUID(uuidString: directory.lastPathComponent)
+            let resolvedDirectoryPath = directory.standardizedFileURL.resolvingSymlinksInPath().path
+            guard
+                let metadata = try? decoder.decode(
+                    RecoveryScanner.RecoveryMetadata.self,
+                    from: metadataData
+                ),
+                metadata.schemaVersion >= 2,
+                let directoryJobID,
+                metadata.jobID == directoryJobID,
+                (directoryJobID == jobID || resolvedDirectoryPath == inheritedResolvedPath),
+                metadata.recoveryKind == "cloudCheckpoint"
+            else {
+                continue
+            }
+
+            return JobFailure(
+                stage: .cancelled,
+                userMessage: "工作已取消；已完成的片段仍保留在這台 Mac 的 Temp-Recovery，可打開未完成稿或刪除。",
+                technicalDetails: technicalDetails,
+                recoverable: true,
+                recoveryDirectory: directory.path,
+                partialTranscriptPath: partialURL.path
+            )
         }
 
-        return JobFailure(
-            stage: .cancelled,
-            userMessage: "工作已取消；已完成的片段仍保留在這台 Mac 的 Temp-Recovery，可打開未完成稿或刪除。",
-            technicalDetails: technicalDetails,
-            recoverable: true,
-            recoveryDirectory: directory.path,
-            partialTranscriptPath: partialURL.path
-        )
+        return nil
     }
 
     static func managedTempRecoveryDirectory(
         at path: String?,
         paths: ApplicationPaths
     ) -> URL? {
-        guard let path, !path.isEmpty else { return nil }
-        let root = paths.tempRecovery.standardizedFileURL.resolvingSymlinksInPath()
-        let candidate = URL(fileURLWithPath: path, isDirectory: true)
-            .standardizedFileURL
-            .resolvingSymlinksInPath()
-        guard candidate.deletingLastPathComponent().path == root.path,
-              UUID(uuidString: candidate.lastPathComponent) != nil
-        else {
-            return nil
-        }
-        return candidate
+        paths.managedTempRecoveryDirectory(at: path)
     }
 
     static func localChunkRecoveryFailure(
@@ -3333,9 +3372,30 @@ final class AppViewModel: ObservableObject {
         }
 
         let pipelineError = error as? PipelineExecutionError
-        jobs[index].cloudDiagnostics = pipelineError?.cloudDiagnostics
+        jobs[index].cloudDiagnostics = pipelineError?.cloudDiagnostics ?? jobs[index].cloudDiagnostics
         let stage = pipelineError?.stage ?? jobs[index].stage
-        let recoveryDirectory = pipelineError?.recoveryDirectory?.path
+        let recoveryDirectory: String?
+        if jobs[index].snapshot.backendType == .localQwen {
+            if let explicitRecoveryPath = pipelineError?.recoveryDirectory?.path {
+                recoveryDirectory = explicitRecoveryPath
+            } else {
+                recoveryDirectory = Self.localChunkRecoveryFailure(
+                    jobID: id,
+                    stage: stage,
+                    paths: paths,
+                    fileManager: fileManager,
+                    technicalDetails: "",
+                    preferredRecoveryDirectory: jobs[index].resumeFromRecoveryDirectory
+                )?.recoveryDirectory
+            }
+        } else {
+            recoveryDirectory = paths.resolveCloudRecoveryDirectory(
+                jobID: id,
+                explicitRecoveryPath: pipelineError?.recoveryDirectory?.path,
+                inheritedRecoveryPath: jobs[index].resumeFromRecoveryDirectory,
+                fileManager: fileManager
+            )?.path
+        }
         let partialTranscriptPath = recoveryDirectory.flatMap { path in
             let partialURL = URL(fileURLWithPath: path)
                 .appendingPathComponent("partial-transcript.txt")

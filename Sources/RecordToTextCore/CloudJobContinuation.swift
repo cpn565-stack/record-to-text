@@ -15,13 +15,16 @@ public enum CloudJobContinuation {
     public static func make(
         from original: TranscriptionJob,
         paths: ApplicationPaths,
-        preferredCloudSettings: AppSettings? = nil
+        preferredCloudSettings: AppSettings? = nil,
+        preservedSnapshot: JobSnapshot? = nil
     ) throws -> TranscriptionJob {
         guard FileManager.default.fileExists(atPath: original.sourcePath) else {
             throw CloudResumeCheckpointError.incompatibleRecovery("找不到原始錄音")
         }
         let targetSnapshot: JobSnapshot
-        if let preferredCloudSettings, preferredCloudSettings.backendType != .localQwen {
+        if let preservedSnapshot, preservedSnapshot.backendType != .localQwen {
+            targetSnapshot = original.snapshot.withCloudContinuationSnapshot(preservedSnapshot)
+        } else if let preferredCloudSettings, preferredCloudSettings.backendType != .localQwen {
             targetSnapshot = original.snapshot.withCloudContinuationSettings(preferredCloudSettings)
         } else {
             targetSnapshot = original.snapshot.withGoogleAIStudioAPIKey(nil)
@@ -36,13 +39,20 @@ public enum CloudJobContinuation {
             original.networkRecovery?.completedSegmentCount ?? 0,
             original.serviceRecovery?.completedSegmentCount ?? 0
         )
-        if let path = original.failure?.recoveryDirectory {
-            let manifestURL = URL(fileURLWithPath: path).appendingPathComponent(RecoveryScanner.segmentManifestFileName)
+        let resolvedRecoveryURL = paths.resolveCloudRecoveryDirectory(
+            jobID: original.id,
+            explicitRecoveryPath: original.failure?.recoveryDirectory,
+            inheritedRecoveryPath: original.resumeFromRecoveryDirectory,
+            requireManifest: false
+        )
+        if let directoryURL = resolvedRecoveryURL {
+            let path = directoryURL.path
+            let manifestURL = directoryURL.appendingPathComponent(RecoveryScanner.segmentManifestFileName)
             if FileManager.default.fileExists(atPath: manifestURL.path) {
                 let manifest = try JSONDecoder().decode(AudioSegmentManifest.self, from: Data(contentsOf: manifestURL))
                 let completed = manifest.segments.filter { $0.status == .completed || $0.status == .completedWithGaps }
                 if !completed.isEmpty {
-                    let checkpoint = try CloudResumeCheckpointLoader.load(recoveryDirectory: URL(fileURLWithPath: path),
+                    let checkpoint = try CloudResumeCheckpointLoader.load(recoveryDirectory: directoryURL,
                         job: validationJob, sourceDuration: manifest.sourceDurationSeconds,
                         sourceTimeOffset: original.sourceSlice?.startSeconds ?? 0,
                         maximumSegmentDuration: manifest.maximumSegmentDurationSeconds, paths: paths,
@@ -94,11 +104,19 @@ public enum CloudJobContinuation {
                 )
                 return " · 思考：\(resolved.shortDisplayName)"
             }()
-            next.logLines.append(
-                recoveryPath == nil
-                    ? "改用目前所選雲端設定（\(targetSnapshot.engineDisplayName)\(thinkingSuffix)）重新送出。"
-                    : "改用目前所選雲端設定（\(targetSnapshot.engineDisplayName)\(thinkingSuffix)）續跑未完成片段；已完成片段會驗證並沿用。"
-            )
+            if preservedSnapshot != nil {
+                next.logLines.append(
+                    recoveryPath == nil
+                        ? "改回原工作雲端設定（\(targetSnapshot.engineDisplayName)\(thinkingSuffix)）重新送出。"
+                        : "改回原工作雲端設定（\(targetSnapshot.engineDisplayName)\(thinkingSuffix)）續跑未完成片段；已完成片段會驗證並沿用。"
+                )
+            } else {
+                next.logLines.append(
+                    recoveryPath == nil
+                        ? "改用目前所選雲端設定（\(targetSnapshot.engineDisplayName)\(thinkingSuffix)）重新送出。"
+                        : "改用目前所選雲端設定（\(targetSnapshot.engineDisplayName)\(thinkingSuffix)）續跑未完成片段；已完成片段會驗證並沿用。"
+                )
+            }
         } else {
             next.logLines.append(recoveryPath == nil ? "使用原工作設定重新送出。" : "重送未完成片段；已完成片段會驗證並沿用。")
         }

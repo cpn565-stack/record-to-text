@@ -44,3 +44,54 @@ public struct ApplicationPaths: Equatable, Sendable {
         }
     }
 }
+
+public extension ApplicationPaths {
+    /// Validates that `path` is a direct `<Temp-Recovery>/<UUID>` child managed by this app.
+    func managedTempRecoveryDirectory(at path: String?) -> URL? {
+        guard let path, !path.isEmpty else { return nil }
+        let managedRoot = tempRecovery.standardizedFileURL.resolvingSymlinksInPath()
+        let candidate = URL(fileURLWithPath: path, isDirectory: true)
+            .standardizedFileURL
+            .resolvingSymlinksInPath()
+        guard candidate.deletingLastPathComponent().path == managedRoot.path,
+              UUID(uuidString: candidate.lastPathComponent) != nil
+        else {
+            return nil
+        }
+        return tempRecovery.appendingPathComponent(candidate.lastPathComponent, isDirectory: true)
+    }
+
+    /// Resolves the best available cloud recovery directory for a job:
+    /// prefers `explicitRecoveryPath` or `<Temp-Recovery>/<jobID>` when it contains
+    /// `segment-manifest.json`, then falls back to `inheritedRecoveryPath` if valid and containing
+    /// `segment-manifest.json`, and finally to any existing managed candidate directory.
+    func resolveCloudRecoveryDirectory(
+        jobID: UUID,
+        explicitRecoveryPath: String? = nil,
+        inheritedRecoveryPath: String? = nil,
+        requireManifest: Bool = false,
+        fileManager: FileManager = .default
+    ) -> URL? {
+        let ownDir = tempRecovery.appendingPathComponent(jobID.uuidString, isDirectory: true)
+        let candidates: [URL] = [
+            managedTempRecoveryDirectory(at: explicitRecoveryPath),
+            ownDir,
+            managedTempRecoveryDirectory(at: inheritedRecoveryPath)
+        ].compactMap { $0 }
+
+        var seen = Set<String>()
+        let uniqueCandidates = candidates.filter {
+            seen.insert($0.standardizedFileURL.resolvingSymlinksInPath().path).inserted
+        }
+
+        if let withManifest = uniqueCandidates.first(where: {
+            fileManager.fileExists(
+                atPath: $0.appendingPathComponent(RecoveryScanner.segmentManifestFileName).path
+            )
+        }) {
+            return withManifest
+        }
+        guard !requireManifest else { return nil }
+        return uniqueCandidates.first(where: { fileManager.fileExists(atPath: $0.path) })
+    }
+}

@@ -78,4 +78,42 @@ public extension JobSnapshot {
             localSilenceAwareSegmentation: localSilenceAwareSegmentation
         )
     }
+
+    /// Restores cloud backend/model/thinking/region choices from a specific job snapshot
+    /// (e.g. an ancestor row clicked by the user) while preserving segmentation/output contracts
+    /// and keeping transient Keychain API keys nil.
+    func withCloudContinuationSnapshot(_ reference: JobSnapshot) -> JobSnapshot {
+        guard reference.backendType != .localQwen else {
+            return withGoogleAIStudioAPIKey(nil)
+        }
+        return JobSnapshot(
+            modelID: modelID,
+            modelRevision: modelRevision,
+            language: language,
+            glossaryID: glossaryID,
+            glossaryName: glossaryName,
+            terms: terms,
+            prompt: prompt,
+            cloudRecordingContext: cloudRecordingContext,
+            outputLocationMode: outputLocationMode,
+            outputDirectory: outputDirectory,
+            keepRawTranscript: keepRawTranscript,
+            outputFilenameSuffix: outputFilenameSuffix,
+            rawFilenameSuffix: rawFilenameSuffix,
+            backendType: reference.backendType,
+            googleAIStudioAPIKey: nil,
+            googleAIStudioModelID: reference.googleAIStudioModelID,
+            vertexAIProjectID: reference.vertexAIProjectID,
+            vertexAILocation: reference.vertexAILocation,
+            vertexAIModelID: reference.vertexAIModelID,
+            vertexAIGCSBucket: reference.vertexAIGCSBucket,
+            vertexAIIncludeSummary: reference.vertexAIIncludeSummary,
+            geminiThinkingLevel: reference.geminiThinkingLevel,
+            geminiThinkingLevelsByModel: reference.geminiThinkingLevelsByModel,
+            cloudFallbackPolicy: reference.cloudFallbackPolicy,
+            vertexFastRateLimitFailover: reference.vertexFastRateLimitFailover,
+            silenceAwareCloudSegmentation: silenceAwareCloudSegmentation,
+            localSilenceAwareSegmentation: localSilenceAwareSegmentation
+        )
+    }
 }
