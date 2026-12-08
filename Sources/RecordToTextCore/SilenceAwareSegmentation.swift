@@ -197,7 +197,7 @@ public final class SilenceDetectionService: SilenceDetectionServicing {
         startSeconds: Double = 0,
         durationSeconds: Double
     ) async throws -> [DetectedSilence] {
-        var arguments = ["-hide_banner", "-nostats"]
+        var arguments = ["-nostdin", "-hide_banner", "-nostats"]
         if startSeconds > 0 {
             arguments += ["-ss", Self.seconds(startSeconds)]
         }

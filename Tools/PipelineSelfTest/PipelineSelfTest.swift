@@ -74,7 +74,7 @@ private struct PipelineSelfTest {
         _ = try await generator.run(
             executableURL: ffmpeg,
             arguments: [
-                "-hide_banner", "-loglevel", "error", "-y",
+                "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
                 "-f", "lavfi",
                 "-i", "sine=frequency=440:sample_rate=44100",
                 "-t", isSegmentedScenario || isSlicedScenario ? "2.2" : "0.5",

@@ -210,6 +210,7 @@ public final class ProcessRunner: @unchecked Sendable {
 
         process.executableURL = executableURL
         process.arguments = arguments
+        process.standardInput = FileHandle.nullDevice
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
         process.currentDirectoryURL = currentDirectoryURL

@@ -282,6 +282,7 @@ public final class FFmpegService {
         _ = try await runner.run(
             executableURL: executableURL,
             arguments: [
+                "-nostdin",
                 "-hide_banner",
                 "-loglevel", "error",
                 "-y",
@@ -338,6 +339,7 @@ public final class FFmpegService {
         _ = try await runner.run(
             executableURL: executableURL,
             arguments: [
+                "-nostdin",
                 "-hide_banner",
                 "-loglevel", "error",
                 "-y",
@@ -381,6 +383,7 @@ public final class FFmpegService {
         _ = try await runner.run(
             executableURL: executableURL,
             arguments: [
+                "-nostdin",
                 "-hide_banner",
                 "-loglevel", "error",
                 "-y",
@@ -438,6 +441,7 @@ public final class FFmpegService {
         _ = try await runner.run(
             executableURL: executableURL,
             arguments: [
+                "-nostdin",
                 "-hide_banner",
                 "-loglevel", "error",
                 "-y",
