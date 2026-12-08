@@ -312,12 +312,19 @@ def remove_prompt_echo(
         [term for term in (terms or []) if term.strip()]
     )
     if len(normalized_terms) >= 2:
-        term_sequence = r"(?:[\s,，、;；:：|/。．.!！?？]+)".join(
+        term_sequence = r"(?:[\s,，、;；|/。．.]+)".join(
             _flexible_fragment(term) for term in normalized_terms
         )
+        if len(normalized_terms) <= 3:
+            trailing_pattern = (
+                r"(?:[\t ,，、]*(?:[。．.!！?？；;]+[\t ,，、]*|\r?\n)\s*|[\t ,，、]*$)"
+            )
+        else:
+            trailing_pattern = (
+                r"(?:\s*(?:[。．.!！?？；;,，、|/]+|\r?\n)\s*|\s+|\s*$)"
+            )
         leading_terms = re.match(
-            rf"^\s*{term_sequence}"
-            r"\s*[。．.!！?？；;,:：,，、]+\s*",
+            rf"^\s*{term_sequence}{trailing_pattern}",
             cleaned,
         )
         if leading_terms is not None:

@@ -521,6 +521,20 @@ def heartbeat(message: str):
 _MODEL_CACHE: tuple[str, str | None, Any, bool, bool] | None = None
 
 
+def release_mlx_transient_cache() -> None:
+    """Release Python garbage and MLX Metal transient buffers while keeping _MODEL_CACHE."""
+    gc.collect()
+    try:
+        import mlx.core as mx
+
+        if hasattr(mx, "clear_cache"):
+            mx.clear_cache()
+        elif hasattr(mx, "metal") and hasattr(mx.metal, "clear_cache"):
+            mx.metal.clear_cache()
+    except Exception:
+        pass
+
+
 def load_model_once(request: dict[str, Any]) -> tuple[Any, bool, bool]:
     global _MODEL_CACHE
 
@@ -536,16 +550,7 @@ def load_model_once(request: dict[str, Any]) -> tuple[Any, bool, bool]:
             return model, supports_system_prompt, supports_context
         del model
         _MODEL_CACHE = None
-        gc.collect()
-        try:
-            import mlx.core as mx
-
-            if hasattr(mx, "clear_cache"):
-                mx.clear_cache()
-            elif hasattr(mx, "metal") and hasattr(mx.metal, "clear_cache"):
-                mx.metal.clear_cache()
-        except Exception:
-            pass
+        release_mlx_transient_cache()
 
     emit("stage", value="loading_model")
     emit(
@@ -787,7 +792,7 @@ def transcribe_v2(
         ),
     )
 
-    prompt_echo_only = False
+    saw_echo_only_leaf = False
     try:
         for position, leaf in enumerate(pending):
             node_id = str(leaf["nodeID"])
@@ -811,15 +816,15 @@ def transcribe_v2(
                 return str(target["nodeID"])
 
             def on_leaf_result(result: LeafSpan) -> None:
-                nonlocal prompt_echo_only
+                nonlocal saw_echo_only_leaf
                 cleaned, echo_only = clean_leaf_text(
                     result.text, prompt=prompt, terms=terms, emit=emit
                 )
-                if echo_only:
-                    prompt_echo_only = True
                 node_id = resolve(result.start_sample, result.end_sample)
                 if not cleaned.strip():
                     record_empty_leaf(node_id, result)
+                    if echo_only:
+                        saw_echo_only_leaf = True
                     return
                 store.record_leaf(
                     node_id,
@@ -965,18 +970,23 @@ def transcribe_v2(
                 ),
             )
 
-    if prompt_echo_only:
-        preserve_partial_output()
-        emit(
-            "error",
-            code="prompt_echo_only",
-            message="模型只回吐了送入的 Prompt／詞庫，沒有產生可用逐字稿。",
-            recoverable=True,
-        )
-        raise SystemExit(2)
-
     leaves = ordered_covering_leaves(store.state)
-    atomic_write_text(rendered_text(), output)
+    final_text = rendered_text()
+    if not final_text.strip():
+        all_verified_silence = bool(leaves) and all(
+            leaf.get("state") == STATE_VERIFIED_SILENCE for leaf in leaves
+        )
+        if saw_echo_only_leaf and not all_verified_silence:
+            preserve_partial_output()
+            emit(
+                "error",
+                code="prompt_echo_only",
+                message="模型只回吐了送入的 Prompt／詞庫，沒有產生可用逐字稿。",
+                recoverable=True,
+            )
+            raise SystemExit(2)
+
+    atomic_write_text(final_text, output)
     try:
         output.with_name(f"{output.name}.partial.txt").unlink()
     except FileNotFoundError:
@@ -1432,6 +1442,8 @@ def serve() -> int:
                 recoverable=True,
             )
             print(details, file=sys.stderr, flush=True)
+        finally:
+            release_mlx_transient_cache()
     return 0
 
 

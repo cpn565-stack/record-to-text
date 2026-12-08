@@ -1457,6 +1457,79 @@ class TranscribeV2Tests(unittest.TestCase):
             self.assertIn("左半", text)
             self.assertIn("右半", text)
 
+    def test_a_verified_silence_leaf_that_echoes_prompt_does_not_fail_the_root(self):
+        node_c = "node-cccccccccccccccc"
+        third = ROOT_END // 3
+        chunks = (
+            (NODE_A, ROOT_START, third),
+            (NODE_B, third, third * 2),
+            (node_c, third * 2, ROOT_END),
+        )
+        with tempfile.TemporaryDirectory() as raw:
+            fixture = CheckpointFixture(Path(raw), chunks=chunks)
+            model = FakeModel(
+                [FakeResult("第一段正常語音。"), FakeResult(self.prompt), FakeResult("第三段正常語音。")]
+            )
+            events = self.silence_run(
+                fixture,
+                model,
+                silence_plan_payload(intervals=[(third, third * 2)]),
+            )
+            by_id = {n["nodeID"]: n for n in fixture.read_state()["nodes"]}
+            self.assertEqual(by_id[NODE_A]["state"], cp.STATE_COMPLETED)
+            self.assertEqual(by_id[NODE_B]["state"], cp.STATE_VERIFIED_SILENCE)
+            self.assertEqual(by_id[node_c]["state"], cp.STATE_COMPLETED)
+            completed = [e for e in events if e[0] == "completed"]
+            self.assertEqual(len(completed), 1)
+            self.assertFalse(any(e[0] == "error" for e in events))
+            text = Path(fixture.root / "transcript.txt").read_text(encoding="utf-8")
+            self.assertIn("第一段正常語音。第三段正常語音。", text)
+
+    def test_an_all_verified_silence_root_that_echoes_prompt_keeps_empty_contract(self):
+        with tempfile.TemporaryDirectory() as raw:
+            fixture = CheckpointFixture(Path(raw), chunks=SINGLE_CHUNK)
+            model = FakeModel([FakeResult(self.prompt)])
+            events = self.silence_run(
+                fixture,
+                model,
+                silence_plan_payload(intervals=[(ROOT_START, ROOT_END)]),
+            )
+            node = fixture.read_state()["nodes"][0]
+            self.assertEqual(node["state"], cp.STATE_VERIFIED_SILENCE)
+            self.assertEqual(Path(fixture.root / "transcript.txt").read_text(encoding="utf-8"), "")
+            self.assertEqual(len([e for e in events if e[0] == "completed"]), 1)
+            self.assertFalse(any(e[0] == "error" for e in events))
+
+    def test_an_unverified_leaf_that_echoes_prompt_fails_closed(self):
+        with tempfile.TemporaryDirectory() as raw:
+            fixture = CheckpointFixture(Path(raw))
+            model = FakeModel([FakeResult("第一段"), FakeResult(self.prompt)])
+            with self.assertRaises(cp.CheckpointContractError) as caught:
+                self.run_v2(fixture, model)
+            self.assertEqual(caught.exception.code, "local_empty_unverified")
+            by_id = {n["nodeID"]: n for n in fixture.read_state()["nodes"]}
+            self.assertEqual(by_id[NODE_A]["state"], cp.STATE_COMPLETED)
+            self.assertEqual(by_id[NODE_B]["state"], cp.STATE_FAILED)
+            partial_path = fixture.root / "transcript.txt.partial.txt"
+            self.assertTrue(partial_path.is_file())
+            self.assertIn("第一段", partial_path.read_text(encoding="utf-8"))
+            self.assertFalse((fixture.root / "transcript.txt").exists())
+
+    def test_a_leaf_with_prompt_echo_and_real_speech_completes_normally(self):
+        with tempfile.TemporaryDirectory() as raw:
+            fixture = CheckpointFixture(Path(raw))
+            model = FakeModel(
+                [FakeResult(f"{self.prompt} 第一段真實語音。"), FakeResult("第二段真實語音。")]
+            )
+            events = self.run_v2(fixture, model)
+            by_id = {n["nodeID"]: n for n in fixture.read_state()["nodes"]}
+            self.assertEqual(by_id[NODE_A]["state"], cp.STATE_COMPLETED)
+            self.assertEqual(by_id[NODE_A]["result"]["text"], "第一段真實語音。")
+            self.assertEqual(by_id[NODE_B]["state"], cp.STATE_COMPLETED)
+            self.assertEqual(len([e for e in events if e[0] == "completed"]), 1)
+            text = Path(fixture.root / "transcript.txt").read_text(encoding="utf-8")
+            self.assertIn("第一段真實語音。第二段真實語音。", text)
+
 
 class SilenceHardeningTests(unittest.TestCase):
     run_v2 = TranscribeV2Tests.run_v2

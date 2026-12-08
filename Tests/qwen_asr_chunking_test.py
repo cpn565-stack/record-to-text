@@ -296,6 +296,138 @@ class PromptEchoTests(unittest.TestCase):
             "真正內容。",
         )
 
+    def test_preserves_speaker_colon_dialogue_for_two_term_glossary(self) -> None:
+        prompt = (
+            "這是一段中文會議錄音。請忠實轉錄音訊內容，不要摘要、改寫、刪除或補充。\n"
+            "以下詞彙可能出現在錄音中。只有當音訊內容相符時才使用以下寫法；沒有出現的詞彙不要自行加入：\n\n"
+            "王小明\n李大華"
+        )
+        terms = ["王小明", "李大華"]
+        events: list[tuple[str, dict]] = []
+
+        def collect(event_type: str, **payload) -> None:
+            events.append((event_type, payload))
+
+        samples = [
+            "[00:00 - 05:00]\n王小明：李大華，你好，今天討論預算。",
+            "王小明：李大華，你好，今天討論預算。",
+            "王小明: 李大華，你好，今天討論預算。",
+            "王小明！李大華。今天討論預算。",
+            "王小明？李大華。今天討論預算。",
+            "王小明、李大華：今天討論預算。",
+        ]
+        for sample in samples:
+            with self.subTest(sample=sample):
+                self.assertEqual(
+                    remove_prompt_echo(sample, prompt, terms, emit=collect),
+                    sample,
+                )
+        self.assertEqual(events, [])
+
+    def test_preserves_natural_opening_dialogue_for_short_glossary(self) -> None:
+        prompt = (
+            "這是一段中文會議錄音。請忠實轉錄音訊內容，不要摘要、改寫、刪除或補充。\n"
+            "以下詞彙可能出現在錄音中。只有當音訊內容相符時才使用以下寫法；沒有出現的詞彙不要自行加入：\n\n"
+            "早安\n大家好"
+        )
+        events: list[tuple[str, dict]] = []
+
+        def collect(event_type: str, **payload) -> None:
+            events.append((event_type, payload))
+
+        self.assertEqual(
+            remove_prompt_echo(
+                "早安，大家好，今天我們開始開會。",
+                prompt,
+                ["早安", "大家好"],
+                emit=collect,
+            ),
+            "早安，大家好，今天我們開始開會。",
+        )
+        self.assertEqual(
+            remove_prompt_echo(
+                "早安，各位，大家好，今天我們開始開會。",
+                prompt,
+                ["早安", "各位", "大家好"],
+                emit=collect,
+            ),
+            "早安，各位，大家好，今天我們開始開會。",
+        )
+        self.assertEqual(events, [])
+
+    def test_strips_standalone_or_block_terminated_short_glossary_echo(self) -> None:
+        prompt = "這是一段中文會議錄音。請忠實轉錄音訊內容，不要摘要、改寫、刪除或補充。"
+
+        self.assertEqual(
+            remove_prompt_echo("早安、大家好。", prompt, ["早安", "大家好"]),
+            "",
+        )
+        self.assertEqual(
+            remove_prompt_echo("早安、大家好", prompt, ["早安", "大家好"]),
+            "",
+        )
+        self.assertEqual(
+            remove_prompt_echo(
+                "王小明、李大華。\n王小明：你好。",
+                prompt,
+                ["王小明", "李大華"],
+            ),
+            "王小明：你好。",
+        )
+        self.assertEqual(
+            remove_prompt_echo(
+                "王小明、李大華\n王小明：你好。",
+                prompt,
+                ["王小明", "李大華"],
+            ),
+            "王小明：你好。",
+        )
+
+    def test_strips_four_or_more_term_glossary_echo_but_still_excludes_colon(self) -> None:
+        prompt = "這是一段中文會議錄音。請忠實轉錄音訊內容，不要摘要、改寫、刪除或補充。"
+        terms = ["甲部門", "乙部門", "丙部門", "丁部門"]
+
+        self.assertEqual(
+            remove_prompt_echo(
+                "甲部門、乙部門、丙部門、丁部門，今天我們討論預算。",
+                prompt,
+                terms,
+            ),
+            "今天我們討論預算。",
+        )
+        self.assertEqual(
+            remove_prompt_echo(
+                "甲部門 乙部門 丙部門 丁部門 今天我們討論預算。",
+                prompt,
+                terms,
+            ),
+            "今天我們討論預算。",
+        )
+        self.assertEqual(
+            remove_prompt_echo(
+                "甲部門、乙部門、丙部門、丁部門",
+                prompt,
+                terms,
+            ),
+            "",
+        )
+        self.assertEqual(
+            remove_prompt_echo(
+                "甲部門：乙部門、丙部門、丁部門，今天討論預算。",
+                prompt,
+                terms,
+            ),
+            "甲部門：乙部門、丙部門、丁部門，今天討論預算。",
+        )
+        self.assertEqual(
+            remove_prompt_echo(
+                "甲部門、乙部門、丙部門、丁部門：今天討論預算。",
+                prompt,
+                terms,
+            ),
+            "甲部門、乙部門、丙部門、丁部門：今天討論預算。",
+        )
+
 
 class TranscriptJoinTests(unittest.TestCase):
     def test_cjk_fragments_join_without_spurious_spaces(self) -> None:
