@@ -22,6 +22,7 @@
 
 ### Fixed
 
+- 0.2.1 build 31：修正主視窗底部動作列（`MainView` 與 `QueueActionBar`）未觀察巢狀 `QueueCompletionSleepCoordinator`，導致點擊左下角「完成後讓電腦休眠」勾選框時畫面未即時重繪勾選狀態，以及全部完成後休眠倒數／結果橫幅與「取消休眠」底部列收合無法即時刷新的問題。
 - 0.2.1 build 29：完成續跑復原繼承、子程序 TTY 防凍、多代續跑快照還原、Vertex 摘要備援、設定頁憑證防護與計費／隱私遮罩 6 項核心修補（見 `docs/optimization-spec-2026-12-08-build28.md`，項目 01–06）：
   - **續跑復原目錄繼承與多代設定還原（項目 01、03）**：受管 `Temp-Recovery/<UUID>` 驗證與「自身有效 manifest 優先、繼承父目錄次之」解析下沉至 `ApplicationPaths`，修補啟動重啟、冷卻取消、前置失敗與既有斷鏈紀錄的父檢查點自癒，並修正 `cancellationRecoveryFailure` 對父目錄 `metadata.jobID` 的驗證相容；多代雲端續跑點祖先列「用原工作設定重試」時透過 `withCloudContinuationSnapshot` 精確還原被點擊列引擎／模型／思考設定並自動重算配額冷卻鎖定，同時沿用末代子工作最新完成分段。
   - **子程序 `stdin` 防凍與 Vertex 摘要備援（項目 02、04）**：`ProcessRunner.run` 預設綁定 `FileHandle.nullDevice`，並為所有音訊轉檔、切片、靜音偵測與 `PipelineSelfTest` 之 `ffmpeg` 呼叫補上 `-nostdin`（保留 `LocalDecoderIdentity.capture` 原 `-version` 參數與簽章 100% 相容）；補齊 Vertex 全文摘要於 sticky `Google AI Studio` 失敗時降級至 Tier-2 `backupVertex`，並移除摘要重試 `priorRetryCount + retryCount` 雙倍累加。

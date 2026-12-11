@@ -555,6 +555,111 @@ final class MainWindowMotionTests: XCTestCase {
         await model.stopAllForTermination()
     }
 
+    func testQueueActionBarSleepCheckboxHitTestAndObservation() async throws {
+        _ = NSApplication.shared
+
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let (model, snapshot) = try await makeIsolatedViewModel(root: root)
+
+        let queuedJob = TranscriptionJob(
+            sourcePath: root.appendingPathComponent("interview-a.m4a").path,
+            snapshot: snapshot,
+            stage: .queued
+        )
+        model.installSnapshotFixture(jobs: [queuedJob], activeJobID: nil)
+
+        func renderPatch(in hosting: NSHostingView<MainView>, rect: NSRect) throws -> Data {
+            let rep = try XCTUnwrap(hosting.bitmapImageRepForCachingDisplay(in: rect))
+            hosting.cacheDisplay(in: rect, to: rep)
+            return try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+        }
+
+        func findCheckboxButtons(in view: NSView) -> [NSButton] {
+            var results: [NSButton] = []
+            if let button = view as? NSButton,
+               !(view is NSPopUpButton),
+               String(describing: type(of: view)).contains("FocusRingNSButton")
+            {
+                results.append(button)
+            }
+            for sub in view.subviews {
+                results.append(contentsOf: findCheckboxButtons(in: sub))
+            }
+            return results
+        }
+
+        let windowRect = NSRect(x: 100, y: 100, width: 900, height: 780)
+        let window = NSWindow(
+            contentRect: windowRect,
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        let mainHosting = NSHostingView(rootView: MainView(viewModel: model))
+        mainHosting.frame = NSRect(origin: .zero, size: windowRect.size)
+        window.contentView = mainHosting
+        mainHosting.layoutSubtreeIfNeeded()
+        try await settleRunLoop(milliseconds: 120)
+        mainHosting.layoutSubtreeIfNeeded()
+
+        let checkbox = try XCTUnwrap(findCheckboxButtons(in: mainHosting).first)
+        let checkboxRectInHosting = checkbox.convert(checkbox.bounds, to: mainHosting).insetBy(dx: -2, dy: -2)
+        let pngUnchecked = try renderPatch(in: mainHosting, rect: checkboxRectInHosting)
+
+        // Mutate ONLY queueSleep via setSleepAfterCompletion(true) while MainView remains mounted
+        model.setSleepAfterCompletion(true)
+        try await settleRunLoop(milliseconds: 120)
+        mainHosting.layoutSubtreeIfNeeded()
+        let pngChecked = try renderPatch(in: mainHosting, rect: checkboxRectInHosting)
+        XCTAssertNotEqual(
+            pngUnchecked,
+            pngChecked,
+            "Persistently mounted MainView must re-render QueueActionBar checkbox pixels when setSleepAfterCompletion(true) is invoked"
+        )
+
+        // Disarm sleep -> pixels return to unchecked state
+        model.setSleepAfterCompletion(false)
+        try await settleRunLoop(milliseconds: 120)
+        mainHosting.layoutSubtreeIfNeeded()
+        let pngReverted = try renderPatch(in: mainHosting, rect: checkboxRectInHosting)
+        XCTAssertNotEqual(pngChecked, pngReverted)
+
+        // Re-arm and complete all work so QueueActionBar transitions to .sleepOnly countdown banner
+        model.setSleepAfterCompletion(true)
+        var finishedJob = queuedJob
+        finishedJob.startedAt = Date().addingTimeInterval(-10)
+        finishedJob.stage = .completed
+        finishedJob.completedAt = Date()
+        finishedJob.outputCompleteness = .complete
+        model.queueSleep.prepare = { true }
+        model.installSnapshotFixture(jobs: [finishedJob], activeJobID: nil)
+        model.queueSleep.refresh(jobs: [finishedJob], blocked: false)
+        try await TestSupport.eventually { model.queueSleep.countdownUntil != nil }
+        try await settleRunLoop(milliseconds: 200)
+        mainHosting.layoutSubtreeIfNeeded()
+
+        let bottomBarRectInHosting = NSRect(x: 0, y: 720, width: 900, height: 60)
+        let pngWithCountdownBanner = try renderPatch(in: mainHosting, rect: bottomBarRectInHosting)
+
+        // Cancel sleep while no queued/active jobs remain -> MainView must observe queueSleep and hide QueueActionBar
+        model.setSleepAfterCompletion(false)
+        try await settleRunLoop(milliseconds: 450)
+        mainHosting.layoutSubtreeIfNeeded()
+        let pngAfterCountdownDismissed = try renderPatch(in: mainHosting, rect: bottomBarRectInHosting)
+        XCTAssertNotEqual(
+            pngWithCountdownBanner,
+            pngAfterCountdownDismissed,
+            "Persistently mounted MainView must dismiss .sleepOnly QueueActionBar when sleep countdown is cancelled"
+        )
+
+        window.contentView = nil
+        window.close()
+        await model.stopAllForTermination()
+    }
+
     // MARK: - AC-UIM-04: ListStructureSignature High-Frequency Isolation (50 Ticks)
 
     func testListStructureSignatureIgnores50HighFrequencyUpdatesAndDetectsStructuralChanges() async throws {

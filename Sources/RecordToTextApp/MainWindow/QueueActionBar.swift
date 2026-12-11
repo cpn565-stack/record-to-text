@@ -4,9 +4,15 @@ import SwiftUI
 /// Sticky bottom bar appearing only when queue work, active execution, or sleep notifications exist.
 struct QueueActionBar: View {
     @ObservedObject var viewModel: AppViewModel
+    @ObservedObject private var queueSleep: QueueCompletionSleepCoordinator
 
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    init(viewModel: AppViewModel) {
+        self.viewModel = viewModel
+        self.queueSleep = viewModel.queueSleep
+    }
 
     enum BarMode: Equatable {
         case active
@@ -46,7 +52,7 @@ struct QueueActionBar: View {
                 .frame(height: 1)
 
             VStack(alignment: .leading, spacing: AppSpacing.sm) {
-                if let until = viewModel.queueSleep.countdownUntil {
+                if let until = queueSleep.countdownUntil {
                     sleepCountdownBanner(until: until)
                         .transition(
                             AppMotion.transition(
@@ -54,7 +60,7 @@ struct QueueActionBar: View {
                                 reduceMotion: reduceMotion
                             )
                         )
-                } else if let sleepMessage = viewModel.queueSleep.message {
+                } else if let sleepMessage = queueSleep.message {
                     sleepMessageBanner(message: sleepMessage)
                         .transition(
                             AppMotion.transition(
@@ -93,11 +99,11 @@ struct QueueActionBar: View {
             .animation(AppMotion.resolved(AppMotion.layout, reduceMotion: reduceMotion), value: barMode)
             .animation(
                 AppMotion.resolved(AppMotion.layout, reduceMotion: reduceMotion),
-                value: viewModel.queueSleep.countdownUntil != nil
+                value: queueSleep.countdownUntil != nil
             )
             .animation(
                 AppMotion.resolved(AppMotion.layout, reduceMotion: reduceMotion),
-                value: viewModel.queueSleep.message
+                value: queueSleep.message
             )
             .animation(
                 AppMotion.resolved(AppMotion.layout, reduceMotion: reduceMotion),
@@ -270,7 +276,7 @@ struct QueueActionBar: View {
         Toggle(
             "完成後讓電腦休眠",
             isOn: Binding(
-                get: { viewModel.queueSleep.isEnabled },
+                get: { queueSleep.isEnabled },
                 set: viewModel.setSleepAfterCompletion
             )
         )

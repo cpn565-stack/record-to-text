@@ -5,10 +5,16 @@ import UniformTypeIdentifiers
 
 struct MainView: View {
     @ObservedObject var viewModel: AppViewModel
+    @ObservedObject private var queueSleep: QueueCompletionSleepCoordinator
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isDropTargeted = false
     @State private var logExpansion = JobLogExpansionState()
     @State private var recentDiagnosticsExpansion = JobLogExpansionState()
+
+    init(viewModel: AppViewModel) {
+        self.viewModel = viewModel
+        self.queueSleep = viewModel.queueSleep
+    }
 
     var body: some View {
         let showsQueueActionBar = QueueActionBar.shouldShow(for: viewModel)
