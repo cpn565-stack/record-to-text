@@ -30,20 +30,24 @@ enum GoogleAIStudioAPIKeyDraftPolicy {
 
     static func isConfirmedFailedDraft(
         normalizedDraft: String?,
+        credentialRevision: UUID? = nil,
         testState: SettingsConnectionTestState
     ) -> Bool {
-        guard let normalizedDraft else { return false }
-        return testState.succeeded == false && testState.testedInput == normalizedDraft
+        guard normalizedDraft != nil, let credentialRevision else { return false }
+        return testState.blocksAutoSave(credentialRevision: credentialRevision)
     }
 
     static func pendingAutoSaveDraft(
         normalizedDraft: String?,
         normalizedInMemoryAPIKey: String?,
+        credentialRevision: UUID? = nil,
         testState: SettingsConnectionTestState = .init()
     ) -> String? {
         guard let normalizedDraft,
               normalizedDraft != normalizedInMemoryAPIKey,
-              !isConfirmedFailedDraft(normalizedDraft: normalizedDraft, testState: testState)
+              !isConfirmedFailedDraft(
+                  normalizedDraft: normalizedDraft, credentialRevision: credentialRevision, testState: testState
+              )
         else {
             return nil
         }
@@ -53,107 +57,21 @@ enum GoogleAIStudioAPIKeyDraftPolicy {
     static func unsavedDraftHint(
         normalizedDraft: String?,
         normalizedInMemoryAPIKey: String?,
+        credentialRevision: UUID? = nil,
         testState: SettingsConnectionTestState = .init()
     ) -> String? {
         guard normalizedDraft != normalizedInMemoryAPIKey else {
             return nil
         }
-        if isConfirmedFailedDraft(normalizedDraft: normalizedDraft, testState: testState) {
-            return "此金鑰測試未通過，關閉視窗不會自動覆蓋原設定；若仍要套用請按「儲存到 Keychain」"
+        if isConfirmedFailedDraft(
+            normalizedDraft: normalizedDraft, credentialRevision: credentialRevision, testState: testState
+        ) {
+            return "這組設定未通過驗證，關閉視窗不會自動覆蓋原設定；若仍要套用金鑰，請按「儲存到 Keychain」"
         }
         if normalizedDraft != nil {
             return "尚未儲存，按 Return、關閉視窗或點儲存即自動寫入 Keychain"
         }
         return "請按『清除』以從 Keychain 移除已存金鑰"
-    }
-}
-
-struct SettingsConnectionTestState: Equatable, Sendable {
-    private(set) var isTesting = false
-    private(set) var result: String?
-    private(set) var succeeded: Bool?
-    private(set) var testedInput: String?
-    private(set) var generation = UUID()
-
-    mutating func begin(testedInput: String? = nil) -> UUID {
-        let token = UUID()
-        generation = token
-        isTesting = true
-        result = nil
-        succeeded = nil
-        self.testedInput = testedInput
-        return token
-    }
-
-    @discardableResult
-    mutating func complete(generation token: UUID, succeeded: Bool, message: String) -> Bool {
-        guard generation == token else { return false }
-        isTesting = false
-        self.succeeded = succeeded
-        result = message
-        return true
-    }
-
-    mutating func handleCancellation(generation token: UUID) {
-        guard generation == token else { return }
-        isTesting = false
-    }
-
-    mutating func cancelForDisappear() {
-        generation = UUID()
-        isTesting = false
-        testedInput = nil
-    }
-
-    mutating func clearResult() {
-        result = nil
-        succeeded = nil
-        testedInput = nil
-    }
-
-    mutating func setImmediateFailure(_ message: String, testedInput: String? = nil) {
-        result = message
-        succeeded = false
-        self.testedInput = testedInput
-    }
-}
-
-@MainActor
-final class SettingsConnectionTestController: ObservableObject {
-    @Published var apiKeyTestState = SettingsConnectionTestState()
-    @Published var vertexAuthTestState = SettingsConnectionTestState()
-    @Published private(set) var apiKeyFailureShakeTrigger = 0
-    @Published private(set) var vertexFailureShakeTrigger = 0
-
-    func recordImmediateAPIKeyFailure(_ message: String, testedInput: String? = nil) {
-        apiKeyTestState.setImmediateFailure(message, testedInput: testedInput)
-        apiKeyFailureShakeTrigger += 1
-    }
-
-    @discardableResult
-    func completeAPIKeyTest(generation: UUID, succeeded: Bool, message: String) -> Bool {
-        let accepted = apiKeyTestState.complete(
-            generation: generation,
-            succeeded: succeeded,
-            message: message
-        )
-        if accepted && !succeeded {
-            apiKeyFailureShakeTrigger += 1
-        }
-        return accepted
-    }
-
-    @discardableResult
-    func completeVertexTest(generation: UUID, succeeded: Bool, message: String) -> Bool {
-        let accepted = vertexAuthTestState.complete(
-            generation: generation,
-            succeeded: succeeded,
-            message: message
-        )
-        if accepted && !succeeded {
-            vertexFailureShakeTrigger += 1
-        }
-        return accepted
     }
 }
 
@@ -201,9 +119,13 @@ private struct SettingsContentView: View {
     @State private var resetChoice: ResetChoice?
     @State private var isLocalEnvironmentPresented = false
     @State private var isLocalUnsuccessfulCleanupPresented = false
+    @State private var isLocalFinishedCleanupPresented = false
+    @State private var isLocalGlossaryPresented = false
 
     // Google AI Studio credential & connection test state
     @State private var apiKeyDraft = ""
+    @State private var apiKeyCredentialRevision = UUID()
+    @State private var vertexCredentialRevision = UUID()
     @State private var apiKeyTestTask: Task<Void, Never>?
 
     // Vertex AI draft & connection test state
@@ -236,17 +158,17 @@ private struct SettingsContentView: View {
 
             engineSettings
                 .tabItem {
-                    Label("轉錄引擎", systemImage: "cpu")
+                    Label("轉錄服務", systemImage: "waveform")
                 }
 
             outputSettings
                 .tabItem {
-                    Label("輸出", systemImage: "folder")
+                    Label("輸出與詞庫", systemImage: "folder")
                 }
 
             dataAndAboutSettings
                 .tabItem {
-                    Label("資料與關於", systemImage: "externaldrive")
+                    Label("進階", systemImage: "slider.horizontal.3")
                 }
         }
         .frame(width: 680)
@@ -257,6 +179,7 @@ private struct SettingsContentView: View {
             if let pendingAPIKey = GoogleAIStudioAPIKeyDraftPolicy.pendingAutoSaveDraft(
                 normalizedDraft: normalizedAPIKeyDraft,
                 normalizedInMemoryAPIKey: normalizedInMemoryAPIKey,
+                credentialRevision: apiKeyCredentialRevision,
                 testState: connectionController.apiKeyTestState
             ) {
                 let targetViewModel = viewModel
@@ -273,7 +196,19 @@ private struct SettingsContentView: View {
             environmentDebounceTask?.cancel()
         }
         .onChange(of: viewModel.settings.googleAIStudioAPIKey) { _, newValue in
-            apiKeyDraft = newValue ?? ""
+            updateAPIKeyDraft(newValue ?? "")
+        }
+        .onChange(of: apiKeyProbeContext) { _, context in
+            if connectionController.apiKeyTestState.invalidateIfContextChanged(to: context) {
+                apiKeyTestTask?.cancel()
+                apiKeyTestTask = nil
+            }
+        }
+        .onChange(of: vertexProbeContext) { _, context in
+            if connectionController.vertexAuthTestState.invalidateIfContextChanged(to: context) {
+                vertexAuthTestTask?.cancel()
+                vertexAuthTestTask = nil
+            }
         }
         .onChange(of: viewModel.settings.vertexAIProjectID) { _, newValue in
             let next = newValue ?? ""
@@ -347,6 +282,20 @@ private struct SettingsContentView: View {
             EnvironmentCheckView(viewModel: viewModel, showsOpenSettingsButton: false)
                 .tint(AppColors.accent)
         }
+        .sheet(isPresented: $isLocalGlossaryPresented) {
+            GlossaryManagerView(viewModel: viewModel)
+                .tint(AppColors.accent)
+        }
+        .confirmationDialog(
+            "刪除全部已結束紀錄？",
+            isPresented: $isLocalFinishedCleanupPresented,
+            titleVisibility: .visible
+        ) {
+            Button("刪除紀錄", role: .destructive) { viewModel.clearRecentJobs() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text(viewModel.finishedCleanupPreview.message)
+        }
         .confirmationDialog(
             "一鍵清除未成功項目與殘留檔？",
             isPresented: $isLocalUnsuccessfulCleanupPresented,
@@ -357,7 +306,7 @@ private struct SettingsContentView: View {
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("將一併清除所有「失敗、已取消、被中斷」工作紀錄，以及系統暫存與 Temp-Recovery 內的全部殘留目錄。所有「完成」與「完成（含缺口）」紀錄、已輸出的 .txt 文字稿，以及原始錄音檔皆會完整保留。")
+            Text(viewModel.unsuccessfulCleanupPreview.message)
         }
     }
 
@@ -396,18 +345,68 @@ private struct SettingsContentView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+
+            aboutSection
         }
         .formStyle(.grouped)
     }
 
-    // MARK: - Tab 2: 轉錄引擎 (Transcription Engine)
+    private var aboutSection: some View {
+        Section("關於此 App") {
+            LabeledContent("版本") {
+                Text("\(appVersionLabel) (\(appBuildNumber))")
+                    .monospacedDigit()
+                    .textSelection(.enabled)
+            }
+
+            LabeledContent("執行路徑") {
+                HStack(spacing: AppSpacing.sm) {
+                    Text(Bundle.main.bundlePath)
+                        .font(AppTypography.monoDetail)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+
+                    AnimatedCopyButton(
+                        title: "複製路徑",
+                        controlSize: .small,
+                        borderless: true
+                    ) {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(Bundle.main.bundlePath, forType: .string)
+                    }
+                    .help("複製執行路徑")
+                }
+            }
+
+            LabeledContent("長音預切策略") {
+                Text(segmentPolicyLabel)
+                    .foregroundStyle(.secondary)
+            }
+
+            LabeledContent("本機單段輸出上限") {
+                Text("\(defaultMaximumTokens.formatted()) tokens")
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+        }
+    }
+
+    // MARK: - Tab 2: 轉錄服務 (Transcription Services)
 
     private var engineSettings: some View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 6) {
                 BackendSelectionRow(viewModel: viewModel, compact: true)
 
-                Text("新加入與等待中的工作會套用最新選擇；雲端中斷工作切換引擎／模型後點重送亦可改用新設定續跑。")
+                Label(
+                    viewModel.settings.backendType == .localQwen ? "本機處理" : "雲端處理",
+                    systemImage: viewModel.settings.backendType == .localQwen ? "desktopcomputer" : "cloud"
+                )
+                .font(.callout.weight(.medium))
+
+                Text("引擎選擇套用至一般等待工作；執行中與續跑工作保留原設定。詞庫、背景與輸出保留加入時內容。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 2)
@@ -421,21 +420,19 @@ private struct SettingsContentView: View {
 
             ZStack {
                 Form {
+                    servicePrivacySection
                     switch viewModel.settings.backendType {
                     case .googleAIStudio:
                         googleAIStudioCredentialsSection
                         cloudModelAndThinkingSection(modelBinding: setting(\.googleAIStudioModelID), isVertex: false)
-                        cloudSegmentationAndPostprocessingSection(isVertex: false)
 
                     case .vertexAI:
                         vertexAICredentialsSection
                         cloudModelAndThinkingSection(modelBinding: setting(\.vertexAIModelID), isVertex: true)
-                        cloudSegmentationAndPostprocessingSection(isVertex: true)
 
                     case .localQwen:
-                        localQwenRuntimeSection
                         localQwenModelSection
-                        localQwenSegmentationSection
+                        localQwenReadinessSection
                     }
 
                     Section {
@@ -445,6 +442,7 @@ private struct SettingsContentView: View {
                                 if let pendingAPIKey = GoogleAIStudioAPIKeyDraftPolicy.pendingAutoSaveDraft(
                                     normalizedDraft: normalizedAPIKeyDraft,
                                     normalizedInMemoryAPIKey: normalizedInMemoryAPIKey,
+                                    credentialRevision: apiKeyCredentialRevision,
                                     testState: connectionController.apiKeyTestState
                                 ) {
                                     Task { @MainActor in
@@ -480,6 +478,83 @@ private struct SettingsContentView: View {
         }
     }
 
+    private var servicePrivacySection: some View {
+        Section("資料處理") {
+            Text(
+                viewModel.settings.backendType == .localQwen
+                    ? "音訊、Prompt、詞庫與逐字稿留在這台 Mac；首次下載模型仍可能需要網路。"
+                    : "轉錄所需的壓縮或分段音訊、Prompt 與詞彙會傳送至 Google。"
+            )
+            .font(.callout)
+        }
+    }
+
+    private var localQwenReadinessSection: some View {
+        Section("本機執行環境") {
+            LabeledContent("環境") {
+                Text(
+                    viewModel.environmentReport?.backendType == .localQwen
+                        && viewModel.environmentReport?.isReady == true
+                        ? "所需工具已找到" : "請執行環境檢查"
+                )
+                .foregroundStyle(.secondary)
+            }
+            Text("模型下載狀態與執行環境分開檢查；Developer Mode 與 Python／Helper 路徑位於「進階」。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var credentialStorageFeedback: some View {
+        let presentation = CredentialStoragePresentation(
+            state: viewModel.googleAIStudioCredentialStorageState,
+            isLoading: viewModel.isGoogleAIStudioCredentialLoading,
+            isSaving: viewModel.isGoogleAIStudioCredentialSaving,
+            migrationPending: viewModel.hasPendingGoogleAIStudioCredentialMigration
+        )
+        return VStack(alignment: .leading, spacing: 4) {
+            Label(presentation.title, systemImage: presentation.symbol)
+                .font(.callout)
+                .foregroundStyle(presentation.needsAttention ? AppColors.warning : Color.secondary)
+            Text(viewModel.googleAIStudioCredentialStorageDescription)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            if viewModel.googleAIStudioCredentialStorageState == .memoryOnly {
+                Text("重新啟動後可能需要重新輸入；連線驗證成功不代表已儲存。")
+                    .font(.callout)
+                    .foregroundStyle(AppColors.warning)
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("credential-storage-status")
+    }
+
+    private func connectionFeedback(_ state: SettingsConnectionTestState) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Label(
+                state.statusLabel,
+                systemImage: state.succeeded == true ? "checkmark.circle" : "network"
+            )
+            .font(.callout)
+            .foregroundStyle(
+                state.succeeded == true ? AppColors.success
+                    : state.succeeded == false ? AppColors.danger : Color.secondary
+            )
+            if let result = state.result {
+                Text(result)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
+            if let completedAt = state.completedAt {
+                Text("檢查時間：\(completedAt.formatted(date: .abbreviated, time: .shortened))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+
     private var googleAIStudioCredentialsSection: some View {
         let feedbackTransition = AppMotion.transition(
             .appBlurScale(radius: 3, scale: 0.98, yOffset: -3),
@@ -488,14 +563,15 @@ private struct SettingsContentView: View {
         let currentUnsavedHint = GoogleAIStudioAPIKeyDraftPolicy.unsavedDraftHint(
             normalizedDraft: normalizedAPIKeyDraft,
             normalizedInMemoryAPIKey: normalizedInMemoryAPIKey,
+            credentialRevision: apiKeyCredentialRevision,
             testState: connectionController.apiKeyTestState
         )
 
         return Section("連線與憑證") {
             SecureField(
                 "Gemini API Key",
-                text: $apiKeyDraft,
-                prompt: Text("請貼上 Google AI Studio API Key (AIza...)")
+                text: apiKeyDraftBinding,
+                prompt: Text("請貼上 Google AI Studio API Key")
             )
             .textFieldStyle(.roundedBorder)
             .disabled(viewModel.isGoogleAIStudioCredentialLoading || viewModel.isGoogleAIStudioCredentialSaving)
@@ -539,7 +615,7 @@ private struct SettingsContentView: View {
                         )
                 )
 
-                Button("測試連線") {
+                Button("驗證這組設定") {
                     testGoogleAIStudioAPIKey()
                 }
                 .disabled(
@@ -552,11 +628,11 @@ private struct SettingsContentView: View {
                     Task {
                         let attemptedDraft = apiKeyDraft
                         let succeeded = await viewModel.setGoogleAIStudioAPIKey(nil)
-                        apiKeyDraft = GoogleAIStudioAPIKeyDraftPolicy.afterClearAttempt(
+                        updateAPIKeyDraft(GoogleAIStudioAPIKeyDraftPolicy.afterClearAttempt(
                             succeeded: succeeded,
                             attemptedDraft: attemptedDraft,
                             inMemoryAPIKey: viewModel.settings.googleAIStudioAPIKey
-                        )
+                        ))
                         connectionController.apiKeyTestState.clearResult()
                     }
                 }
@@ -574,21 +650,9 @@ private struct SettingsContentView: View {
                 }
             }
 
-            if let result = connectionController.apiKeyTestState.result {
-                Text(result)
-                    .font(.caption)
-                    .foregroundStyle(
-                        connectionController.apiKeyTestState.succeeded == true
-                            ? AppColors.success
-                            : AppColors.danger
-                    )
-                    .id(result)
-                    .transition(feedbackTransition)
-            }
-
-            Text(viewModel.googleAIStudioCredentialStorageDescription)
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            credentialStorageFeedback
+            connectionFeedback(connectionController.apiKeyTestState)
+                .accessibilityIdentifier("ai-studio-connection-feedback")
         }
         .animation(
             AppMotion.resolved(AppMotion.layout, reduceMotion: effectiveReduceMotion),
@@ -602,6 +666,22 @@ private struct SettingsContentView: View {
 
     private var vertexAICredentialsSection: some View {
         Section("連線與憑證") {
+            Text("使用這台 Mac 的 gcloud CLI 登入帳號。尚未登入時，請在終端機執行下方指令，再回來測試。")
+                .font(.callout)
+            HStack {
+                Text("gcloud auth login")
+                    .font(AppTypography.monoDetail)
+                    .textSelection(.enabled)
+                Spacer()
+                AnimatedCopyButton(title: "複製登入指令", controlSize: .small) {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString("gcloud auth login", forType: .string)
+                }
+            }
+            Text("此模式使用 CLI 憑證；Application Default Credentials（ADC）是不同設定。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
             TextField(
                 "GCP Project ID",
                 text: $vertexProjectDraft,
@@ -627,6 +707,33 @@ private struct SettingsContentView: View {
                 }
             }
 
+            HStack(spacing: AppSpacing.sm) {
+                Button("驗證這組設定") {
+                    testVertexAIAuthentication()
+                }
+                .disabled(connectionController.vertexAuthTestState.isTesting)
+
+                if connectionController.vertexAuthTestState.isTesting {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+            }
+            .appErrorShake(
+                trigger: connectionController.vertexFailureShakeTrigger,
+                reduceMotion: effectiveReduceMotion
+            )
+
+            connectionFeedback(connectionController.vertexAuthTestState)
+                .accessibilityIdentifier("vertex-connection-feedback")
+        }
+        .animation(
+            AppMotion.resolved(AppMotion.layout, reduceMotion: effectiveReduceMotion),
+            value: connectionController.vertexAuthTestState
+        )
+    }
+
+    private var vertexAdvancedConnectionSection: some View {
+        Section("Vertex 進階連線") {
             TextField(
                 "GCS Bucket 名稱（可選）",
                 text: $vertexBucketDraft,
@@ -651,43 +758,10 @@ private struct SettingsContentView: View {
                 scheduleDebouncedEnvironmentRefresh()
             }
 
-            HStack(spacing: AppSpacing.sm) {
-                Button("測試 gcloud 與專案連線") {
-                    testVertexAIAuthentication()
-                }
-                .disabled(connectionController.vertexAuthTestState.isTesting)
-
-                if connectionController.vertexAuthTestState.isTesting {
-                    ProgressView()
-                        .controlSize(.small)
-                }
-            }
-            .appErrorShake(
-                trigger: connectionController.vertexFailureShakeTrigger,
-                reduceMotion: effectiveReduceMotion
-            )
-
-            if let vertexResult = connectionController.vertexAuthTestState.result {
-                Text(vertexResult)
-                    .font(.caption)
-                    .foregroundStyle(
-                        connectionController.vertexAuthTestState.succeeded == true
-                            ? AppColors.success
-                            : AppColors.danger
-                    )
-                    .id(vertexResult)
-                    .transition(
-                        AppMotion.transition(
-                            .appBlurScale(radius: 3, scale: 0.98, yOffset: -3),
-                            reduceMotion: effectiveReduceMotion
-                        )
-                    )
-            }
+            Text("連線測試只檢查所選模型的連線，不會上傳音訊或驗證 Bucket 寫入權限。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
-        .animation(
-            AppMotion.resolved(AppMotion.layout, reduceMotion: effectiveReduceMotion),
-            value: connectionController.vertexAuthTestState
-        )
     }
 
     private func cloudModelAndThinkingSection(
@@ -981,10 +1055,21 @@ private struct SettingsContentView: View {
         }
     }
 
-    // MARK: - Tab 3: 輸出 (Output)
+    // MARK: - Tab 3: 輸出與詞庫 (Output & Glossary)
 
     private var outputSettings: some View {
         Form {
+            Section("詞庫") {
+                LabeledContent("目前詞庫") {
+                    Text(viewModel.selectedGlossary?.name ?? "未選擇詞庫")
+                        .foregroundStyle(.secondary)
+                }
+                Button("管理詞庫…") { isLocalGlossaryPresented = true }
+                Text("詞庫與補充詞會在加入錄音時保存；變更詞庫不會改寫已加入工作的內容。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
             Section("輸出位置") {
                 Picker(
                     "模式",
@@ -1094,10 +1179,25 @@ private struct SettingsContentView: View {
         .accessibilityLabel("檔名預覽：由 錄音.m4a 轉為 \(previewOutput)")
     }
 
-    // MARK: - Tab 4: 資料與關於 (Data & About)
+    // MARK: - Tab 4: 進階 (Advanced)
 
     private var dataAndAboutSettings: some View {
         Form {
+            Section {
+                Text("以下進階選項對應目前選擇的服務：\(viewModel.settings.backendType.displayName)")
+                    .font(.callout)
+            }
+            switch viewModel.settings.backendType {
+            case .googleAIStudio:
+                cloudSegmentationAndPostprocessingSection(isVertex: false)
+            case .vertexAI:
+                vertexAdvancedConnectionSection
+                cloudSegmentationAndPostprocessingSection(isVertex: true)
+            case .localQwen:
+                localQwenRuntimeSection
+                localQwenSegmentationSection
+            }
+
             Section("最近工作") {
                 Stepper(
                     "保留 \(viewModel.settings.recentJobLimit) 筆已完成紀錄",
@@ -1106,20 +1206,22 @@ private struct SettingsContentView: View {
                 )
 
                 HStack(spacing: AppSpacing.sm) {
-                    Button("清除已完成與失敗的記錄") {
-                        viewModel.clearRecentJobs()
+                    Button("刪除全部已結束紀錄…") {
+                        isLocalFinishedCleanupPresented = true
                     }
                     .disabled(!viewModel.hasFinishedJobs)
 
                     if viewModel.hasUnsuccessfulItemsToClean {
                         Button("清除未成功項目與殘留檔…", role: .destructive) {
-                            isLocalUnsuccessfulCleanupPresented = true
+                            viewModel.requestUnsuccessfulCleanup {
+                                isLocalUnsuccessfulCleanupPresented = true
+                            }
                         }
-                        .disabled(viewModel.isUnsuccessfulCleanupRunning)
+                        .disabled(viewModel.isUnsuccessfulCleanupRunning || viewModel.isPreparingUnsuccessfulCleanup)
                     }
                 }
 
-                Text("「清除已完成與失敗的記錄」僅移除列表項目，不會刪除原始錄音或文字檔。")
+                Text("刪除紀錄不會刪除來源音訊或正式文字檔；確認時會列出暫停工作及復原入口的影響。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -1146,47 +1248,6 @@ private struct SettingsContentView: View {
                     }
                 }
             }
-
-            Section("關於此 App") {
-                LabeledContent("版本") {
-                    Text("\(appVersionLabel) (\(appBuildNumber))")
-                        .monospacedDigit()
-                        .textSelection(.enabled)
-                }
-
-                LabeledContent("執行路徑") {
-                    HStack(spacing: AppSpacing.sm) {
-                        Text(Bundle.main.bundlePath)
-                            .font(AppTypography.monoDetail)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .textSelection(.enabled)
-
-                        AnimatedCopyButton(
-                            title: "複製路徑",
-                            controlSize: .small,
-                            borderless: true
-                        ) {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(Bundle.main.bundlePath, forType: .string)
-                        }
-                        .help("複製執行路徑")
-                    }
-                }
-
-                LabeledContent("長音預切策略") {
-                    Text(segmentPolicyLabel)
-                        .foregroundStyle(.secondary)
-                }
-
-                LabeledContent("本機單段輸出上限") {
-                    Text("\(defaultMaximumTokens.formatted()) tokens")
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
-                }
-            }
-
             Section("重設") {
                 HStack(spacing: AppSpacing.sm) {
                     Button("重設設定，保留詞庫…") {
@@ -1232,8 +1293,45 @@ private struct SettingsContentView: View {
         }
     }
 
+    private var apiKeyDraftBinding: Binding<String> {
+        Binding(get: { apiKeyDraft }, set: updateAPIKeyDraft)
+    }
+
+    private func updateAPIKeyDraft(_ value: String) {
+        if normalizedAPIKey(value) != normalizedAPIKeyDraft {
+            // Rotate synchronously with editing, before a suspended probe can
+            // finish. Only this opaque identity reaches the controller.
+            apiKeyCredentialRevision = UUID()
+        }
+        apiKeyDraft = value
+    }
+
+    private var apiKeyProbeContext: ConnectionProbeContext {
+        ConnectionProbeContext(
+            backend: viewModel.settings.backendType,
+            credentialRevision: apiKeyCredentialRevision,
+            modelID: viewModel.settings.googleAIStudioModelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+    }
+
+    private var vertexProbeContext: ConnectionProbeContext {
+        let project = vertexProjectDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let location = vertexLocationDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        return ConnectionProbeContext(
+            backend: viewModel.settings.backendType,
+            credentialRevision: vertexCredentialRevision,
+            modelID: viewModel.settings.vertexAIModelID.trimmingCharacters(in: .whitespacesAndNewlines),
+            projectID: project.isEmpty ? nil : project,
+            location: location.isEmpty ? "global" : location,
+            gcloudConfigurationIdentity: ConnectionProbeContext.gcloudIdentity(
+                customPath: customGCloudPathDraft,
+                environment: ProcessInfo.processInfo.environment
+            )
+        )
+    }
+
     private func syncAllDraftsFromSettings() {
-        apiKeyDraft = viewModel.settings.googleAIStudioAPIKey ?? ""
+        updateAPIKeyDraft(viewModel.settings.googleAIStudioAPIKey ?? "")
         vertexProjectDraft = viewModel.settings.vertexAIProjectID ?? ""
         vertexLocationDraft = viewModel.settings.vertexAILocation
         vertexBucketDraft = viewModel.settings.vertexAIGCSBucket ?? ""
@@ -1335,16 +1433,10 @@ private struct SettingsContentView: View {
         let selectedModelID = viewModel.settings.googleAIStudioModelID
 
         apiKeyTestTask?.cancel()
-        let generation = connectionController.apiKeyTestState.begin(testedInput: key)
+        let context = apiKeyProbeContext
+        let generation = connectionController.apiKeyTestState.begin(context: context)
 
-        let needsSaveWarning = GoogleAIStudioAPIKeyDraftPolicy.shouldDisableSave(
-            normalizedDraft: key,
-            normalizedInMemoryAPIKey: normalizedInMemoryAPIKey,
-            storageState: viewModel.googleAIStudioCredentialStorageState,
-            hasPendingMigration: viewModel.hasPendingGoogleAIStudioCredentialMigration
-        ) == false
-
-        apiKeyTestTask = Task {
+        apiKeyTestTask = Task { @MainActor in
             let probeSession = GeminiTransportHelper.makeInteractiveProbeSession()
             defer { probeSession.finishTasksAndInvalidate() }
             let backend = GoogleAIStudioBackend(urlSession: probeSession)
@@ -1360,12 +1452,11 @@ private struct SettingsContentView: View {
                     return
                 }
                 let modelSummary = probe.displayName.map { "\($0)（\(probe.modelID)）" } ?? probe.modelID
-                let message = needsSaveWarning
-                    ? "連線成功：API Key 與模型 \(modelSummary) 可用（按 Return、點「儲存到 Keychain」或關閉視窗即自動套用）。"
-                    : "連線成功：API Key 與模型 \(modelSummary) 可用。"
+                let message = "這次檢查可連線：模型 \(modelSummary)。未上傳音訊或執行轉錄。"
                 await MainActor.run {
                     _ = connectionController.completeAPIKeyTest(
                         generation: generation,
+                        currentContext: apiKeyProbeContext,
                         succeeded: true,
                         message: message
                     )
@@ -1381,6 +1472,7 @@ private struct SettingsContentView: View {
                     } else {
                         _ = connectionController.completeAPIKeyTest(
                             generation: generation,
+                            currentContext: apiKeyProbeContext,
                             succeeded: false,
                             message: "驗證失敗：\(error.localizedDescription)"
                         )
@@ -1400,9 +1492,10 @@ private struct SettingsContentView: View {
         let selectedModelID = viewModel.settings.vertexAIModelID
 
         vertexAuthTestTask?.cancel()
-        let generation = connectionController.vertexAuthTestState.begin()
+        let context = vertexProbeContext
+        let generation = connectionController.vertexAuthTestState.begin(context: context)
 
-        vertexAuthTestTask = Task {
+        vertexAuthTestTask = Task { @MainActor in
             let probeSession = GeminiTransportHelper.makeInteractiveProbeSession()
             defer { probeSession.finishTasksAndInvalidate() }
             let auth = GCloudAuthService(
@@ -1429,8 +1522,9 @@ private struct SettingsContentView: View {
                 await MainActor.run {
                     _ = connectionController.completeVertexTest(
                         generation: generation,
+                        currentContext: vertexProbeContext,
                         succeeded: true,
-                        message: "驗證成功：專案 \(resolvedProject)（\(resolvedLocation)）與模型 \(selectedModelID) 連線可用。"
+                        message: "這次檢查可連線：專案 \(resolvedProject)（\(resolvedLocation)）、模型 \(selectedModelID)。未檢查音訊轉錄或 Bucket 寫入權限。"
                     )
                 }
             } catch is CancellationError {
@@ -1444,6 +1538,7 @@ private struct SettingsContentView: View {
                     } else {
                         _ = connectionController.completeVertexTest(
                             generation: generation,
+                            currentContext: vertexProbeContext,
                             succeeded: false,
                             message: "驗證失敗：\(error.localizedDescription)"
                         )
@@ -1483,7 +1578,7 @@ private enum ResetChoice {
     var message: String {
         switch self {
         case .keepGlossaries:
-            return "一般、轉錄引擎與輸出設定會回到預設值，詞庫會保留。"
+            return "一般、轉錄服務與輸出設定會回到預設值，詞庫會保留。"
         case .everything:
             return "設定與所有詞庫都會清除。既有錄音與文字檔不受影響。"
         }

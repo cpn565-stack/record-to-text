@@ -12,6 +12,7 @@ extension View {
 struct TranscriptQuickLookButton: View {
     let outputPath: String?
     let isOutputAvailable: Bool
+    var isAvailabilityKnown = true
     let onPreview: (URL) -> Void
 
     var body: some View {
@@ -21,6 +22,7 @@ struct TranscriptQuickLookButton: View {
                     onPreview(URL(fileURLWithPath: outputPath))
                 } label: {
                     Image(systemName: "eye")
+                        .frame(minWidth: AppControlMetrics.minimumHitTarget, minHeight: AppControlMetrics.minimumHitTarget)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -29,6 +31,7 @@ struct TranscriptQuickLookButton: View {
             } else {
                 Button {} label: {
                     Image(systemName: "eye")
+                        .frame(minWidth: AppControlMetrics.minimumHitTarget, minHeight: AppControlMetrics.minimumHitTarget)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -36,9 +39,9 @@ struct TranscriptQuickLookButton: View {
                 .overlay {
                     Color.clear
                         .contentShape(Rectangle())
-                        .help("文字檔已移動或刪除")
+                        .help(isAvailabilityKnown ? "文字檔已移動或刪除" : "正在確認文字檔是否可用")
                 }
-                .accessibilityLabel("快速預覽文字稿（不可用）")
+                .accessibilityLabel(isAvailabilityKnown ? "快速預覽文字稿（不可用）" : "快速預覽文字稿（確認檔案中）")
             }
         }
     }

@@ -1,3 +1,4 @@
+import AppKit
 import RecordToTextCore
 import SwiftUI
 
@@ -7,6 +8,7 @@ struct JobListView: View {
     @ObservedObject var viewModel: AppViewModel
     @Binding var logExpansion: JobLogExpansionState
     @Binding var recentDiagnosticsExpansion: JobLogExpansionState
+    var onAvailableCompletedOutputChanged: (UUID?) -> Void = { _ in }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var jobCardNamespace
@@ -18,9 +20,15 @@ struct JobListView: View {
     @State private var recentlyCompletedHighlightID: UUID?
     @State private var highlightClearTask: Task<Void, Never>?
     @State private var missingOutputIDs: Set<UUID> = []
+    @State private var preferredOutputID: UUID?
+    @State private var lastReportedOutputID: UUID?
+    @State private var hasReportedOutput = false
+    @State private var outputLookupTask: Task<Void, Never>?
+    @State private var historyOrderCache = HistoryOrderCache()
 
     struct ListStructureSignature: Equatable {
         let activeIDs: [UUID]
+        let attentionIDs: [UUID]
         let queuedIDs: [UUID]
         let primaryFinishedIDs: [UUID]
         let olderFinishedCount: Int
@@ -52,6 +60,27 @@ struct JobListView: View {
             }
         }
 
+        var recordedDate: Date? {
+            switch self {
+            case let .live(job): return job.completedAt ?? job.startedAt ?? job.createdAt
+            case let .archived(summary): return summary.completedAt ?? summary.startedAt
+            }
+        }
+
+        var presentation: HistoryRowPresentation {
+            switch self {
+            case let .live(job): return HistoryRowPresentation(job: job)
+            case let .archived(summary): return HistoryRowPresentation(summary: summary)
+            }
+        }
+
+        var outputPath: String? {
+            switch self {
+            case let .live(job): return job.outputPath
+            case let .archived(summary): return summary.outputPath
+            }
+        }
+
         var isSeamlessCompleted: Bool {
             switch self {
             case let .live(job):
@@ -64,71 +93,65 @@ struct JobListView: View {
 
     var body: some View {
         let active = Self.activeJobs(for: viewModel)
+        let processing = active.filter { !$0.isCloudRecoveryPaused }
+        let attention = active.filter(\.isCloudRecoveryPaused)
         let queued = Self.queuedJobs(for: viewModel)
-        let finished = Self.finishedItems(for: viewModel)
-        let primaryCompletedID = Self.resolvePrimaryCompletedID(
-            candidates: finished.map { (id: $0.id, isSeamlessCompleted: $0.isSeamlessCompleted) },
-            missingOutputIDs: missingOutputIDs
-        )
+        let finished = Self.finishedItems(for: viewModel, orderCache: historyOrderCache)
+        // Row promotion and the workspace import CTA share the same confirmed
+        // result. A row-local stat must not create a second primary action.
+        let primaryCompletedID = preferredOutputID
+        let outputCandidates = finished.filter(\.isSeamlessCompleted).map {
+            HistoryOutputCandidate(id: $0.id, path: $0.outputPath)
+        }
         let structureSignature = Self.makeStructureSignature(
-            active: active,
-            queued: queued,
-            finished: finished,
+            active: active, queued: queued, finished: finished,
             primaryCompletedID: primaryCompletedID,
             hasUnsuccessfulItemsToClean: viewModel.hasUnsuccessfulItemsToClean
         )
-        let rowTransition = AppMotion.transition(
-            .appBlurScale(radius: 4, scale: 0.975, yOffset: 6),
-            reduceMotion: reduceMotion
-        )
-        let sectionTransition = AppMotion.transition(
-            .appBlurScale(radius: 4, scale: 0.99),
-            reduceMotion: reduceMotion
-        )
+        let rowTransition = AppMotion.transition(.opacity, reduceMotion: reduceMotion)
 
         VStack(alignment: .leading, spacing: AppSpacing.xl) {
-            if !active.isEmpty {
+            if !processing.isEmpty {
                 VStack(alignment: .leading, spacing: AppSpacing.sm) {
-                    Text(active.count > 1 ? "進行中 · \(active.count)" : "進行中")
-                        .font(AppTypography.sectionTitle)
-                        .contentTransition(reduceMotion ? .identity : .numericText())
-                        .animation(
-                            AppMotion.resolved(AppMotion.snappy, reduceMotion: reduceMotion),
-                            value: active.count
+                    sectionTitle("目前工作")
+                    ForEach(processing) { job in
+                        JobRowView(
+                            job: job, viewModel: viewModel,
+                            isLogExpanded: expansionBinding(in: $logExpansion, for: job.id),
+                            onQuickLook: { previewURL = $0 }
                         )
-
-                    VStack(spacing: AppSpacing.sm) {
-                        ForEach(active) { job in
-                            JobRowView(
-                                job: job,
-                                viewModel: viewModel,
-                                isLogExpanded: expansionBinding(in: $logExpansion, for: job.id),
-                                onQuickLook: { previewURL = $0 }
-                            )
-                            .matchedGeometryEffect(id: job.id, in: jobCardNamespace)
-                            .transition(rowTransition)
-                        }
+                        .matchedGeometryEffect(id: job.id, in: jobCardNamespace)
+                        .transition(rowTransition)
                     }
                 }
-                .transition(sectionTransition)
+            }
+
+            if !attention.isEmpty {
+                VStack(alignment: .leading, spacing: AppSpacing.sm) {
+                    sectionTitle(attention.count > 1 ? "需處理 · \(attention.count)" : "需處理")
+                    ForEach(attention) { job in
+                        JobRowView(
+                            job: job, viewModel: viewModel,
+                            isLogExpanded: expansionBinding(in: $logExpansion, for: job.id),
+                            isPrimaryAttention: attention.first?.id == job.id
+                                && viewModel.workspacePresentation.primaryAction(hasAvailableCompletedOutput: preferredOutputID != nil) == .resolveAttention,
+                            onQuickLook: { previewURL = $0 }
+                        )
+                        .matchedGeometryEffect(id: job.id, in: jobCardNamespace)
+                        .transition(rowTransition)
+                    }
+                }
             }
 
             if !queued.isEmpty {
                 VStack(alignment: .leading, spacing: AppSpacing.sm) {
-                    Text("等待中 · \(queued.count)")
-                        .font(AppTypography.sectionTitle)
-                        .contentTransition(reduceMotion ? .identity : .numericText())
-                        .animation(
-                            AppMotion.resolved(AppMotion.snappy, reduceMotion: reduceMotion),
-                            value: queued.count
-                        )
-
-                    VStack(spacing: AppSpacing.sm) {
-                        ForEach(queued) { job in
+                    sectionTitle("等待中 · \(queued.count)")
+                    VStack(spacing: 0) {
+                        ForEach(Array(queued.enumerated()), id: \.element.id) { index, job in
                             JobRowView(
-                                job: job,
-                                viewModel: viewModel,
+                                job: job, viewModel: viewModel,
                                 isLogExpanded: expansionBinding(in: $logExpansion, for: job.id),
+                                queuePosition: index + 1,
                                 onQuickLook: { previewURL = $0 }
                             )
                             .matchedGeometryEffect(id: job.id, in: jobCardNamespace)
@@ -136,139 +159,80 @@ struct JobListView: View {
                         }
                     }
                 }
-                .transition(sectionTransition)
             }
 
             if !finished.isEmpty {
                 let primarySlice = Array(finished.prefix(Self.visibleFinishedLimit))
                 let olderSlice = Array(finished.dropFirst(Self.visibleFinishedLimit))
-
                 VStack(alignment: .leading, spacing: AppSpacing.sm) {
-                    HStack(alignment: .center, spacing: AppSpacing.md) {
-                        Text("已結束 · \(finished.count)")
-                            .font(AppTypography.sectionTitle)
-                            .contentTransition(reduceMotion ? .identity : .numericText())
-                            .animation(
-                                AppMotion.resolved(AppMotion.snappy, reduceMotion: reduceMotion),
-                                value: finished.count
-                            )
-
+                    HStack(spacing: AppSpacing.md) {
+                        sectionTitle("最近紀錄 · \(finished.count)")
                         Spacer()
-
-                        if viewModel.hasUnsuccessfulItemsToClean || viewModel.hasFinishedJobs {
-                            Menu {
-                                if viewModel.hasUnsuccessfulItemsToClean {
-                                    Button {
-                                        viewModel.requestUnsuccessfulCleanup()
-                                    } label: {
-                                        Label(unsuccessfulCleanupButtonTitle + "…", systemImage: "xmark.bin")
-                                    }
-                                    .disabled(viewModel.isUnsuccessfulCleanupRunning)
-                                }
-                                if viewModel.hasUnsuccessfulItemsToClean && viewModel.hasFinishedJobs {
-                                    Divider()
-                                }
-                                if viewModel.hasFinishedJobs {
-                                    Button(role: .destructive) {
-                                        isClearFinishedJobsPresented = true
-                                    } label: {
-                                        Label("刪除全部已結束…", systemImage: "trash")
-                                    }
-                                }
-                            } label: {
-                                Text(organizeMenuTitle)
-                                    .contentTransition(reduceMotion ? .identity : .numericText())
-                                    .animation(
-                                        AppMotion.resolved(AppMotion.snappy, reduceMotion: reduceMotion),
-                                        value: organizeMenuTitle
-                                    )
-                            }
-                            // Deliberately retain accent tint on borderlessButton so the section action stands out (deviation from UI-06).
-                            .menuStyle(.borderlessButton)
-                            .fixedSize()
-                            .font(.callout)
-                            .help("清除未成功項目與殘留暫存，或從列表移除全部已結束紀錄（不刪檔案）")
-                            .accessibilityLabel("整理已結束紀錄")
-                        }
+                        organizeMenu
                     }
 
-                    VStack(spacing: AppSpacing.sm) {
-                        ForEach(primarySlice) { item in
-                            finishedRow(for: item, primaryCompletedID: primaryCompletedID)
-                                .matchedGeometryEffect(id: item.id, in: jobCardNamespace)
-                                .transition(rowTransition)
+                    if let preferredOutputID,
+                       !isOlderHistoryExpanded,
+                       let olderResult = olderSlice.first(where: { $0.id == preferredOutputID }) {
+                        olderOutputShortcut(olderResult)
+                    }
+
+                    ForEach(Self.dateSections(primarySlice)) { section in
+                        historyDateHeading(section.bucket.title)
+                        VStack(spacing: 0) {
+                            ForEach(section.items) { item in
+                                finishedRow(for: item, primaryCompletedID: primaryCompletedID)
+                                    .matchedGeometryEffect(id: item.id, in: jobCardNamespace)
+                                    .transition(rowTransition)
+                            }
                         }
                     }
 
                     if !olderSlice.isEmpty {
-                        VStack(alignment: .leading, spacing: 0) {
-                            Button {
-                                AppMotion.perform(AppMotion.layout, reduceMotion: reduceMotion) {
-                                    isOlderHistoryExpanded.toggle()
-                                }
-                            } label: {
-                                HStack(spacing: AppSpacing.xs) {
-                                    Image(systemName: "chevron.right")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(.secondary)
-                                        .rotationEffect(.degrees(isOlderHistoryExpanded ? 90 : 0))
-                                    Text("較早紀錄（\(olderSlice.count)）")
-                                        .font(.subheadline.weight(.medium))
-                                        .foregroundStyle(.secondary)
-                                        .contentTransition(reduceMotion ? .identity : .numericText())
-                                        .animation(
-                                            AppMotion.resolved(AppMotion.snappy, reduceMotion: reduceMotion),
-                                            value: olderSlice.count
-                                        )
-                                }
-                                .padding(.vertical, 2)
-                                .contentShape(Rectangle())
+                        Button {
+                            AppMotion.perform(AppMotion.layout, reduceMotion: reduceMotion) {
+                                isOlderHistoryExpanded.toggle()
                             }
-                            .buttonStyle(.plain)
-                            .help(isOlderHistoryExpanded ? "收合較早的已結束紀錄" : "展開查看較早的已結束紀錄")
-                            .accessibilityLabel(
-                                isOlderHistoryExpanded
-                                    ? "收合較早紀錄，共 \(olderSlice.count) 筆"
-                                    : "展開較早紀錄，共 \(olderSlice.count) 筆"
+                        } label: {
+                            Label(
+                                isOlderHistoryExpanded ? "收合較早紀錄（\(olderSlice.count)）" : "顯示較早紀錄（\(olderSlice.count)）",
+                                systemImage: isOlderHistoryExpanded ? "chevron.down" : "chevron.right"
                             )
-                            .accessibilityValue(isOlderHistoryExpanded ? "已展開" : "已收合")
-
-                            VStack(alignment: .leading, spacing: 0) {
-                                if isOlderHistoryExpanded {
-                                    LazyVStack(spacing: AppSpacing.sm) {
-                                        ForEach(olderSlice) { item in
-                                            finishedRow(for: item, primaryCompletedID: primaryCompletedID)
-                                        }
+                            .font(.subheadline.weight(.medium))
+                            .frame(minHeight: 28)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.secondary)
+                        .accessibilityValue(isOlderHistoryExpanded ? "已展開" : "已收合")
+                        if isOlderHistoryExpanded {
+                            LazyVStack(alignment: .leading, spacing: 0) {
+                                ForEach(Self.dateSections(olderSlice)) { section in
+                                    historyDateHeading(section.bucket.title)
+                                    ForEach(section.items) { item in
+                                        finishedRow(for: item, primaryCompletedID: primaryCompletedID)
                                     }
-                                    .padding(.top, AppSpacing.sm)
-                                    .padding(.horizontal, 6)
-                                    .padding(.bottom, 6)
-                                    .transition(
-                                        AppMotion.transition(
-                                            .appBlurScale(radius: 4, scale: 0.99, yOffset: -6),
-                                            reduceMotion: reduceMotion
-                                        )
-                                    )
                                 }
                             }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .clipped()
-                            .padding(.horizontal, -6)
-                            .padding(.bottom, isOlderHistoryExpanded ? -6 : 0)
+                            .transition(rowTransition)
                         }
-                        .padding(.top, AppSpacing.xs)
                     }
                 }
-                .transition(sectionTransition)
             } else if viewModel.hasUnsuccessfulItemsToClean {
                 residualCleanupBanner
-                    .transition(sectionTransition)
             }
         }
         .animation(AppMotion.resolved(AppMotion.layout, reduceMotion: reduceMotion), value: structureSignature)
         .transcriptQuickLookPreview($previewURL)
         .onAppear {
             previousActiveJobID = viewModel.activeJobID
+            refreshPreferredOutput(outputCandidates)
+        }
+        .onChange(of: outputCandidates) { _, candidates in
+            refreshPreferredOutput(candidates)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshPreferredOutput(outputCandidates)
         }
         .onChange(of: viewModel.activeJobID) { oldID, newID in
             previousActiveJobID = newID
@@ -284,18 +248,129 @@ struct JobListView: View {
         }
         .onDisappear {
             highlightClearTask?.cancel()
+            outputLookupTask?.cancel()
         }
         .confirmationDialog(
             "刪除全部已結束的工作？",
             isPresented: $isClearFinishedJobsPresented,
             titleVisibility: .visible
         ) {
-            Button("刪除全部已結束", role: .destructive) {
-                viewModel.removeAllFinishedJobs()
-            }
+            Button("刪除全部已結束", role: .destructive) { viewModel.removeAllFinishedJobs() }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("會從佇列與最近工作移除所有失敗、取消、中斷與已完成的項目。不會刪除原始錄音或已輸出的文字檔。進行中與排隊中的工作會保留。")
+            Text(viewModel.finishedCleanupPreview.message)
+        }
+    }
+
+    private func sectionTitle(_ title: String) -> some View {
+        Text(title).font(AppTypography.sectionTitle)
+    }
+
+    private func historyDateHeading(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(.secondary)
+            .padding(.leading, AppSpacing.md)
+            .padding(.top, AppSpacing.sm)
+            .padding(.bottom, 4)
+    }
+
+    private struct DateSection: Identifiable {
+        let bucket: HistoryDateBucket
+        var items: [FinishedJobItem]
+        var id: Date? { bucket.id }
+    }
+
+    private static func dateSections(_ items: [FinishedJobItem]) -> [DateSection] {
+        var sections: [DateSection] = []
+        let now = Date()
+        let calendar = Calendar.current
+        for item in items {
+            let bucket = HistoryDateBucket.resolve(item.recordedDate, now: now, calendar: calendar)
+            if sections.last?.bucket.id == bucket.id, !sections.isEmpty {
+                sections[sections.count - 1].items.append(item)
+            } else {
+                sections.append(DateSection(bucket: bucket, items: [item]))
+            }
+        }
+        return sections
+    }
+
+    private var organizeMenu: some View {
+        Menu {
+            if viewModel.hasUnsuccessfulItemsToClean {
+                Button { viewModel.requestUnsuccessfulCleanup() } label: {
+                    Label(unsuccessfulCleanupButtonTitle + "…", systemImage: "xmark.bin")
+                }
+                .disabled(viewModel.isUnsuccessfulCleanupRunning)
+            }
+            if viewModel.hasUnsuccessfulItemsToClean && viewModel.hasFinishedJobs { Divider() }
+            if viewModel.hasFinishedJobs {
+                Button(role: .destructive) { isClearFinishedJobsPresented = true } label: {
+                    Label("刪除全部已結束…", systemImage: "trash")
+                }
+            }
+        } label: {
+            Text(organizeMenuTitle)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .font(.callout)
+        .help("清除未成功項目與殘留暫存，或只移除已結束紀錄；確認前會列出暫停工作影響")
+        .accessibilityLabel("整理工作紀錄")
+    }
+
+    private func olderOutputShortcut(_ item: FinishedJobItem) -> some View {
+        HStack(spacing: AppSpacing.sm) {
+            Image(systemName: "doc.text").foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("較早紀錄中的可用文字稿").font(.system(size: 12)).foregroundStyle(.secondary)
+                Text(item.presentation.title)
+                    .font(.subheadline).lineLimit(1).truncationMode(.middle)
+                    .help(item.presentation.title)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Button("打開文字檔") { openOutput(item) }
+                .modifier(AttentionActionStyle(isProminent: viewModel.workspacePresentation.allowsProminentCompletedOutput))
+                .controlSize(.small)
+            Button("顯示紀錄") { isOlderHistoryExpanded = true }
+                .buttonStyle(.borderless)
+                .controlSize(.small)
+        }
+        .padding(.horizontal, AppSpacing.md)
+        .padding(.vertical, 8)
+    }
+
+    private func openOutput(_ item: FinishedJobItem) {
+        switch item {
+        case let .live(job): viewModel.openOutput(for: job)
+        case let .archived(summary): viewModel.openOutput(for: summary)
+        }
+    }
+
+    private func refreshPreferredOutput(_ candidates: [HistoryOutputCandidate]) {
+        outputLookupTask?.cancel()
+        if let preferredOutputID, !candidates.contains(where: { $0.id == preferredOutputID }) {
+            reportPreferredOutput(nil)
+        }
+        outputLookupTask = Task { @MainActor in
+            let result = await HistoryOutputResolver.resolve(candidates)
+            guard !Task.isCancelled else { return }
+            AppMotion.performWithoutAnimation {
+                for (id, available) in result.checked {
+                    if available { missingOutputIDs.remove(id) } else { missingOutputIDs.insert(id) }
+                }
+                reportPreferredOutput(result.availableID)
+            }
+        }
+    }
+
+    private func reportPreferredOutput(_ id: UUID?) {
+        preferredOutputID = id
+        if !hasReportedOutput || lastReportedOutputID != id {
+            hasReportedOutput = true
+            lastReportedOutputID = id
+            onAvailableCompletedOutputChanged(id)
         }
     }
 
@@ -342,6 +417,13 @@ struct JobListView: View {
         } else if !missingOutputIDs.contains(id) {
             missingOutputIDs.insert(id)
         }
+        if !isAvailable && preferredOutputID == id {
+            reportPreferredOutput(nil)
+            let candidates = Self.finishedItems(for: viewModel, orderCache: historyOrderCache)
+                .filter(\.isSeamlessCompleted)
+                .map { HistoryOutputCandidate(id: $0.id, path: $0.outputPath) }
+            refreshPreferredOutput(candidates)
+        }
     }
 
     private func pruneMissingOutputIDs() {
@@ -380,6 +462,7 @@ struct JobListView: View {
     ) -> ListStructureSignature {
         ListStructureSignature(
             activeIDs: active.map(\.id),
+            attentionIDs: active.filter(\.isCloudRecoveryPaused).map(\.id),
             queuedIDs: queued.map(\.id),
             primaryFinishedIDs: finished.prefix(visibleFinishedLimit).map(\.id),
             olderFinishedCount: max(0, finished.count - visibleFinishedLimit),
@@ -404,7 +487,10 @@ struct JobListView: View {
         return viewModel.jobs.filter { !isActiveSectionJob($0, activeJobID: activeID) && $0.stage == .queued }
     }
 
-    private static func finishedItems(for viewModel: AppViewModel) -> [FinishedJobItem] {
+    private static func finishedItems(
+        for viewModel: AppViewModel,
+        orderCache: HistoryOrderCache? = nil
+    ) -> [FinishedJobItem] {
         let activeID = viewModel.activeJobID
         let liveIDs = Set(viewModel.jobs.map(\.id))
         let liveFinished = viewModel.jobs
@@ -414,7 +500,13 @@ struct JobListView: View {
             .filter { !liveIDs.contains($0.id) }
             .map(FinishedJobItem.archived)
 
-        return (liveFinished + archivedFinished).sorted { lhs, rhs in
+        let items = liveFinished + archivedFinished
+        if let orderCache {
+            let indexed = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
+            return orderCache.orderedIDs(for: items.map { HistoryOrderingEntry(id: $0.id, date: $0.sortDate) })
+                .compactMap { indexed[$0] }
+        }
+        return items.sorted { lhs, rhs in
             if lhs.sortDate != rhs.sortDate {
                 return lhs.sortDate > rhs.sortDate
             }

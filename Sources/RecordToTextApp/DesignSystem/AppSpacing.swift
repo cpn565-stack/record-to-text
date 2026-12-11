@@ -18,3 +18,8 @@ enum AppRadius {
     static let card: CGFloat = 12
     static let composer: CGFloat = 14
 }
+
+/// Shared minimum target for compact icon actions; the glyph can remain small.
+enum AppControlMetrics {
+    static let minimumHitTarget: CGFloat = 28
+}

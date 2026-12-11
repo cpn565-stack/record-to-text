@@ -10,18 +10,23 @@ struct JobRowView: View {
     let job: TranscriptionJob
     @ObservedObject var viewModel: AppViewModel
     @Binding var isLogExpanded: Bool
+    var queuePosition: Int? = nil
     var isPrimaryCompleted: Bool = false
+    var isPrimaryAttention: Bool = false
     var isCompletionHighlighted: Bool = false
     var onQuickLook: ((URL) -> Void)? = nil
     var onOutputAvailabilityResolved: ((UUID, Bool) -> Void)? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
+    @Environment(\.openSettings) private var openSettings
 
     @FocusState private var focusedSecondaryAction: SecondaryAction?
     @State private var isDeleteRecoveryPresented = false
     @State private var isDeleteJobPresented = false
     @State private var isPromptPresented = false
+    @State private var isDetailsExpanded = false
+    @State private var isFailureDetailsExpanded = false
     @State private var isHovered = false
     @State private var completionBounceTrigger = 0
 
@@ -29,9 +34,11 @@ struct JobRowView: View {
     @State private var fileStatus: RecentJobFileStatus = .available
     @State private var sourceIsAvailable = false
     @State private var outputIsAvailable = false
+    @State private var outputAvailabilityKnown = false
     @State private var cloudResumeIsAvailable = false
     @State private var localQwenResumeIsAvailable = false
     @State private var diskCheckTask: Task<Void, Never>?
+    @State private var previewTask: Task<Void, Never>?
 
     private var isRunningJob: Bool {
         (job.id == viewModel.activeJobID && !job.stage.isTerminal)
@@ -47,7 +54,7 @@ struct JobRowView: View {
     }
 
     private var completedActionDescriptor: CompletedRowActionDescriptor {
-        RowActionVisibility.resolveCompletedRowActions(
+        let descriptor = RowActionVisibility.resolveCompletedRowActions(
             isOutputUnavailable: isOutputUnavailable,
             isPrimaryCompleted: isPrimaryCompleted,
             outputIsAvailable: outputIsAvailable,
@@ -55,29 +62,17 @@ struct JobRowView: View {
             isFocused: focusedSecondaryAction != nil,
             assistiveAccessActive: voiceOverEnabled || NSApplication.shared.isFullKeyboardAccessEnabled
         )
-    }
-
-    private var completedExtras: [String] {
-        var extras: [String] = []
-        if let tokens = job.cloudTokenSummary, !tokens.isEmpty {
-            extras.append(tokens)
-        }
-        if let glossary = job.snapshot.glossaryName, !glossary.isEmpty {
-            extras.append("詞庫：\(glossary)")
-        }
-        return extras
+        return CompletedRowActionDescriptor(
+            showsUnavailableBadge: descriptor.showsUnavailableBadge,
+            revealsSecondaryActions: descriptor.revealsSecondaryActions,
+            usesProminentOpenButton: descriptor.usesProminentOpenButton
+                && viewModel.workspacePresentation.allowsProminentCompletedOutput,
+            isOpenButtonEnabled: descriptor.isOpenButtonEnabled
+        )
     }
 
     var body: some View {
-        rowContent
-            .padding(.horizontal, AppSpacing.md)
-            .padding(.vertical, isOutputUnavailable ? AppSpacing.sm : AppSpacing.md)
-            .appCardSurface(
-                radius: AppRadius.row,
-                fill: rowBackground,
-                borderColor: rowBorderColor,
-                borderWidth: isCompletionHighlighted ? 1.5 : 1
-            )
+        rowSurface
             .overlay(alignment: .leading) {
                 ZStack(alignment: .leading) {
                     if isRunningJob {
@@ -106,6 +101,9 @@ struct JobRowView: View {
                 value: isCompletionHighlighted
             )
             .onHover { isHovered = $0 }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                refreshCachedState()
+            }
             .contextMenu {
                 contextMenuItems
             }
@@ -143,12 +141,39 @@ struct JobRowView: View {
             }
     }
 
+    @ViewBuilder
+    private var rowSurface: some View {
+        if job.stage.isTerminal && !job.isCloudRecoveryPaused {
+            rowContent.modifier(HistoryRowSurface(
+                isHighlighted: isCompletionHighlighted,
+                isHovered: isHovered || focusedSecondaryAction != nil
+            ))
+        } else if job.stage == .queued {
+            rowContent.modifier(HistoryRowSurface(isHighlighted: false, isHovered: isHovered))
+        } else if job.isCloudRecoveryPaused && !isPrimaryAttention {
+            rowContent.modifier(HistoryRowSurface(isHighlighted: false, isHovered: isHovered))
+        } else {
+            rowContent
+                .padding(.horizontal, AppSpacing.md)
+                .padding(.vertical, AppSpacing.md)
+                .appCardSurface(
+                    radius: AppRadius.card,
+                    fill: rowBackground,
+                    borderColor: rowBorderColor,
+                    borderWidth: isCompletionHighlighted ? 1.5 : 1
+                )
+        }
+    }
+
     private var rowBackground: Color {
         if isCompletionHighlighted {
             return AppColors.success.opacity(0.08)
         }
         if isRunningJob {
             return AppColors.accent.opacity(AppColors.activeRowTintOpacity)
+        }
+        if job.isCloudRecoveryPaused {
+            return AppColors.warning.opacity(AppColors.activeRowTintOpacity)
         }
         return AppColors.cardBackground
     }
@@ -169,18 +194,23 @@ struct JobRowView: View {
             }
 
             if job.stage == .completed {
-                if !isOutputUnavailable {
-                    completedOutputLine
-                    completedWarningsCallout
-                }
+                completedWarningsCallout
             } else if job.stage.isTerminal || job.isCloudRecoveryPaused {
                 terminalFailureOrRecoveryCallout
+            }
+
+            if isDetailsExpanded {
+                HistoryRowDetails(presentation: HistoryRowPresentation(job: job))
+                    .transition(AppMotion.transition(.opacity, reduceMotion: reduceMotion))
             }
 
             logAndDiagnosticsSection
         }
         .onAppear(perform: refreshCachedState)
-        .onDisappear { diskCheckTask?.cancel() }
+        .onDisappear {
+            diskCheckTask?.cancel()
+            previewTask?.cancel()
+        }
         .onChange(of: job.stage) { oldStage, newStage in
             if oldStage != .completed,
                newStage == .completed,
@@ -211,17 +241,38 @@ struct JobRowView: View {
 
     // MARK: - Header & Metadata
 
+    @ViewBuilder
     private var headerRow: some View {
+        if job.stage.isTerminal && !job.isCloudRecoveryPaused {
+            let presentation = HistoryRowPresentation(job: job)
+            HistoryRowHeader(
+                presentation: presentation,
+                statusText: isOutputUnavailable ? "文字檔已移除或搬移"
+                    : (job.stage == .completed && !outputAvailabilityKnown ? "確認文字檔中…"
+                        : fileStatus == .sourceMissing ? presentation.status + " · 原始錄音已移除" : presentation.status),
+                statusColor: statusColor,
+                isUnavailable: isOutputUnavailable,
+                icon: { statusIconView },
+                actions: { HStack(spacing: AppSpacing.sm) { actionButtons } }
+            )
+        } else {
+            taskHeaderRow
+        }
+    }
+
+    private var taskHeaderRow: some View {
         HStack(alignment: isOutputUnavailable ? .center : .top, spacing: AppSpacing.md) {
             statusIconView
                 .frame(width: 22, height: 22)
 
             VStack(alignment: .leading, spacing: 4) {
                 Text(job.displayName)
-                    .font(AppTypography.rowTitle)
+                    .font(isRunningJob || job.isCloudRecoveryPaused ? AppTypography.activeJobTitle : AppTypography.rowTitle)
                     .foregroundStyle(isOutputUnavailable ? .secondary : .primary)
-                    .lineLimit(1)
+                    .lineLimit(isRunningJob || job.isCloudRecoveryPaused ? 2 : 1)
                     .truncationMode(.middle)
+                    .layoutPriority(1)
+                    .help(job.displayName)
 
                 metadataLine
             }
@@ -253,71 +304,34 @@ struct JobRowView: View {
         }
     }
 
-    @ViewBuilder
     private var metadataLine: some View {
         let backendAndModel = JobModelDisplayHelper.displayBackendAndModel(for: job)
-        let fallbackHelp = JobModelDisplayHelper.fallbackTooltip(for: job)
-
-        if job.stage == .queued {
-            Text(queuedMetadataString(backendAndModel: backendAndModel))
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .truncationMode(.tail)
+        let text: String
+        if job.id == viewModel.activeJobID && viewModel.workspacePresentation.isCancelling {
+            text = "正在取消…已保留的內容不會受影響"
+        } else if job.stage == .queued {
+            text = queuedMetadataString(backendAndModel: backendAndModel)
         } else if isRunningJob {
-            Text(runningMetadataString(backendAndModel: backendAndModel))
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .help(fallbackHelp ?? "")
-        } else if isOutputUnavailable {
-            HStack(spacing: 0) {
-                StatusBadge(
-                    text: fileStatus == .outputMissing ? "文字檔已移除" : "檔案已移除",
-                    color: AppColors.neutral
-                )
-                Text(" " + unavailableMetadataSummary(backendAndModel: backendAndModel))
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            }
-            .help(fallbackHelp ?? "")
-        } else if job.stage == .completed {
-            HStack(spacing: 0) {
-                Text(job.statusWithCompletionTime())
-                    .foregroundStyle(statusColor)
-                    .fontWeight(.medium)
-                Text(completedTrailingMetadata(backendAndModel: backendAndModel))
-                    .foregroundStyle(.secondary)
-            }
-            .font(.caption)
-            .lineLimit(1)
-            .truncationMode(.tail)
-            .help(fallbackHelp ?? "")
+            text = runningMetadataString(backendAndModel: backendAndModel)
         } else {
-            HStack(spacing: 0) {
-                Text(terminalStatusLabel)
-                    .foregroundStyle(statusColor)
-                    .fontWeight(.medium)
-                Text(nonCompletedTrailingMetadata(backendAndModel: backendAndModel))
-                    .foregroundStyle(.secondary)
-            }
-            .font(.caption)
-            .lineLimit(1)
-            .truncationMode(.tail)
-            .help(fallbackHelp ?? "")
+            text = terminalStatusLabel + " · " + backendAndModel
         }
+        return Text(text)
+            .font(.system(size: 12))
+            .foregroundStyle(.secondary)
+            .lineLimit(2)
+            .fixedSize(horizontal: false, vertical: true)
+            .help(JobModelDisplayHelper.fallbackTooltip(for: job) ?? text)
     }
 
     private func queuedMetadataString(backendAndModel: String) -> String {
-        var parts = ["等待中", backendAndModel]
-        if let thinking = JobModelDisplayHelper.thinkingBadgeText(for: job.snapshot) {
+        let followsSelection = job.canUpdateQueuedEngine(activeJobID: viewModel.activeJobID)
+            && QueuedEngineConfiguration(job.snapshot)
+                == QueuedEngineConfiguration(job.snapshot.withEngineSettings(viewModel.settings))
+        let position = queuePosition.map { "第 \($0) 筆等待" } ?? "等待中"
+        var parts = followsSelection ? [position, "使用目前選擇"] : [position, "保留原設定", backendAndModel]
+        if !followsSelection, let thinking = JobModelDisplayHelper.thinkingBadgeText(for: job.snapshot) {
             parts.append(thinking)
-        }
-        if let glossary = job.snapshot.glossaryName, !glossary.isEmpty {
-            parts.append("詞庫：\(glossary)")
         }
         if job.resumeFromRecoveryDirectory != nil {
             parts.append("檢查點續跑")
@@ -339,38 +353,6 @@ struct JobRowView: View {
         return parts.joined(separator: " · ")
     }
 
-    private func unavailableMetadataSummary(backendAndModel: String) -> String {
-        guard !backendAndModel.isEmpty else {
-            return job.statusWithCompletionTime()
-        }
-        return "\(job.statusWithCompletionTime()) · \(backendAndModel)"
-    }
-
-    private func completedTrailingMetadata(backendAndModel: String) -> String {
-        var parts: [String] = []
-        if let duration = JobModelDisplayHelper.formattedDuration(
-            startedAt: job.startedAt,
-            completedAt: job.completedAt
-        ) {
-            parts.append("耗時 \(duration)")
-        }
-        if !backendAndModel.isEmpty {
-            parts.append(backendAndModel)
-        }
-        return parts.isEmpty ? "" : " · " + parts.joined(separator: " · ")
-    }
-
-    private func nonCompletedTrailingMetadata(backendAndModel: String) -> String {
-        var parts = [backendAndModel]
-        if let tokens = job.cloudTokenSummary {
-            parts.append(tokens)
-        }
-        if let glossary = job.snapshot.glossaryName, !glossary.isEmpty {
-            parts.append("詞庫：\(glossary)")
-        }
-        return " · " + parts.joined(separator: " · ")
-    }
-
     private var terminalStatusLabel: String {
         if job.serviceRecovery?.state == .paused {
             return "Google 忙碌，已暫停"
@@ -384,55 +366,6 @@ struct JobRowView: View {
     // MARK: - Completed Output & Warning Callouts
 
     @ViewBuilder
-    private var completedOutputLine: some View {
-        if let outputPath = job.outputPath {
-            let outputName = URL(fileURLWithPath: outputPath).lastPathComponent
-            let extras = completedExtras
-            HStack(spacing: AppSpacing.xs) {
-                Image(systemName: "doc.text")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-                HStack(spacing: 0) {
-                    if outputIsAvailable {
-                        Button {
-                            viewModel.openOutput(for: job)
-                        } label: {
-                            Text("輸出：\(outputName)")
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        }
-                        .buttonStyle(.plain)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .layoutPriority(1)
-                        .help(outputPath)
-                    } else {
-                        Text("輸出：\(outputName)")
-                            .font(.caption)
-                            .foregroundStyle(.tertiary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .layoutPriority(1)
-                    }
-
-                    if !extras.isEmpty {
-                        Text(" · " + extras.joined(separator: " · "))
-                            .font(.caption)
-                            .foregroundStyle(.tertiary)
-                            .lineLimit(1)
-                            .help(extras.joined(separator: " · "))
-                    }
-                }
-
-                if fileStatus == .sourceMissing {
-                    StatusBadge(text: "原始錄音已移除", color: AppColors.neutral)
-                }
-            }
-            .padding(.leading, 34)
-        }
-    }
-
-    @ViewBuilder
     private var completedWarningsCallout: some View {
         let gapMessage = job.failure?.userMessage
         let timestampNotice = job.cloudDiagnostics?.timestampNotice
@@ -443,13 +376,13 @@ struct JobRowView: View {
                 VStack(alignment: .leading, spacing: AppSpacing.xs) {
                     if let gapMessage {
                         Text(gapMessage)
-                            .font(.caption)
-                            .foregroundStyle(AppColors.warning)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.primary)
                     }
                     if let timestampNotice {
                         Text(timestampNotice)
-                            .font(.caption)
-                            .foregroundStyle(AppColors.warning)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.primary)
                     }
                 }
             }
@@ -468,21 +401,58 @@ struct JobRowView: View {
             InlineCallout(color: calloutColor) {
                 VStack(alignment: .leading, spacing: AppSpacing.xs) {
                     if let failure = job.failure {
-                        Text(failure.userMessage)
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(job.stage == .failed ? AppColors.danger : .primary)
+                        let presentation = JobFailurePresentation.resolve(failure: failure, backend: job.snapshot.backendType)
+                        Text(presentation.title)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.primary)
+                        if let guidance = presentation.guidance {
+                            Text(guidance)
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                        }
+                        if let action = presentation.action {
+                            if action == .environmentCheck && viewModel.settings.backendType == job.snapshot.backendType {
+                                Button("環境檢查…") {
+                                    viewModel.refreshEnvironment()
+                                    viewModel.isEnvironmentPresented = true
+                                }
+                                    .buttonStyle(.link)
+                                    .font(.system(size: 12))
+                            } else {
+                                Button("開啟設定…") { openSettings() }
+                                    .buttonStyle(.link)
+                                    .font(.system(size: 12))
+                            }
+                        }
+                        if presentation.title != failure.userMessage || failure.cloudDiagnostic != nil {
+                            DisclosureGroup("原始錯誤說明", isExpanded: $isFailureDetailsExpanded) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(failure.userMessage)
+                                    if let diagnostic = failure.cloudDiagnostic {
+                                        Text(diagnostic.debugSummary).font(.system(size: 12, design: .monospaced))
+                                    }
+                                }
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                        }
                     }
                     if hasResultUnknown {
                         Text("先前請求結果未知，重送未完成片段可能再次計費。")
-                            .font(.caption2)
+                            .font(.system(size: 12))
                             .foregroundStyle(.secondary)
                     }
                     if job.failure?.partialTranscriptPath != nil {
+                        Text("轉錄未完成，已保留部分內容。")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
                         Button("打開未完成稿") {
                             viewModel.openPartialTranscript(for: job)
                         }
                         .buttonStyle(.link)
-                        .font(.caption)
+                        .font(.system(size: 12))
                     }
                 }
             }
@@ -600,25 +570,26 @@ struct JobRowView: View {
             } label: {
                 Image(systemName: "stop.fill")
                     .foregroundStyle(AppColors.danger)
+                    .frame(minWidth: AppControlMetrics.minimumHitTarget, minHeight: AppControlMetrics.minimumHitTarget)
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
+            .disabled(viewModel.workspacePresentation.isCancelling)
             .help("取消目前工作（⌘.）")
             .accessibilityLabel("取消目前工作")
         } else if job.stage == .queued {
-            if job.sourceSlice == nil {
-                RowOverflowMenu(help: "更多佇列操作") {
+            RowOverflowMenu(help: "更多佇列操作") {
+                if job.sourceSlice == nil {
                     Button {
                         viewModel.splitQueuedAudioFileInHalf(job.id, autoStart: false)
                     } label: {
                         Label("切成前後兩段（保留待轉）", systemImage: "scissors")
                     }
                     .disabled(viewModel.splittingJobIDs.contains(job.id))
-                    Button {
-                        isPromptPresented = true
-                    } label: {
-                        Label("檢視轉錄提示", systemImage: "doc.text.magnifyingglass")
-                    }
+                }
+                detailsMenuItem
+                Button { isPromptPresented = true } label: {
+                    Label("檢視轉錄提示", systemImage: "doc.text.magnifyingglass")
                 }
             }
 
@@ -626,6 +597,8 @@ struct JobRowView: View {
                 viewModel.removeQueuedJob(job.id)
             } label: {
                 Image(systemName: "xmark")
+                    .frame(minWidth: AppControlMetrics.minimumHitTarget, minHeight: AppControlMetrics.minimumHitTarget)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
             .foregroundStyle(.secondary)
@@ -639,22 +612,27 @@ struct JobRowView: View {
                 HStack(spacing: AppSpacing.sm) {
                     TranscriptQuickLookButton(
                         outputPath: job.outputPath,
-                        isOutputAvailable: descriptor.isOpenButtonEnabled
+                        isOutputAvailable: descriptor.isOpenButtonEnabled,
+                        isAvailabilityKnown: outputAvailabilityKnown
                     ) { url in
-                        onQuickLook?(url)
+                        requestQuickLook(url)
                     }
                     .focused($focusedSecondaryAction, equals: .quickLook)
 
                     if descriptor.usesProminentOpenButton {
-                        Button("打開文字檔") {
+                        Button {
                             viewModel.openOutput(for: job)
+                        } label: {
+                            Text("打開文字檔").frame(minHeight: AppControlMetrics.minimumHitTarget)
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                         .focused($focusedSecondaryAction, equals: .openText)
                     } else {
-                        Button("打開文字檔") {
+                        Button {
                             viewModel.openOutput(for: job)
+                        } label: {
+                            Text("打開文字檔").frame(minHeight: AppControlMetrics.minimumHitTarget)
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
@@ -667,15 +645,14 @@ struct JobRowView: View {
                 .allowsHitTesting(revealed)
                 .animation(AppMotion.resolved(AppMotion.snappy, reduceMotion: reduceMotion), value: revealed)
 
-                if job.hasPendingGapRecovery && job.snapshot.backendType != .localQwen {
-                    let resendStatus = viewModel.cloudResendStatus(job.id)
-                    Button(resendStatus ?? (cloudResumeIsAvailable ? "重送未完成片段" : "重新送出")) {
-                        viewModel.resendCloudJob(job.id)
-                    }
+            }
+
+            // Gap recovery depends on the preserved checkpoint/source, not on
+            // whether a previously generated TXT still exists.
+            if job.hasPendingGapRecovery && job.snapshot.backendType != .localQwen {
+                gapRecoveryButton
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(resendStatus != nil)
-                }
             }
 
             completedOverflowMenu
@@ -685,6 +662,7 @@ struct JobRowView: View {
                 )
         } else if job.stage == .failed || job.stage == .cancelled || job.stage == .interrupted {
             terminalPrimaryRetryButton
+                .modifier(AttentionActionStyle(isProminent: isPrimaryAttention && !viewModel.hasActiveJob))
 
             if job.isCloudRecoveryPaused {
                 Button("取消工作") {
@@ -710,7 +688,6 @@ struct JobRowView: View {
                     systemImage: "arrow.clockwise"
                 )
             }
-            .buttonStyle(.bordered)
             .controlSize(.small)
             .disabled(resendStatus != nil)
         } else if localQwenResumeIsAvailable {
@@ -720,7 +697,6 @@ struct JobRowView: View {
             } label: {
                 Label(resumeStatus ?? "從檢查點續跑", systemImage: "arrow.clockwise")
             }
-            .buttonStyle(.bordered)
             .controlSize(.small)
             .disabled(resumeStatus != nil || viewModel.isRecoveryDirectoryInUse(for: job))
         } else {
@@ -729,62 +705,92 @@ struct JobRowView: View {
             } label: {
                 Label("重試", systemImage: "arrow.clockwise")
             }
-            .buttonStyle(.bordered)
             .controlSize(.small)
         }
     }
 
     private var completedOverflowMenu: some View {
         RowOverflowMenu {
-            if outputIsAvailable {
-                Button {
-                    viewModel.revealOutput(for: job)
-                } label: {
-                    Label("在 Finder 顯示", systemImage: "folder")
-                }
-            }
+            completedMenuItems
+        }
+    }
 
-            if hasLogsOrDiagnostics {
-                Button {
-                    toggleLogExpansion()
-                } label: {
-                    Label(
-                        isLogExpanded ? "收合日誌／診斷" : "展開日誌／診斷",
-                        systemImage: "text.alignleft"
-                    )
-                }
+    private var gapRecoveryButton: some View {
+        let resendStatus = viewModel.cloudResendStatus(job.id)
+        return Button(resendStatus ?? (cloudResumeIsAvailable ? "重送未完成片段" : "重新送出")) {
+            viewModel.resendCloudJob(job.id)
+        }
+        .disabled(resendStatus != nil)
+    }
 
-                Button {
-                    JobDebugClipboard.copy(job)
-                } label: {
-                    Label("複製除錯資訊", systemImage: "doc.on.doc")
-                }
+    @ViewBuilder
+    private var completedMenuItems: some View {
+        TranscriptOutputMenuItems(
+            isAvailable: outputIsAvailable,
+            onQuickLook: { if let path = job.outputPath { requestQuickLook(URL(fileURLWithPath: path)) } },
+            onOpen: { viewModel.openOutput(for: job) },
+            onReveal: { viewModel.revealOutput(for: job) }
+        )
+
+        if job.hasPendingGapRecovery && job.snapshot.backendType != .localQwen {
+            gapRecoveryButton
+            terminalRetryMenuItems(includeHeaderPrimary: true)
+        }
+
+        detailsMenuItem
+
+        if hasLogsOrDiagnostics {
+            Button {
+                toggleLogExpansion()
+            } label: {
+                Label(
+                    isLogExpanded ? "收合日誌／診斷" : "展開日誌／診斷",
+                    systemImage: "text.alignleft"
+                )
             }
 
             Button {
-                isPromptPresented = true
+                JobDebugClipboard.copy(job)
             } label: {
-                Label("檢視轉錄提示", systemImage: "doc.text.magnifyingglass")
-            }
-
-            if sourceIsAvailable {
-                Button {
-                    viewModel.retryJob(job.id, usingCurrentSettings: true)
-                } label: {
-                    Label("用目前設定建立新工作", systemImage: "plus.circle")
-                }
-            }
-
-            recoveryMenuSection
-
-            Divider()
-
-            Button(role: .destructive) {
-                isDeleteJobPresented = true
-            } label: {
-                Label("從列表刪除", systemImage: "trash")
+                Label("複製除錯資訊", systemImage: "doc.on.doc")
             }
         }
+
+        Button {
+            isPromptPresented = true
+        } label: {
+            Label("檢視轉錄提示", systemImage: "doc.text.magnifyingglass")
+        }
+
+        if sourceIsAvailable {
+            Button {
+                viewModel.retryJob(job.id, usingCurrentSettings: true)
+            } label: {
+                Label("用目前設定建立新工作", systemImage: "plus.circle")
+            }
+        }
+
+        recoveryMenuSection
+
+        Divider()
+
+        Button(role: .destructive) {
+            isDeleteJobPresented = true
+        } label: {
+            Label("從列表刪除", systemImage: "trash")
+        }
+    }
+
+
+    private var detailsMenuItem: some View {
+        Button {
+            AppMotion.perform(AppMotion.layout, reduceMotion: reduceMotion) {
+                isDetailsExpanded.toggle()
+            }
+        } label: {
+            Label(isDetailsExpanded ? "收合工作資訊" : "展開工作資訊", systemImage: "info.circle")
+        }
+        .accessibilityValue(isDetailsExpanded ? "已展開" : "已收合")
     }
 
     private var cloudJobDiffersFromCurrentCloudSettings: Bool {
@@ -906,49 +912,55 @@ struct JobRowView: View {
     private var terminalOverflowMenu: some View {
         RowOverflowMenu {
             terminalRetryMenuItems(includeHeaderPrimary: false)
+            terminalSharedMenuItems
+        }
+    }
 
-            if sourceIsAvailable {
-                Button {
-                    viewModel.retryJob(job.id, usingCurrentSettings: true)
-                } label: {
-                    Label("用目前設定建立新工作", systemImage: "plus.circle")
-                }
+    @ViewBuilder
+    private var terminalSharedMenuItems: some View {
+        detailsMenuItem
+        if sourceIsAvailable {
+            Button {
+                viewModel.retryJob(job.id, usingCurrentSettings: true)
+            } label: {
+                Label("用目前設定建立新工作", systemImage: "plus.circle")
+            }
+        }
+
+        Button {
+            isPromptPresented = true
+        } label: {
+            Label("檢視轉錄提示", systemImage: "doc.text.magnifyingglass")
+        }
+
+        if hasLogsOrDiagnostics {
+            Button {
+                toggleLogExpansion()
+            } label: {
+                Label(
+                    isLogExpanded ? "收合日誌／診斷" : "展開日誌／診斷",
+                    systemImage: "text.alignleft"
+                )
             }
 
             Button {
-                isPromptPresented = true
+                JobDebugClipboard.copy(job)
             } label: {
-                Label("檢視轉錄提示", systemImage: "doc.text.magnifyingglass")
-            }
-
-            if hasLogsOrDiagnostics {
-                Button {
-                    toggleLogExpansion()
-                } label: {
-                    Label(
-                        isLogExpanded ? "收合日誌／診斷" : "展開日誌／診斷",
-                        systemImage: "text.alignleft"
-                    )
-                }
-
-                Button {
-                    JobDebugClipboard.copy(job)
-                } label: {
-                    Label("複製除錯資訊", systemImage: "doc.on.doc")
-                }
-            }
-
-            recoveryMenuSection
-
-            Divider()
-
-            Button(role: .destructive) {
-                isDeleteJobPresented = true
-            } label: {
-                Label("從列表刪除", systemImage: "trash")
+                Label("複製除錯資訊", systemImage: "doc.on.doc")
             }
         }
+
+        recoveryMenuSection
+
+        Divider()
+
+        Button(role: .destructive) {
+            isDeleteJobPresented = true
+        } label: {
+            Label("從列表刪除", systemImage: "trash")
+        }
     }
+
 
     @ViewBuilder
     private var recoveryMenuSection: some View {
@@ -978,62 +990,45 @@ struct JobRowView: View {
 
     @ViewBuilder
     private var contextMenuItems: some View {
-        Button("檢視轉錄提示") {
-            isPromptPresented = true
-        }
         if job.stage == .completed {
-            if let outputPath = job.outputPath, outputIsAvailable {
-                Button("快速預覽（Quick Look）") {
-                    onQuickLook?(URL(fileURLWithPath: outputPath))
-                }
-                Button("打開文字檔") {
-                    viewModel.openOutput(for: job)
-                }
-                Button("在 Finder 顯示") {
-                    viewModel.revealOutput(for: job)
-                }
-            }
-            if sourceIsAvailable {
-                Button("用目前設定建立新工作") {
-                    viewModel.retryJob(job.id, usingCurrentSettings: true)
-                }
-            }
-        }
-        if job.stage == .failed || job.stage == .cancelled || job.stage == .interrupted {
+            completedMenuItems
+        } else if job.stage.isTerminal {
             terminalRetryMenuItems(includeHeaderPrimary: true)
-            if sourceIsAvailable {
-                Button("用目前設定建立新工作") {
-                    viewModel.retryJob(job.id, usingCurrentSettings: true)
+            if job.isCloudRecoveryPaused {
+                Button("取消工作") { viewModel.cancelNetworkPausedJob(job.id) }
+            }
+            terminalSharedMenuItems
+        } else {
+            detailsMenuItem
+            Button("檢視轉錄提示") { isPromptPresented = true }
+            if job.stage == .queued {
+                if job.sourceSlice == nil {
+                    Button("切成前後兩段（保留待轉）") {
+                        viewModel.splitQueuedAudioFileInHalf(job.id, autoStart: false)
+                    }
+                    .disabled(viewModel.splittingJobIDs.contains(job.id))
                 }
+                Button("從佇列移除") { viewModel.removeQueuedJob(job.id) }
             }
         }
-        if hasLogsOrDiagnostics {
-            Button(isLogExpanded ? "收合日誌／診斷" : "展開日誌／診斷") {
-                toggleLogExpansion()
+    }
+
+    private func requestQuickLook(_ url: URL) {
+        previewTask?.cancel()
+        previewTask = Task { @MainActor in
+            let result = await HistoryOutputResolver.resolve([HistoryOutputCandidate(id: job.id, path: url.path)])
+            guard !Task.isCancelled else { return }
+            let available = result.availableID == job.id
+            AppMotion.performWithoutAnimation {
+                outputAvailabilityKnown = true
+                outputIsAvailable = available
+                if !available { fileStatus = sourceIsAvailable ? .outputMissing : .sourceAndOutputMissing }
+                onOutputAvailabilityResolved?(job.id, available)
             }
-            Button("複製除錯資訊") {
-                JobDebugClipboard.copy(job)
-            }
-        }
-        if job.failure?.recoveryDirectory != nil {
-            Divider()
-            if job.failure?.partialTranscriptPath != nil {
-                Button("打開未完成稿") {
-                    viewModel.openPartialTranscript(for: job)
-                }
-            }
-            Button("在 Finder 顯示復原資料") {
-                viewModel.revealRecovery(for: job)
-            }
-            Button("刪除保留資料…", role: .destructive) {
-                isDeleteRecoveryPresented = true
-            }
-            .disabled(viewModel.isRecoveryDirectoryInUse(for: job))
-        }
-        if job.stage.isTerminal {
-            Divider()
-            Button("從列表刪除", role: .destructive) {
-                isDeleteJobPresented = true
+            if available {
+                onQuickLook?(url)
+            } else {
+                viewModel.alert = UserFacingAlert(title: "無法預覽文字稿", message: "文字檔已移除或搬移，請確認輸出位置。")
             }
         }
     }
@@ -1061,7 +1056,7 @@ struct JobRowView: View {
                 let outExists: Bool
                 let status: RecentJobFileStatus
                 if stage == .completed {
-                    outExists = outputPath.map { fm.fileExists(atPath: $0) } ?? false
+                    outExists = outputPath.map(HistoryOutputResolver.isRegularFile) ?? false
                     switch (sourceExists, outExists) {
                     case (false, false):
                         status = .sourceAndOutputMissing
@@ -1096,6 +1091,7 @@ struct JobRowView: View {
             AppMotion.performWithoutAnimation {
                 sourceIsAvailable = computed.sourceExists
                 outputIsAvailable = computed.outExists
+                outputAvailabilityKnown = true
                 fileStatus = computed.status
                 localQwenResumeIsAvailable = computed.localResume
                 if stage == .completed {

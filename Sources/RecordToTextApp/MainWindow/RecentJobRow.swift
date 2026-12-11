@@ -19,20 +19,23 @@ struct RecentJobRow: View {
 
     @FocusState private var focusedSecondaryAction: SecondaryAction?
     @State private var isDeletePresented = false
+    @State private var isDetailsExpanded = false
     @State private var isHovered = false
     // Filesystem stats are captured once per row (and when the summary
     // changes) instead of on every render of every row.
     @State private var fileStatus: RecentJobFileStatus = .available
     @State private var sourceIsAvailable = false
     @State private var outputIsAvailable = false
+    @State private var outputAvailabilityKnown = false
     @State private var availabilityTask: Task<Void, Never>?
+    @State private var previewTask: Task<Void, Never>?
 
     private var isOutputUnavailable: Bool {
         summary.stage == .completed && (fileStatus == .outputMissing || fileStatus == .sourceAndOutputMissing)
     }
 
     private var completedActionDescriptor: CompletedRowActionDescriptor {
-        RowActionVisibility.resolveCompletedRowActions(
+        let descriptor = RowActionVisibility.resolveCompletedRowActions(
             isOutputUnavailable: isOutputUnavailable,
             isPrimaryCompleted: isPrimaryCompleted,
             outputIsAvailable: outputIsAvailable,
@@ -40,32 +43,30 @@ struct RecentJobRow: View {
             isFocused: focusedSecondaryAction != nil,
             assistiveAccessActive: voiceOverEnabled || NSApplication.shared.isFullKeyboardAccessEnabled
         )
-    }
-
-    private var completedExtras: [String] {
-        var extras: [String] = []
-        if let tokens = summary.cloudTokenSummary, !tokens.isEmpty {
-            extras.append(tokens)
-        }
-        if let glossaryName = summary.glossaryName, !glossaryName.isEmpty {
-            extras.append("詞庫：\(glossaryName)")
-        }
-        return extras
+        return CompletedRowActionDescriptor(
+            showsUnavailableBadge: descriptor.showsUnavailableBadge,
+            revealsSecondaryActions: descriptor.revealsSecondaryActions,
+            usesProminentOpenButton: descriptor.usesProminentOpenButton
+                && viewModel.workspacePresentation.allowsProminentCompletedOutput,
+            isOpenButtonEnabled: descriptor.isOpenButtonEnabled
+        )
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: AppSpacing.sm) {
             headerRow
-            if !isOutputUnavailable {
-                completedOutputLine
-                warningsCallout
+            warningsCallout
+            if isDetailsExpanded {
+                HistoryRowDetails(presentation: HistoryRowPresentation(summary: summary))
+                    .transition(AppMotion.transition(.opacity, reduceMotion: reduceMotion))
             }
             diagnosticsSection
         }
-        .padding(.horizontal, AppSpacing.md)
-        .padding(.vertical, isOutputUnavailable ? AppSpacing.sm : AppSpacing.md)
-        .appCardSurface(radius: AppRadius.row)
+        .modifier(HistoryRowSurface(isHighlighted: false, isHovered: isHovered || focusedSecondaryAction != nil))
         .onHover { isHovered = $0 }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshAvailability()
+        }
         .confirmationDialog(
             "從列表刪除這筆工作？",
             isPresented: $isDeletePresented,
@@ -78,186 +79,38 @@ struct RecentJobRow: View {
         } message: {
             Text("只會從最近工作移除紀錄，不會刪除原始錄音或已輸出的文字檔。")
         }
-        .contextMenu {
-            if let outputPath = summary.outputPath, outputIsAvailable {
-                Button("快速預覽（Quick Look）") {
-                    onQuickLook?(URL(fileURLWithPath: outputPath))
-                }
-                Button("打開文字檔") {
-                    viewModel.openOutput(for: summary)
-                }
-                Button("在 Finder 顯示") {
-                    viewModel.revealOutput(for: summary)
-                }
-            }
-            if sourceIsAvailable {
-                Button("用目前設定建立新工作") {
-                    viewModel.retryRecentJob(summary)
-                }
-            }
-            if summary.cloudDiagnostics != nil {
-                Button(JobDebugClipboard.recentDiagnosticsToggleTitle(isExpanded: isDiagnosticsExpanded)) {
-                    toggleDiagnostics()
-                }
-                Button("複製除錯資訊") {
-                    JobDebugClipboard.copy(summary)
-                }
-            }
-            Divider()
-            Button("從列表刪除", role: .destructive) {
-                isDeletePresented = true
-            }
-        }
+        .contextMenu { sharedMenuItems }
         .onAppear(perform: refreshAvailability)
-        .onDisappear { availabilityTask?.cancel() }
+        .onDisappear {
+            availabilityTask?.cancel()
+            previewTask?.cancel()
+        }
         .onChange(of: summary) { _, _ in refreshAvailability() }
     }
 
     // MARK: - Header & Metadata
 
     private var headerRow: some View {
-        HStack(alignment: isOutputUnavailable ? .center : .top, spacing: AppSpacing.md) {
-            Image(systemName: statusSymbol)
-                .font(.system(size: 17, weight: .semibold))
-                .foregroundStyle(statusColor)
-                .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
-                .frame(width: 22, height: 22)
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text(summary.displayName)
-                    .font(AppTypography.rowTitle)
-                    .foregroundStyle(isOutputUnavailable ? .secondary : .primary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-
-                metadataLine
-            }
-
-            Spacer(minLength: AppSpacing.sm)
-
-            HStack(spacing: AppSpacing.sm) {
-                actionButtons
-            }
-            .fixedSize()
-        }
-    }
-
-    @ViewBuilder
-    private var metadataLine: some View {
-        let backendAndModel = JobModelDisplayHelper.displayBackendAndModel(for: summary)
-        let fallbackHelp = JobModelDisplayHelper.fallbackTooltip(for: summary)
-
-        if isOutputUnavailable {
-            HStack(spacing: 0) {
-                StatusBadge(
-                    text: fileStatus == .outputMissing ? "文字檔已移除" : "檔案已移除",
-                    color: AppColors.neutral
-                )
-                Text(" " + unavailableMetadataSummary(backendAndModel: backendAndModel))
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            }
-            .help(fallbackHelp ?? "")
-        } else {
-            HStack(spacing: 0) {
-                Text(summary.statusWithCompletionTime())
+        let presentation = HistoryRowPresentation(summary: summary)
+        let statusText = isOutputUnavailable ? "文字檔已移除或搬移"
+            : (summary.stage == .completed && !outputAvailabilityKnown ? "確認文字檔中…"
+                : fileStatus == .sourceMissing ? presentation.status + " · 原始錄音已移除" : presentation.status)
+        return HistoryRowHeader(
+            presentation: presentation,
+            statusText: statusText,
+            statusColor: statusColor,
+            isUnavailable: isOutputUnavailable,
+            icon: {
+                Image(systemName: statusSymbol)
+                    .font(.system(size: 17, weight: .semibold))
                     .foregroundStyle(statusColor)
-                    .fontWeight(.medium)
-                Text(trailingMetadata(backendAndModel: backendAndModel))
-                    .foregroundStyle(.secondary)
-            }
-            .font(.caption)
-            .lineLimit(1)
-            .truncationMode(.tail)
-            .help(fallbackHelp ?? "")
-        }
+                    .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+            },
+            actions: { HStack(spacing: AppSpacing.sm) { actionButtons } }
+        )
     }
 
-    private func unavailableMetadataSummary(backendAndModel: String) -> String {
-        guard !backendAndModel.isEmpty else {
-            return summary.statusWithCompletionTime()
-        }
-        return "\(summary.statusWithCompletionTime()) · \(backendAndModel)"
-    }
-
-    private func trailingMetadata(backendAndModel: String) -> String {
-        var parts: [String] = []
-        if summary.stage == .completed {
-            if let duration = JobModelDisplayHelper.formattedDuration(
-                startedAt: summary.startedAt,
-                completedAt: summary.completedAt
-            ) {
-                parts.append("耗時 \(duration)")
-            }
-            if !backendAndModel.isEmpty {
-                parts.append(backendAndModel)
-            }
-        } else {
-            if !backendAndModel.isEmpty {
-                parts.append(backendAndModel)
-            }
-            if let tokens = summary.cloudTokenSummary {
-                parts.append(tokens)
-            }
-            if let glossaryName = summary.glossaryName, !glossaryName.isEmpty {
-                parts.append("詞庫：\(glossaryName)")
-            }
-        }
-        return parts.isEmpty ? "" : " · " + parts.joined(separator: " · ")
-    }
-
-    // MARK: - Output Line & Warnings
-
-    @ViewBuilder
-    private var completedOutputLine: some View {
-        if summary.stage == .completed, let outputPath = summary.outputPath {
-            let outputName = URL(fileURLWithPath: outputPath).lastPathComponent
-            let extras = completedExtras
-            HStack(spacing: AppSpacing.xs) {
-                Image(systemName: "doc.text")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-                HStack(spacing: 0) {
-                    if outputIsAvailable {
-                        Button {
-                            viewModel.openOutput(for: summary)
-                        } label: {
-                            Text("輸出：\(outputName)")
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        }
-                        .buttonStyle(.plain)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .layoutPriority(1)
-                        .help(outputPath)
-                    } else {
-                        Text("輸出：\(outputName)")
-                            .font(.caption)
-                            .foregroundStyle(.tertiary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .layoutPriority(1)
-                    }
-
-                    if !extras.isEmpty {
-                        Text(" · " + extras.joined(separator: " · "))
-                            .font(.caption)
-                            .foregroundStyle(.tertiary)
-                            .lineLimit(1)
-                            .help(extras.joined(separator: " · "))
-                    }
-                }
-
-                if fileStatus == .sourceMissing {
-                    StatusBadge(text: "原始錄音已移除", color: AppColors.neutral)
-                }
-            }
-            .padding(.leading, 34)
-        }
-    }
+    // MARK: - Result warnings
 
     @ViewBuilder
     private var warningsCallout: some View {
@@ -270,13 +123,13 @@ struct RecentJobRow: View {
                 VStack(alignment: .leading, spacing: AppSpacing.xs) {
                     if let gapReason {
                         Text(gapReason)
-                            .font(.caption)
-                            .foregroundStyle(AppColors.warning)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.primary)
                     }
                     if let timestampNotice {
                         Text(timestampNotice)
-                            .font(.caption)
-                            .foregroundStyle(AppColors.warning)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.primary)
                     }
                 }
             }
@@ -348,22 +201,27 @@ struct RecentJobRow: View {
                 HStack(spacing: AppSpacing.sm) {
                     TranscriptQuickLookButton(
                         outputPath: summary.outputPath,
-                        isOutputAvailable: descriptor.isOpenButtonEnabled
+                        isOutputAvailable: descriptor.isOpenButtonEnabled,
+                        isAvailabilityKnown: outputAvailabilityKnown
                     ) { url in
-                        onQuickLook?(url)
+                        requestQuickLook(url)
                     }
                     .focused($focusedSecondaryAction, equals: .quickLook)
 
                     if descriptor.usesProminentOpenButton {
-                        Button("打開文字檔") {
+                        Button {
                             viewModel.openOutput(for: summary)
+                        } label: {
+                            Text("打開文字檔").frame(minHeight: AppControlMetrics.minimumHitTarget)
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                         .focused($focusedSecondaryAction, equals: .openText)
                     } else {
-                        Button("打開文字檔") {
+                        Button {
                             viewModel.openOutput(for: summary)
+                        } label: {
+                            Text("打開文字檔").frame(minHeight: AppControlMetrics.minimumHitTarget)
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
@@ -394,46 +252,60 @@ struct RecentJobRow: View {
     }
 
     private var overflowMenu: some View {
-        RowOverflowMenu {
-            if outputIsAvailable {
-                Button {
-                    viewModel.revealOutput(for: summary)
-                } label: {
-                    Label("在 Finder 顯示", systemImage: "folder")
-                }
+        RowOverflowMenu { sharedMenuItems }
+    }
+
+    @ViewBuilder
+    private var sharedMenuItems: some View {
+        TranscriptOutputMenuItems(
+            isAvailable: summary.stage == .completed && outputIsAvailable,
+            onQuickLook: { if let path = summary.outputPath { requestQuickLook(URL(fileURLWithPath: path)) } },
+            onOpen: { viewModel.openOutput(for: summary) },
+            onReveal: { viewModel.revealOutput(for: summary) }
+        )
+        Button {
+            AppMotion.perform(AppMotion.layout, reduceMotion: reduceMotion) {
+                isDetailsExpanded.toggle()
             }
-
-            if summary.cloudDiagnostics != nil {
-                Button {
-                    toggleDiagnostics()
-                } label: {
-                    Label(
-                        JobDebugClipboard.recentDiagnosticsToggleTitle(isExpanded: isDiagnosticsExpanded),
-                        systemImage: "text.alignleft"
-                    )
-                }
-
-                Button {
-                    JobDebugClipboard.copy(summary)
-                } label: {
-                    Label("複製除錯資訊", systemImage: "doc.on.doc")
-                }
+        } label: {
+            Label(isDetailsExpanded ? "收合工作資訊" : "展開工作資訊", systemImage: "info.circle")
+        }
+        .accessibilityValue(isDetailsExpanded ? "已展開" : "已收合")
+        if summary.cloudDiagnostics != nil {
+            Button { toggleDiagnostics() } label: {
+                Label(JobDebugClipboard.recentDiagnosticsToggleTitle(isExpanded: isDiagnosticsExpanded), systemImage: "text.alignleft")
             }
-
-            if sourceIsAvailable {
-                Button {
-                    viewModel.retryRecentJob(summary)
-                } label: {
-                    Label("用目前設定建立新工作", systemImage: "plus.circle")
-                }
+            Button { JobDebugClipboard.copy(summary) } label: {
+                Label("複製除錯資訊", systemImage: "doc.on.doc")
             }
+        }
+        if sourceIsAvailable {
+            Button { viewModel.retryRecentJob(summary) } label: {
+                Label("用目前設定建立新工作", systemImage: "plus.circle")
+            }
+        }
+        Divider()
+        Button(role: .destructive) { isDeletePresented = true } label: {
+            Label("從列表刪除", systemImage: "trash")
+        }
+    }
 
-            Divider()
-
-            Button(role: .destructive) {
-                isDeletePresented = true
-            } label: {
-                Label("從列表刪除", systemImage: "trash")
+    private func requestQuickLook(_ url: URL) {
+        previewTask?.cancel()
+        previewTask = Task { @MainActor in
+            let result = await HistoryOutputResolver.resolve([HistoryOutputCandidate(id: summary.id, path: url.path)])
+            guard !Task.isCancelled else { return }
+            let available = result.availableID == summary.id
+            AppMotion.performWithoutAnimation {
+                outputAvailabilityKnown = true
+                outputIsAvailable = available
+                if !available { fileStatus = sourceIsAvailable ? .outputMissing : .sourceAndOutputMissing }
+                onOutputAvailabilityResolved?(summary.id, available)
+            }
+            if available {
+                onQuickLook?(url)
+            } else {
+                viewModel.alert = UserFacingAlert(title: "無法預覽文字稿", message: "文字檔已移除或搬移，請確認輸出位置。")
             }
         }
     }
@@ -454,7 +326,7 @@ struct RecentJobRow: View {
                 let outputExists: Bool
                 let status: RecentJobFileStatus
                 if snapshotSummary.stage == .completed {
-                    outputExists = snapshotSummary.outputPath.map { fm.fileExists(atPath: $0) } ?? false
+                    outputExists = snapshotSummary.outputPath.map(HistoryOutputResolver.isRegularFile) ?? false
                     switch (sourceExists, outputExists) {
                     case (false, false):
                         status = .sourceAndOutputMissing
@@ -477,6 +349,7 @@ struct RecentJobRow: View {
                 fileStatus = computed.status
                 sourceIsAvailable = computed.sourceExists
                 outputIsAvailable = computed.outputExists
+                outputAvailabilityKnown = true
                 if snapshotSummary.stage == .completed {
                     onOutputAvailabilityResolved?(snapshotSummary.id, computed.outputExists)
                 }

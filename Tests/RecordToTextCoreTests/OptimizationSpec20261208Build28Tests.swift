@@ -1141,12 +1141,21 @@ final class OptimizationSpec20261208Build28Tests: XCTestCase {
 
     func testAC05_ConfirmedFailedDraftBlocksAutoSaveAndNoStaleManualSaveCopyRemains() throws {
         var testState = SettingsConnectionTestState()
-        let token = testState.begin(testedInput: "AIzaBrokenKey222")
-        testState.complete(generation: token, succeeded: false, message: "驗證失敗：HTTP 403")
+        let failedContext = ConnectionProbeContext(
+            backend: .googleAIStudio, credentialRevision: UUID(), modelID: "gemini-test"
+        )
+        let editedContext = ConnectionProbeContext(
+            backend: .googleAIStudio, credentialRevision: UUID(), modelID: "gemini-test"
+        )
+        let token = testState.begin(context: failedContext)
+        testState.complete(
+            generation: token, currentContext: failedContext, succeeded: false, message: "驗證失敗：HTTP 403"
+        )
 
         XCTAssertTrue(
             GoogleAIStudioAPIKeyDraftPolicy.isConfirmedFailedDraft(
                 normalizedDraft: "AIzaBrokenKey222",
+                credentialRevision: failedContext.credentialRevision,
                 testState: testState
             )
         )
@@ -1154,6 +1163,7 @@ final class OptimizationSpec20261208Build28Tests: XCTestCase {
             GoogleAIStudioAPIKeyDraftPolicy.pendingAutoSaveDraft(
                 normalizedDraft: "AIzaBrokenKey222",
                 normalizedInMemoryAPIKey: "AIzaValidKey111",
+                credentialRevision: failedContext.credentialRevision,
                 testState: testState
             ),
             "Confirmed failed draft must NOT overwrite existing Keychain key on window close"
@@ -1162,6 +1172,7 @@ final class OptimizationSpec20261208Build28Tests: XCTestCase {
             GoogleAIStudioAPIKeyDraftPolicy.unsavedDraftHint(
                 normalizedDraft: "AIzaBrokenKey222",
                 normalizedInMemoryAPIKey: "AIzaValidKey111",
+                credentialRevision: failedContext.credentialRevision,
                 testState: testState
             )
         )
@@ -1172,6 +1183,7 @@ final class OptimizationSpec20261208Build28Tests: XCTestCase {
             GoogleAIStudioAPIKeyDraftPolicy.pendingAutoSaveDraft(
                 normalizedDraft: "AIzaEditedKey333",
                 normalizedInMemoryAPIKey: "AIzaValidKey111",
+                credentialRevision: editedContext.credentialRevision,
                 testState: testState
             ),
             "AIzaEditedKey333"
@@ -1180,25 +1192,27 @@ final class OptimizationSpec20261208Build28Tests: XCTestCase {
             GoogleAIStudioAPIKeyDraftPolicy.unsavedDraftHint(
                 normalizedDraft: "AIzaEditedKey333",
                 normalizedInMemoryAPIKey: "AIzaValidKey111",
+                credentialRevision: editedContext.credentialRevision,
                 testState: testState
             )
         )
         XCTAssertTrue(editedHint.contains("自動寫入 Keychain"))
 
         // Successful test on a draft still allows auto-save.
-        let token2 = testState.begin(testedInput: "AIzaEditedKey333")
-        testState.complete(generation: token2, succeeded: true, message: "連線成功")
+        let token2 = testState.begin(context: editedContext)
+        testState.complete(generation: token2, currentContext: editedContext, succeeded: true, message: "連線成功")
         XCTAssertEqual(
             GoogleAIStudioAPIKeyDraftPolicy.pendingAutoSaveDraft(
                 normalizedDraft: "AIzaEditedKey333",
                 normalizedInMemoryAPIKey: "AIzaValidKey111",
+                credentialRevision: editedContext.credentialRevision,
                 testState: testState
             ),
             "AIzaEditedKey333"
         )
 
         testState.cancelForDisappear()
-        XCTAssertNil(testState.testedInput)
+        XCTAssertNil(testState.context)
 
         // Verify stale manual-save copy is completely removed from Sources/.
         let repoRoot = URL(fileURLWithPath: #filePath)

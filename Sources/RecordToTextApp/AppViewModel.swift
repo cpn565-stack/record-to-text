@@ -120,6 +120,7 @@ final class AppViewModel: ObservableObject {
     @Published var isBulkCleanupConfirmationPresented = false
     @Published var isUnsuccessfulCleanupConfirmationPresented = false
     @Published private(set) var isUnsuccessfulCleanupRunning = false { didSet { refreshQueueSleep() } }
+    @Published private(set) var isPreparingUnsuccessfulCleanup = false
     @Published private(set) var splittingJobIDs: Set<UUID> = [] { didSet { refreshQueueSleep() } }
 
     @Published private(set) var jobPersistenceError: String? { didSet { refreshQueueSleep() } }
@@ -723,6 +724,26 @@ final class AppViewModel: ObservableObject {
         activeJobID != nil
     }
 
+    var isCancellingCurrentJob: Bool {
+        activeJobID.map { cancellationRequested.contains($0) } ?? false
+    }
+
+    var workspacePresentation: WorkspacePresentation {
+        WorkspacePresentation(
+            hasActiveJob: hasActiveJob,
+            hasQueuedJobs: hasQueuedJobs,
+            hasPausedJob: jobs.contains(where: \.isCloudRecoveryPaused),
+            isWaitingForStartup: isWaitingForStartup,
+            isSplitting: !splittingJobIDs.isEmpty,
+            isSavingContinuation: !continuationInFlight.isEmpty,
+            isCancelling: isCancellingCurrentJob
+        )
+    }
+
+    var queueSettingsSummary: QueueSettingsSummary {
+        QueueSettingsSummary(jobs: jobs, activeJobID: activeJobID, settings: settings)
+    }
+
     var activeJob: TranscriptionJob? {
         guard let activeJobID else {
             return nil
@@ -1205,11 +1226,29 @@ final class AppViewModel: ObservableObject {
     /// Active and queued work are kept.
     func removeAllFinishedJobs() {
         if queuePausedForRecovery { manualDrainRequested = false }
-        let protected = JobRetentionPolicy.continuationAncestorIDs(jobs).union(continuationInFlight)
-        for job in jobs where job.stage.isTerminal && !protected.contains(job.id) { queueSleep.cancelWork(job.id) }
-        jobs.removeAll(where: { $0.stage.isTerminal && !protected.contains($0.id) })
-        recentJobs.removeAll()
+        let targets = finishedCleanupTargets
+        for id in targets.liveIDs { queueSleep.cancelWork(id) }
+        jobs.removeAll(where: { targets.liveIDs.contains($0.id) })
+        recentJobs.removeAll(where: { targets.recentIDs.contains($0.id) })
         persistJobs()
+    }
+
+    private var finishedCleanupTargets: JobCleanupTargets {
+        let protected = JobRetentionPolicy.continuationAncestorIDs(jobs).union(continuationInFlight)
+        let liveIDs = Set(jobs.filter { $0.stage.isTerminal && !protected.contains($0.id) }.map(\.id))
+        return JobCleanupTargets(
+            liveIDs: liveIDs,
+            recentIDs: Set(recentJobs.map(\.id)),
+            pausedIDs: Set(jobs.filter { liveIDs.contains($0.id) && $0.isCloudRecoveryPaused }.map(\.id))
+        )
+    }
+
+    var finishedCleanupPreview: JobCleanupPreview {
+        let targets = finishedCleanupTargets
+        let retainedLiveIDs = Set(jobs.map(\.id)).subtracting(targets.liveIDs)
+        return JobCleanupPreview(kind: .finishedRecords, recordCount: targets.recordCount,
+            pausedCount: targets.pausedIDs.count, recoveryDirectoryCount: 0,
+            historyCopiesOfRetainedJobs: targets.recentIDs.intersection(retainedLiveIDs).count)
     }
 
     var hasFinishedJobs: Bool {
@@ -1222,32 +1261,37 @@ final class AppViewModel: ObservableObject {
     }
 
     var unsuccessfulJobCount: Int {
-        let protected = protectedJobIDsForUnsuccessfulCleanup()
-        let liveUnsuccessfulIDs = Set(
-            jobs.lazy
-                .filter { !protected.contains($0.id) && Self.isUnsuccessfulStage($0.stage) }
-                .map(\.id)
-        )
-        let archivedUnsuccessfulIDs = Set(
-            recentJobs.lazy
-                .filter { !protected.contains($0.id) && Self.isUnsuccessfulStage($0.stage) }
-                .map(\.id)
-        )
-        return liveUnsuccessfulIDs.union(archivedUnsuccessfulIDs).count
+        unsuccessfulCleanupTargets.recordCount
     }
 
     /// Unsuccessful records the cleanup would remove that are shown in the 進行中 section.
     var pausedUnsuccessfulJobCount: Int {
+        unsuccessfulCleanupTargets.pausedIDs.count
+    }
+
+    private var unsuccessfulCleanupTargets: JobCleanupTargets {
         let protected = protectedJobIDsForUnsuccessfulCleanup()
-        return jobs.filter {
-            !protected.contains($0.id) && Self.isUnsuccessfulStage($0.stage) && $0.isCloudRecoveryPaused
-        }.count
+        let liveIDs = Set(jobs.filter { !protected.contains($0.id) }.map(\.id))
+        return JobCleanupTargets(
+            liveIDs: liveIDs,
+            recentIDs: Set(recentJobs.filter {
+                !protected.contains($0.id) && Self.isUnsuccessfulStage($0.stage)
+            }.map(\.id)),
+            pausedIDs: Set(jobs.filter { liveIDs.contains($0.id) && $0.isCloudRecoveryPaused }.map(\.id))
+        )
+    }
+
+    var unsuccessfulCleanupPreview: JobCleanupPreview {
+        let targets = unsuccessfulCleanupTargets
+        return JobCleanupPreview(kind: .unsuccessfulAndResidualFiles, recordCount: targets.recordCount,
+            pausedCount: targets.pausedIDs.count, recoveryDirectoryCount: cleanableRecoveryItemCount)
     }
 
     var cleanableRecoveryItemCount: Int {
         guard let report = recoveryScanReport else { return 0 }
+        let protectedIDs = protectedJobIDsForUnsuccessfulCleanup()
         let protected = protectedRecoveryScope(for: jobs.filter {
-            protectedJobIDsForUnsuccessfulCleanup().contains($0.id)
+            protectedIDs.contains($0.id)
         })
         return report.items.filter { !Self.isRecoveryItemProtected($0, scope: protected) }.count
     }
@@ -1257,8 +1301,30 @@ final class AppViewModel: ObservableObject {
     }
 
     func requestUnsuccessfulCleanup() {
-        guard hasUnsuccessfulItemsToClean, !isUnsuccessfulCleanupRunning else { return }
-        isUnsuccessfulCleanupConfirmationPresented = true
+        requestUnsuccessfulCleanup(onPrepared: nil)
+    }
+
+    func requestUnsuccessfulCleanup(onPrepared: (@MainActor () -> Void)?) {
+        guard hasUnsuccessfulItemsToClean, !isUnsuccessfulCleanupRunning, !isPreparingUnsuccessfulCleanup else { return }
+        isPreparingUnsuccessfulCleanup = true
+        let scanPaths = paths
+        let scanSystemTemp = systemTempRoot
+        recoveryScanTask?.cancel()
+        recoveryScanGeneration += 1
+        let generation = recoveryScanGeneration
+        isRecoveryScanRunning = true
+        recoveryScanTask = Task { @MainActor [weak self] in
+            let report = await Task.detached(priority: .utility) {
+                RecoveryScanner.scan(paths: scanPaths, fileManager: FileManager(), systemTempRoot: scanSystemTemp)
+            }.value
+            guard let self, !Task.isCancelled, generation == self.recoveryScanGeneration else { return }
+            self.isPreparingUnsuccessfulCleanup = false
+            self.isRecoveryScanRunning = false
+            guard !self.isTerminating else { return }
+            self.recoveryScanReport = report
+            if let onPrepared { onPrepared() }
+            else { self.isUnsuccessfulCleanupConfirmationPresented = true }
+        }
     }
 
     /// One-click cleanup: removes failed / cancelled / interrupted / paused job records
@@ -1271,17 +1337,9 @@ final class AppViewModel: ObservableObject {
         isUnsuccessfulCleanupRunning = true
         defer { isUnsuccessfulCleanupRunning = false }
 
-        let protectedIDs = protectedJobIDsForUnsuccessfulCleanup()
-        let removedLiveIDs = Set(
-            jobs.lazy
-                .filter { !protectedIDs.contains($0.id) }
-                .map(\.id)
-        )
-        let removedRecentIDs = Set(
-            recentJobs.lazy
-                .filter { !protectedIDs.contains($0.id) && Self.isUnsuccessfulStage($0.stage) }
-                .map(\.id)
-        )
+        let targets = unsuccessfulCleanupTargets
+        let removedLiveIDs = targets.liveIDs
+        let removedRecentIDs = targets.recentIDs
         let allRemovedRecordIDs = removedLiveIDs.union(removedRecentIDs)
 
         for job in jobs where removedLiveIDs.contains(job.id) {
@@ -2298,10 +2356,7 @@ final class AppViewModel: ObservableObject {
     }
 
     func openOutput(for job: TranscriptionJob) {
-        guard let path = job.outputPath else {
-            return
-        }
-        NSWorkspace.shared.open(URL(fileURLWithPath: path))
+        openTranscript(at: job.outputPath)
     }
 
     func openPartialTranscript(for job: TranscriptionJob) {
@@ -2383,10 +2438,26 @@ final class AppViewModel: ObservableObject {
     }
 
     func openOutput(for summary: RecentJobSummary) {
-        guard let path = summary.outputPath else {
-            return
+        openTranscript(at: summary.outputPath)
+    }
+
+    /// Revalidate on every action without blocking SwiftUI or the main actor on disk I/O.
+    private func openTranscript(at path: String?) {
+        guard let path else { return }
+        Task { @MainActor [weak self] in
+            let exists = await Task.detached(priority: .userInitiated) {
+                var isDirectory = ObjCBool(false)
+                return FileManager().fileExists(atPath: path, isDirectory: &isDirectory) && !isDirectory.boolValue
+            }.value
+            guard let self, !self.isTerminating else { return }
+            guard exists else {
+                self.alert = UserFacingAlert(title: "文字檔已移除或搬移", message: "找不到這筆工作的輸出文字檔。來源錄音與工作紀錄的狀態不受影響。")
+                return
+            }
+            if !NSWorkspace.shared.open(URL(fileURLWithPath: path)) {
+                self.alert = UserFacingAlert(title: "無法打開文字檔", message: "請在 Finder 檢查檔案權限，或為 TXT 檔案選擇可開啟的應用程式。")
+            }
         }
-        NSWorkspace.shared.open(URL(fileURLWithPath: path))
     }
 
     func retryRecentJob(_ summary: RecentJobSummary) {
@@ -2634,6 +2705,9 @@ final class AppViewModel: ObservableObject {
     }
 
     private func runRecoveryScan(presentIfNonEmpty: Bool) {
+        // The confirmation preflight owns the same generation and publishes a
+        // fresh raw scan. A routine refresh must not supersede that user action.
+        guard !isPreparingUnsuccessfulCleanup else { return }
         let activeRecoveryDirectoryPaths = Set(
             jobs.lazy.filter { !$0.stage.isTerminal }.map { job in
                 if let resumedDirectory = job.resumeFromRecoveryDirectory {
@@ -4262,9 +4336,11 @@ final class AppViewModel: ObservableObject {
 extension AppViewModel {
     /// Snapshot/test seam only: installs in-memory jobs without persisting,
     /// scheduling the queue, or starting an engine.
-    func installSnapshotFixture(jobs fixtureJobs: [TranscriptionJob], activeJobID fixtureActiveID: UUID?) {
+    func installSnapshotFixture(jobs fixtureJobs: [TranscriptionJob], activeJobID fixtureActiveID: UUID?,
+                                recentJobs fixtureRecentJobs: [RecentJobSummary]? = nil) {
         jobs = fixtureJobs
         activeJobID = fixtureActiveID
+        if let fixtureRecentJobs { recentJobs = fixtureRecentJobs }
     }
 }
 #endif

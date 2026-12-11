@@ -1,0 +1,139 @@
+import AppKit
+import SwiftUI
+import XCTest
+@testable import RecordToTextApp
+@testable import RecordToTextCore
+
+private struct VisualFixtureCredentialStore: GoogleAIStudioCredentialStoring {
+    func loadAPIKey() throws -> String? { nil }
+    func saveAPIKey(_ apiKey: String?) throws {}
+}
+
+/// Real AppKit/SwiftUI rendering with isolated synthetic files. The exported
+/// pixels are review evidence, not a substitute for keyboard/VoiceOver testing.
+@MainActor
+final class WorkspaceNativeVisualTests: XCTestCase {
+    func testNativeWorkspaceStateAndSizeMatrix() async throws {
+        _ = NSApplication.shared
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = ApplicationPaths(root: root.appendingPathComponent("Support"))
+        let temporary = root.appendingPathComponent("SystemTemp")
+        try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
+        let model = AppViewModel(paths: paths, systemTempRoot: temporary,
+            credentialStore: VisualFixtureCredentialStore())
+        await model.waitForCredentialLoading()
+        model.setSetting(\.showNotificationWhenCompleted, to: false)
+        model.setSetting(\.revealInFinderWhenCompleted, to: false)
+        model.setSetting(\.openTextWhenCompleted, to: false)
+        model.completeOnboarding()
+        XCTAssertFalse(model.isOnboardingPresented)
+        model.setSetting(\.googleAIStudioModelID, to: "custom-model-with-a-deliberately-long-name-for-toolbar-overflow-verification")
+        let snapshot = JobSnapshot(modelID: ASRModelDescriptor.appleSiliconDefault.id,
+            glossaryID: "interviews", glossaryName: "訪談詞庫", terms: ["合成測試詞彙"], prompt: "合成提示",
+            cloudRecordingContext: "產品研究訪談", outputLocationMode: .fixedDirectory,
+            outputDirectory: root.path, keepRawTranscript: false, backendType: .googleAIStudio)
+        let longName = String(repeating: "產品研究訪談", count: 10) + "錄音.m4a"
+        XCTAssertGreaterThanOrEqual(longName.count, 60)
+        let source = root.appendingPathComponent(longName)
+        try Data("Synthetic fixture; no audio sent to a service".utf8).write(to: source)
+        var completed: [TranscriptionJob] = []
+        for index in 0..<6 {
+            var job = TranscriptionJob(sourcePath: source.path, snapshot: snapshot, stage: .completed)
+            job.startedAt = Date().addingTimeInterval(Double(-index * 86_400 - 120))
+            job.completedAt = job.startedAt?.addingTimeInterval(90)
+            job.outputCompleteness = .complete
+            let output = root.appendingPathComponent("訪談成果-\(index)-逐字稿.txt")
+            try "這是原生畫面驗證用的合成文字稿。\n".write(to: output, atomically: true, encoding: .utf8)
+            job.outputPath = output.path
+            completed.append(job)
+        }
+        let queued = TranscriptionJob(sourcePath: source.path, snapshot: snapshot)
+        var active = queued
+        active.stage = .transcribing
+        active.startedAt = Date().addingTimeInterval(-30)
+        active.progressCurrent = 2
+        active.progressTotal = 5
+        active.progressUnit = "waiting|3|5"
+        var paused = active
+        paused.stage = .interrupted
+        paused.networkRecovery = CloudNetworkRecovery(state: .paused, waitedSeconds: 600,
+            remainingWaitSeconds: 0, segmentIndex: 3, segmentCount: 5, completedSegmentCount: 2,
+            resultUnknown: true)
+        var warning = completed[0]
+        warning.outputCompleteness = .hasGaps
+        warning.failure = JobFailure(stage: .completed,
+            userMessage: "逐字稿已產生，部分區間缺少內容。請檢視缺口，再確認是否需要補齊。",
+            technicalDetails: "Synthetic warning", recoverable: false, recoveryDirectory: nil)
+        var missing = completed[0]
+        missing.outputPath = root.appendingPathComponent("已搬移的文字稿.txt").path
+        let states: [(String, [TranscriptionJob], UUID?)] = [
+            ("empty", [], nil), ("queued", [queued] + Array(completed.prefix(5)), nil),
+            ("active-queued", [active, TranscriptionJob(sourcePath: source.path, snapshot: snapshot)] + Array(completed.prefix(5)), active.id),
+            ("paused", [paused, TranscriptionJob(sourcePath: source.path, snapshot: snapshot)], nil),
+            ("completed", Array(completed.prefix(5)), nil), ("warning", [warning], nil),
+            ("missing-output", [missing], nil)
+        ]
+        let exportDirectory = ProcessInfo.processInfo.environment["RECORD_TO_TEXT_UI_SNAPSHOT_DIR"]
+            .map { URL(fileURLWithPath: $0, isDirectory: true) }
+        if let exportDirectory {
+            try FileManager.default.createDirectory(at: exportDirectory, withIntermediateDirectories: true)
+        }
+        let appearances: [(String, NSAppearance.Name)] = [("light", .aqua), ("dark", .darkAqua)]
+        for (state, jobs, activeID) in states {
+            model.installSnapshotFixture(jobs: jobs, activeJobID: activeID, recentJobs: [])
+            if state == "active-queued" {
+                XCTAssertEqual(model.activeJob?.stage, .transcribing, "Render a real active fixture, not a restart-paused job")
+            }
+            for (theme, appearance) in appearances {
+                try await render(model, size: NSSize(width: 760, height: 680), appearance: appearance,
+                    name: "\(state)-760x680-\(theme)", exportDirectory: exportDirectory)
+            }
+        }
+        model.installSnapshotFixture(jobs: [active, TranscriptionJob(sourcePath: source.path, snapshot: snapshot)] + completed,
+            activeJobID: active.id, recentJobs: [])
+        for size in [NSSize(width: 900, height: 780), NSSize(width: 1200, height: 900)] {
+            for (theme, appearance) in appearances {
+                try await render(model, size: size, appearance: appearance,
+                    name: "active-\(Int(size.width))x\(Int(size.height))-\(theme)", exportDirectory: exportDirectory)
+            }
+        }
+        model.installSnapshotFixture(jobs: [warning], activeJobID: nil, recentJobs: [])
+        try await render(model, size: NSSize(width: 760, height: 680), appearance: .accessibilityHighContrastDarkAqua,
+            name: "warning-760x680-high-contrast-dark", exportDirectory: exportDirectory)
+        model.installSnapshotFixture(jobs: [], activeJobID: nil, recentJobs: completed.map(RecentJobSummary.init(job:)))
+        try await render(model, size: NSSize(width: 760, height: 680), appearance: .aqua,
+            name: "archived-760x680-light", exportDirectory: exportDirectory)
+        await model.stopAllForTermination()
+    }
+
+    private func render(_ model: AppViewModel, size: NSSize, appearance: NSAppearance.Name,
+                        name: String, exportDirectory: URL?) async throws {
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
+            styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.appearance = NSAppearance(named: appearance)
+        let hosting = NSHostingView(rootView: MainView(viewModel: model).frame(width: size.width, height: size.height))
+        hosting.frame = NSRect(origin: .zero, size: size)
+        window.contentView = hosting
+        defer { window.contentView = nil; window.close() }
+        hosting.layoutSubtreeIfNeeded()
+        // Let background availability and the native layout settle; no engine is running.
+        try await Task.sleep(for: .milliseconds(450))
+        hosting.layoutSubtreeIfNeeded()
+        let bitmap = try XCTUnwrap(hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds))
+        hosting.cacheDisplay(in: hosting.bounds, to: bitmap)
+        let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+        XCTAssertGreaterThan(png.count, 1_000, "Expected rendered native content for \(name)")
+        assertNoHorizontalOverflow(in: hosting, name: name)
+        if let exportDirectory { try png.write(to: exportDirectory.appendingPathComponent(name + ".png")) }
+    }
+
+    private func assertNoHorizontalOverflow(in view: NSView, name: String) {
+        if let scroll = view as? NSScrollView, let document = scroll.documentView {
+            XCTAssertLessThanOrEqual(document.frame.width, scroll.contentSize.width + 2,
+                "Unexpected horizontal content overflow in \(name)")
+        }
+        view.subviews.forEach { assertNoHorizontalOverflow(in: $0, name: name) }
+    }
+}

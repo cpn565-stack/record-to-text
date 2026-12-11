@@ -6,3 +6,38 @@
 - Implement UXR-01 through UXR-18 for stages A, B and C. The explicitly deferred reader/search/gcloud identity-refresh projects remain outside this change.
 - Preserve macOS 14, manual start, single queue runner, credentials/privacy, recovery, output and persistence contracts.
 - Validate with the existing macOS CI and targeted presentation/probe tests. Native accessibility and performance evidence must be reported separately from code/build results.
+
+## 實作內容（build 32）
+
+本次完成規格 A／B／C 的程式範圍，保留既有 macOS 14、760×680 最小視窗、900×780 預設視窗、手動開始、單工、續跑保護與憑證儲存合約。
+
+| 規格 | 實作位置與行為 |
+| --- | --- |
+| UXR-01–03 | `WorkspacePresentation` 統一主要動作優先序；`MainView`／`ComposerView`／`DropZoneView`／`QueueActionBar` 使用單欄區塊、三種匯入密度與底部操作列；paused＋queued 的開始引導仍可點。 |
+| UXR-04–05 | `QueueSettingsSummary` 直接讀工作 snapshot，沿用 `canUpdateQueuedEngine`；比較模型、思考、專案、區域、GCS 與備援路由。詞庫、背景、輸出說明改為「加入時保留」。 |
+| UXR-06–07 | `HistoryRowPresentation`、共享 header/details/surface；live 與 archived 保有不同合法能力；日期分組、前五筆／lazy older、排序快取及背景可用稿查找；Quick Look 和外部開啟各自重新檢查。 |
+| UXR-08–09 | 擴充現有 DesignSystem，主要內容使用實色、28pt 常用操作範圍、語意字型；材料在提高對比／降低透明度時採不透明表面；取消持續光暈與耗時插值。 |
+| UXR-10 | `ActiveJobProgressView` 保留準備／轉錄／繁體校正／寫檔，呈現真實片段事件；服務恢復、網路恢復維持原優先序與操作。重要狀態才發送無障礙通知。 |
+| UXR-11 | 清理 preview 與刪除流程使用相同 record ID 集合；兩個命令明列 paused 與復原資料差異；確認前背景重掃殘留。錯誤呈現依既有診斷分類，詳情與合法重試能力保留。 |
+| UXR-12–14 | Settings 分為一般／轉錄服務／輸出與詞庫／進階；secret-free `ConnectionProbeContext` 綁定 generation、憑證 revision、model/project/location/gcloud context，設定變更後失效；Keychain 狀態與測試結果分開。CLI fallback 指引修正。 |
+| UXR-15–16 | 保留原生按鈕焦點、既有快捷鍵與全視窗單一 drop destination；補強圖示 label／hit target、長檔名優先、可展開詳情；新增原生尺寸／外觀合成畫面測試。 |
+| UXR-17–18 | 新型別僅為呈現值與短期快取；未新增 persisted UI state 或 schema。body 不新增檔案 I/O／Keychain／gcloud；高頻進度不重排整份歷史。 |
+
+### 依程式證據澄清的設計文字
+
+原規格的例句「已完成 N／M 段」須細分事件意義。現有 cloud `percent|N|T` 在安全篩選略過片段時也會送出，不能證明 N 段都有成功逐字稿。本版使用「已處理 N／M 段」，最後一段處理完仍保留校正／寫檔；最終成功、含缺口和時間待核對另依真實輸出結果呈現。未解析 log 猜測成功數，也未更動 pipeline 事件或重試預算。
+
+### 自動驗證
+
+新增 `WorkspacePresentationTests`、`WorkspaceProgressPresentationTests`、`SettingsConnectionContextTests`、歷史呈現測試及 `WorkspaceNativeVisualTests`。後者在隔離資料夾建立合成來源／文字稿，實際以 AppKit／SwiftUI 渲染 760×680 的七種狀態亮暗、900×780／1200×900 的 active 狀態、深色高對比和 archived 畫面。CI 透過 `RECORD_TO_TEXT_UI_SNAPSHOT_DIR` 匯出 PNG review artifact；檔名、內容、憑證 store 均為合成資料，不呼叫雲端轉錄。
+
+已保留既有完整 CI，包括 Swift build、XCTest、Python／mock pipeline 與 App bundle／DMG 驗證。實際通過／失敗結果以 [PR #2](https://github.com/cpn565-stack/record-to-text/pull/2) 的 macOS workflow 紀錄為準；本文件不以靜態檢查冒充編譯通過。
+
+### 仍需原生人工／效能驗收的證據
+
+- 原生 PNG 是內容區渲染證據，不等於已操作完整 App 的原生 toolbar overflow、每個焦點環或 VoiceOver 旅程。
+- 在使用者 Mac 啟用 Reduce Motion＋Reduce Transparency、Dark＋Increase Contrast，檢查文字、原生焦點、快捷鍵、Quick Look／外部開檔及工具列 overflow。程式已有偏好處理與純邏輯測試；真實系統偏好驗收須另外紀錄。
+- 按規格在同一台 Apple Silicon Mac 以 Release 比較 100／500 筆歷史各五輪首次可互動、捲動、進度更新及 peak memory。未量測前不聲稱通過 >100ms／10% 門檻。
+- 未使用真實付費音訊請求驗證雲端權限、帳單或品質；本次 UI 修改不改服務請求合約。
+
+原生閱讀 inspector、全文搜尋、外部 gcloud 身分刷新仍為規格第 1.2 節明確列出的後續專案；不屬此次 A／B／C。

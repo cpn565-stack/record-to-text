@@ -16,8 +16,27 @@ struct DropZoneView: View {
 
     let isTargeted: Bool
     let mode: Mode
+    let isPrimaryAction: Bool
     let showOnboardingSteps: Bool
     let chooseFiles: () -> Void
+
+    init(
+        isTargeted: Bool,
+        mode: Mode,
+        isPrimaryAction: Bool = true,
+        showOnboardingSteps: Bool,
+        chooseFiles: @escaping () -> Void
+    ) {
+        self.isTargeted = isTargeted
+        self.mode = mode
+        self.isPrimaryAction = isPrimaryAction
+        self.showOnboardingSteps = showOnboardingSteps
+        self.chooseFiles = chooseFiles
+    }
+
+    static func usesProminentImport(mode: Mode, isPrimaryAction: Bool) -> Bool {
+        isPrimaryAction && mode != .compact
+    }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorSchemeContrast) private var contrast
@@ -40,7 +59,7 @@ struct DropZoneView: View {
         case .hero:
             return AppSpacing.xxl
         case .standard, .compact:
-            return isTargeted ? AppSpacing.sm : 0
+            return AppSpacing.xs
         }
     }
 
@@ -49,7 +68,7 @@ struct DropZoneView: View {
         case .hero:
             return AppSpacing.lg
         case .standard, .compact:
-            return isTargeted ? AppSpacing.sm : 0
+            return 0
         }
     }
 
@@ -79,7 +98,7 @@ struct DropZoneView: View {
                     .fill(
                         isTargeted
                             ? AppColors.accent.opacity(AppColors.statusTintOpacity)
-                            : AppColors.windowBackground.opacity(0.6)
+                            : AppColors.windowBackground
                     )
             }
         }
@@ -100,7 +119,7 @@ struct DropZoneView: View {
                 dropBounceTrigger += 1
             }
         }
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .contain)
         .accessibilityLabel(mode == .compact ? "加入更多錄音檔拖放區" : "錄音檔拖放區")
         .accessibilityValue("支援 M4A、MP3、WAV、AAC、FLAC")
         .accessibilityHint("可將錄音檔拖入視窗，或點選選擇錄音檔按鈕")
@@ -120,14 +139,11 @@ struct DropZoneView: View {
                     .font(.title3.weight(.semibold))
                     .contentTransition(reduceMotion ? .identity : .interpolate)
                 Text("M4A、MP3、WAV、AAC、FLAC")
-                    .font(.caption)
+                    .font(AppTypography.rowSecondary)
                     .foregroundStyle(.secondary)
             }
 
-            Button("選擇錄音檔…", action: chooseFiles)
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-                .help("選擇一或多個錄音檔加入佇列（⌘O）")
+            chooseFilesButton
 
             if showOnboardingSteps {
                 HStack(spacing: AppSpacing.sm) {
@@ -150,61 +166,67 @@ struct DropZoneView: View {
 
     private var standardContent: some View {
         HStack(spacing: AppSpacing.md) {
-            RoundedRectangle(cornerRadius: AppRadius.row)
-                .fill(AppColors.accent.opacity(0.10))
-                .frame(width: 40, height: 40)
-                .overlay {
-                    Image(systemName: isTargeted ? "arrow.down.doc.fill" : "waveform.badge.plus")
-                        .font(.system(size: 20, weight: .regular))
-                        .symbolRenderingMode(.hierarchical)
-                        .foregroundStyle(AppColors.accent)
-                        .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
-                        .symbolEffect(.bounce, value: dropBounceTrigger)
-                }
+            importSymbol
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text(isTargeted ? "放開以加入佇列" : "將錄音拖入視窗")
-                    .font(.headline)
-                    .contentTransition(reduceMotion ? .identity : .interpolate)
-                Text("或按 ⌘O 選擇 · M4A、MP3、WAV、AAC、FLAC")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
+            Text(isTargeted ? "放開以加入佇列" : "拖入下一份錄音")
+                .font(AppTypography.rowTitle)
+                .contentTransition(reduceMotion ? .identity : .interpolate)
 
             Spacer(minLength: AppSpacing.sm)
 
-            Button("選擇錄音檔…", action: chooseFiles)
-                .buttonStyle(.borderedProminent)
-                .controlSize(.regular)
-                .help("選擇一或多個錄音檔加入佇列（⌘O）")
+            shortcutHint
+            chooseFilesButton
         }
+        .help("將 M4A、MP3、WAV、AAC 或 FLAC 錄音拖入視窗；加入後按開始轉文字")
     }
 
     private var compactContent: some View {
         HStack(spacing: AppSpacing.md) {
-            Image(systemName: isTargeted ? "arrow.down.doc.fill" : "waveform.badge.plus")
-                .font(.system(size: 19, weight: .regular))
-                .symbolRenderingMode(.hierarchical)
-                .foregroundStyle(isTargeted ? AppColors.accent : AppColors.accent.opacity(0.85))
-                .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
-                .symbolEffect(.bounce, value: dropBounceTrigger)
+            importSymbol
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text(isTargeted ? "放開以加入佇列" : "拖入更多錄音以加入佇列")
-                    .font(AppTypography.rowTitle)
-                    .contentTransition(reduceMotion ? .identity : .interpolate)
-                Text("M4A、MP3、WAV、AAC、FLAC")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
+            Text(isTargeted ? "放開以加入佇列" : "加入更多錄音")
+                .font(.body)
+                .foregroundStyle(.secondary)
+                .contentTransition(reduceMotion ? .identity : .interpolate)
 
             Spacer(minLength: AppSpacing.sm)
 
-            Button("選擇錄音檔…", action: chooseFiles)
-                .buttonStyle(.bordered)
-                .controlSize(.regular)
-                .help("選擇更多錄音檔加入佇列（⌘O）")
+            shortcutHint
+            chooseFilesButton
         }
+        .help("支援 M4A、MP3、WAV、AAC、FLAC；拖入錄音只會加入佇列")
+    }
+
+    private var importSymbol: some View {
+        Image(systemName: isTargeted ? "arrow.down.doc.fill" : "waveform.badge.plus")
+            .font(.system(size: 18, weight: .regular))
+            .symbolRenderingMode(.hierarchical)
+            .foregroundStyle(isTargeted ? AppColors.accent : AppColors.neutral)
+            .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+            .symbolEffect(.bounce, value: dropBounceTrigger)
+            .accessibilityHidden(true)
+    }
+
+    private var shortcutHint: some View {
+        Text("⌘O")
+            .font(AppTypography.numericCaption)
+            .foregroundStyle(.secondary)
+            .accessibilityHidden(true)
+    }
+
+    private var chooseFilesButton: some View {
+        Group {
+            if Self.usesProminentImport(mode: mode, isPrimaryAction: isPrimaryAction) {
+                Button("選擇錄音檔…", action: chooseFiles)
+                    .buttonStyle(.borderedProminent)
+            } else {
+                Button("選擇錄音檔…", action: chooseFiles)
+                    .buttonStyle(.bordered)
+            }
+        }
+        .controlSize(mode == .hero ? .large : .regular)
+        .help("選擇一或多個錄音檔加入佇列（⌘O）")
+        .accessibilityHint("Command O。選擇錄音只會加入佇列；按開始轉文字才開始處理")
     }
 
     private func stepLabel(number: String, text: String) -> some View {
@@ -215,7 +237,7 @@ struct DropZoneView: View {
                 .frame(width: 16, height: 16)
                 .background(AppColors.accent.opacity(0.12), in: Circle())
             Text(text)
-                .font(.caption)
+                .font(AppTypography.rowSecondary)
                 .foregroundStyle(.secondary)
         }
     }
