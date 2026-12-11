@@ -7,6 +7,8 @@ struct ComposerView: View {
     @ObservedObject var viewModel: AppViewModel
     let isDropTargeted: Bool
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     private var hasQueuedOrActiveWork: Bool {
         viewModel.hasQueuedJobs || viewModel.hasActiveJob
     }
@@ -36,12 +38,15 @@ struct ComposerView: View {
 
             if dropZoneMode != .hero {
                 Divider()
+                    .transition(.opacity)
             }
 
             SettingChipsBar(viewModel: viewModel)
         }
         .padding(AppSpacing.lg)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .clipped()
         .appCardSurface(radius: AppRadius.composer)
+        .animation(AppMotion.resolved(AppMotion.layout, reduceMotion: reduceMotion), value: dropZoneMode)
     }
 }

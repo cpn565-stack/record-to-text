@@ -21,6 +21,11 @@ struct DropZoneView: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorSchemeContrast) private var contrast
+    @State private var dropBounceTrigger = 0
+
+    private var modeTransition: AnyTransition {
+        AppMotion.transition(.appBlurScale(radius: 5, scale: 0.98), reduceMotion: reduceMotion)
+    }
 
     private var showsDropFrame: Bool {
         mode == .hero || isTargeted
@@ -53,10 +58,16 @@ struct DropZoneView: View {
             switch mode {
             case .hero:
                 heroContent
+                    .id(Mode.hero)
+                    .transition(modeTransition)
             case .standard:
                 standardContent
+                    .id(Mode.standard)
+                    .transition(modeTransition)
             case .compact:
                 compactContent
+                    .id(Mode.compact)
+                    .transition(modeTransition)
             }
         }
         .frame(maxWidth: .infinity)
@@ -81,8 +92,14 @@ struct DropZoneView: View {
                     )
             }
         }
+        .scaleEffect(isTargeted && !reduceMotion ? 1.008 : 1.0)
         .contentShape(RoundedRectangle(cornerRadius: frameCornerRadius))
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: isTargeted)
+        .animation(AppMotion.resolved(AppMotion.celebrate, reduceMotion: reduceMotion), value: isTargeted)
+        .onChange(of: isTargeted) { wasTargeted, nowTargeted in
+            if !wasTargeted && nowTargeted && !reduceMotion {
+                dropBounceTrigger += 1
+            }
+        }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(mode == .compact ? "加入更多錄音檔拖放區" : "錄音檔拖放區")
         .accessibilityValue("支援 M4A、MP3、WAV、AAC、FLAC")
@@ -95,10 +112,13 @@ struct DropZoneView: View {
                 .font(.system(size: 38, weight: .light))
                 .symbolRenderingMode(.hierarchical)
                 .foregroundStyle(isTargeted ? AppColors.accent : AppColors.accent.opacity(0.85))
+                .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+                .symbolEffect(.bounce, value: dropBounceTrigger)
 
             VStack(spacing: AppSpacing.xs) {
                 Text(isTargeted ? "放開以加入佇列" : "將錄音拖入視窗")
                     .font(.title3.weight(.semibold))
+                    .contentTransition(reduceMotion ? .identity : .interpolate)
                 Text("M4A、MP3、WAV、AAC、FLAC")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -138,11 +158,14 @@ struct DropZoneView: View {
                         .font(.system(size: 20, weight: .regular))
                         .symbolRenderingMode(.hierarchical)
                         .foregroundStyle(AppColors.accent)
+                        .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+                        .symbolEffect(.bounce, value: dropBounceTrigger)
                 }
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(isTargeted ? "放開以加入佇列" : "將錄音拖入視窗")
                     .font(.headline)
+                    .contentTransition(reduceMotion ? .identity : .interpolate)
                 Text("或按 ⌘O 選擇 · M4A、MP3、WAV、AAC、FLAC")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -163,10 +186,13 @@ struct DropZoneView: View {
                 .font(.system(size: 19, weight: .regular))
                 .symbolRenderingMode(.hierarchical)
                 .foregroundStyle(isTargeted ? AppColors.accent : AppColors.accent.opacity(0.85))
+                .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+                .symbolEffect(.bounce, value: dropBounceTrigger)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(isTargeted ? "放開以加入佇列" : "拖入更多錄音以加入佇列")
                     .font(AppTypography.rowTitle)
+                    .contentTransition(reduceMotion ? .identity : .interpolate)
                 Text("M4A、MP3、WAV、AAC、FLAC")
                     .font(.caption)
                     .foregroundStyle(.secondary)

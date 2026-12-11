@@ -6,6 +6,31 @@ struct QueueActionBar: View {
     @ObservedObject var viewModel: AppViewModel
 
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    enum BarMode: Equatable {
+        case active
+        case queued
+        case sleepOnly
+    }
+
+    static func resolveBarMode(hasActiveJob: Bool, hasQueuedJobs: Bool) -> BarMode {
+        if hasActiveJob {
+            return .active
+        }
+        if hasQueuedJobs {
+            return .queued
+        }
+        return .sleepOnly
+    }
+
+    static func resolveBarMode(for viewModel: AppViewModel) -> BarMode {
+        resolveBarMode(hasActiveJob: viewModel.hasActiveJob, hasQueuedJobs: viewModel.hasQueuedJobs)
+    }
+
+    private var barMode: BarMode {
+        Self.resolveBarMode(for: viewModel)
+    }
 
     static func shouldShow(for viewModel: AppViewModel) -> Bool {
         viewModel.hasQueuedJobs
@@ -23,20 +48,65 @@ struct QueueActionBar: View {
             VStack(alignment: .leading, spacing: AppSpacing.sm) {
                 if let until = viewModel.queueSleep.countdownUntil {
                     sleepCountdownBanner(until: until)
+                        .transition(
+                            AppMotion.transition(
+                                .appBlurScale(radius: 4, scale: 0.98, yOffset: 4),
+                                reduceMotion: reduceMotion
+                            )
+                        )
                 } else if let sleepMessage = viewModel.queueSleep.message {
                     sleepMessageBanner(message: sleepMessage)
+                        .transition(
+                            AppMotion.transition(
+                                .appBlurScale(radius: 4, scale: 0.98, yOffset: 4),
+                                reduceMotion: reduceMotion
+                            )
+                        )
                 }
 
-                if viewModel.hasActiveJob {
+                switch barMode {
+                case .active:
                     activeBarContent
-                } else if viewModel.hasQueuedJobs {
+                        .transition(
+                            AppMotion.transition(
+                                .appBlurScale(radius: 4, scale: 0.985),
+                                reduceMotion: reduceMotion
+                            )
+                        )
+                case .queued:
                     queuedBarContent
+                        .transition(
+                            AppMotion.transition(
+                                .appBlurScale(radius: 4, scale: 0.985),
+                                reduceMotion: reduceMotion
+                            )
+                        )
+                case .sleepOnly:
+                    EmptyView()
                 }
             }
             .frame(maxWidth: 920, alignment: .leading)
             .padding(.horizontal, AppSpacing.xxl)
             .padding(.vertical, AppSpacing.md)
             .frame(maxWidth: .infinity)
+            .clipped()
+            .animation(AppMotion.resolved(AppMotion.layout, reduceMotion: reduceMotion), value: barMode)
+            .animation(
+                AppMotion.resolved(AppMotion.layout, reduceMotion: reduceMotion),
+                value: viewModel.queueSleep.countdownUntil != nil
+            )
+            .animation(
+                AppMotion.resolved(AppMotion.layout, reduceMotion: reduceMotion),
+                value: viewModel.queueSleep.message
+            )
+            .animation(
+                AppMotion.resolved(AppMotion.layout, reduceMotion: reduceMotion),
+                value: hasCloudRecoveryPausedJob
+            )
+            .animation(
+                AppMotion.resolved(AppMotion.layout, reduceMotion: reduceMotion),
+                value: isSplittingAudio
+            )
         }
         .adaptiveGlassSurface(in: Rectangle())
     }
@@ -65,6 +135,8 @@ struct QueueActionBar: View {
                     .font(AppTypography.rowMeta)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                    .contentTransition(reduceMotion ? .identity : .numericText())
+                    .animation(AppMotion.resolved(AppMotion.snappy, reduceMotion: reduceMotion), value: count)
 
                 if hasCloudRecoveryPausedJob {
                     Label(
@@ -74,6 +146,12 @@ struct QueueActionBar: View {
                     .font(.caption)
                     .foregroundStyle(AppColors.warning)
                     .lineLimit(2)
+                    .transition(
+                        AppMotion.transition(
+                            .appBlurScale(radius: 4, scale: 0.98, yOffset: 4),
+                            reduceMotion: reduceMotion
+                        )
+                    )
                 }
 
                 sleepCheckbox
@@ -115,12 +193,20 @@ struct QueueActionBar: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
+                    .contentTransition(reduceMotion ? .identity : .numericText())
+                    .animation(AppMotion.resolved(AppMotion.snappy, reduceMotion: reduceMotion), value: queuedCount)
                 }
 
                 if isSplittingAudio {
                     Text("正在切分音檔…")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .transition(
+                            AppMotion.transition(
+                                .appBlurScale(radius: 4, scale: 0.98, yOffset: 4),
+                                reduceMotion: reduceMotion
+                            )
+                        )
                 }
 
                 sleepCheckbox

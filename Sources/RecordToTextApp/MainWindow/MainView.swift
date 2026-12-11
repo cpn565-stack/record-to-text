@@ -5,11 +5,14 @@ import UniformTypeIdentifiers
 
 struct MainView: View {
     @ObservedObject var viewModel: AppViewModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isDropTargeted = false
     @State private var logExpansion = JobLogExpansionState()
     @State private var recentDiagnosticsExpansion = JobLogExpansionState()
 
     var body: some View {
+        let showsQueueActionBar = QueueActionBar.shouldShow(for: viewModel)
+
         ScrollView {
             VStack(alignment: .leading, spacing: AppSpacing.xl) {
                 if let error = viewModel.jobPersistenceError {
@@ -35,9 +38,18 @@ struct MainView: View {
         }
         .background(AppColors.canvas)
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if QueueActionBar.shouldShow(for: viewModel) {
-                QueueActionBar(viewModel: viewModel)
+            ZStack(alignment: .bottom) {
+                if showsQueueActionBar {
+                    QueueActionBar(viewModel: viewModel)
+                        .transition(
+                            AppMotion.transition(
+                                .move(edge: .bottom).combined(with: .opacity),
+                                reduceMotion: reduceMotion
+                            )
+                        )
+                }
             }
+            .animation(AppMotion.resolved(AppMotion.layout, reduceMotion: reduceMotion), value: showsQueueActionBar)
         }
         .contentShape(Rectangle())
         // Keep one file-drop destination on the entire viewport, including
@@ -47,22 +59,32 @@ struct MainView: View {
             handleFileDrop(providers)
         }
         .overlay {
-            if isDropTargeted {
-                RoundedRectangle(cornerRadius: AppRadius.composer)
-                    .strokeBorder(AppColors.accent, lineWidth: 2)
-                    .padding(AppSpacing.xs)
-                    .overlay(alignment: .top) {
-                        Label("放開以加入錄音佇列", systemImage: "arrow.down.doc.fill")
-                            .font(.callout.weight(.semibold))
-                            .foregroundStyle(AppColors.accent)
-                            .padding(.horizontal, AppSpacing.lg)
-                            .padding(.vertical, 10)
-                            .adaptiveGlassSurface(in: Capsule())
-                            .padding(.top, AppSpacing.md)
-                    }
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
+            ZStack(alignment: .top) {
+                if isDropTargeted {
+                    RoundedRectangle(cornerRadius: AppRadius.composer)
+                        .strokeBorder(AppColors.accent, lineWidth: 2)
+                        .padding(AppSpacing.xs)
+                        .transition(.opacity)
+
+                    Label("放開以加入錄音佇列", systemImage: "arrow.down.doc.fill")
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(AppColors.accent)
+                        .padding(.horizontal, AppSpacing.lg)
+                        .padding(.vertical, 10)
+                        .adaptiveGlassSurface(in: Capsule())
+                        .padding(.top, AppSpacing.md + AppSpacing.xs)
+                        .transition(
+                            AppMotion.transition(
+                                .appBlurScale(radius: 6, scale: 0.94, yOffset: -8),
+                                reduceMotion: reduceMotion
+                            )
+                        )
+                }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .animation(AppMotion.resolved(AppMotion.snappy, reduceMotion: reduceMotion), value: isDropTargeted)
         }
         .navigationSubtitle(navigationSubtitleText)
         .toolbar {
