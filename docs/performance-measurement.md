@@ -1,16 +1,18 @@
-# Workspace presentation performance measurement — v2
+# Workspace presentation performance measurement — v3
 
-這個 harness 為 UXR-18 提供可重現的**呈現層比較證據**。v2 量測 **initially-expanded workspace render proxy**：在同一台 Apple Silicon Mac，使用原生 `NSWindow`、固定尺寸 container、`NSHostingView<MainView>`，比較兩版一開始就展開歷史的合成工作畫面。
+這個 harness 為 UXR-18 提供可重現的**呈現層比較證據**。v3 量測 **initially-expanded workspace render proxy**：在同一台 Apple Silicon Mac，使用原生 `NSWindow`、固定尺寸 container、`NSHostingView<MainView>`，比較兩版一開始就展開歷史的合成工作畫面。
 
 這個初始狀態只存在於 runner 建立的臨時 measurement worktrees。正式 App 仍預設收合較早歷史；呼叫者的 checkout、HEAD 與產品檔案不會被改寫。這不是預設收合畫面的首次互動時間，也不是完整的正式 App 冷啟動、所有主執行緒卡頓、VoiceOver、鍵盤旅程或 WindowServer 幀率測量。報告固定標示 `partial_evidence_not_full_UXR18_acceptance`。
 
-## 為什麼有 v2
+## 為什麼有 v3
 
 [v1 的實際 CI 結果](https://github.com/cpn565-stack/record-to-text/actions/runs/48767728237)顯示：20 次 process 都能掛載可見原生內容，但 AX 按鈕準備沒有證實展開歷史，native scroll range 只有 0–25 pt。因此 v1 的 progress、scroll、peak RSS 比較標為 inconclusive，不能把它當成已展開 100／500 列的證據。
 
-v2 移除 AX press 依賴，改用兩版完全相同、可稽核的初始 UI 狀態 patch，並要求實際 native extent 和移動距離符合條件。另將測量用 test target 限制為同一份 harness，避免 Release 最佳化不相關回歸測試；正式完整測試仍由一般 CI 執行。
+v2 已改用兩版相同、可稽核的初始 UI 狀態 patch，並將測量用 test target 限制為同一份 harness。但 [v2 實際結果](https://github.com/cpn565-stack/record-to-text/actions/runs/48773106997)顯示，候選版初始 native document extent 估計較小，捲動後才達到完整範圍：100 筆由約 1,151–1,274 pt 增至約 5,500 pt，500 筆由約 5,031–5,243 pt 增至約 28,300 pt。所有輪次都有 29 次位置變化。把整份文件的 extent 下限放進首次呈現條件，對尚未走訪 lazy rows 的場景不成立；v2 候選約 10 秒的數值包含等待此門檻的 deadline，不能解讀為產品首次呈現回歸。
 
-v1 原始檔及摘要仍可保留、閱讀與重新彙整。v2 reader 依 manifest 選擇版本，拒絕混用不同版本的 raw JSON；不能將 v1/v2 或不同 runner 的候選數值當成 paired before/after 改善。最終 v2 比較只使用同一 run 內的 baseline/candidate。
+v3 僅修正這個 readiness 定義：可見視窗、onAppear、非零 native clip viewport、正值 scroll range，再完成有效 bitmap，即表示第一個可見內容已呈現。展開契約仍由相同的 source instrumentation，加上未改動的**捲動後** extent／span／位置變化下限確認。初始估計完整保留在 raw，作為診斷資料，不再要求它預先反映未走訪的 lazy rows。產品來源、測量資料量、樣本數、噪音與 10% 門檻均未改動。
+
+v1／v2 原始檔及摘要仍可保留、閱讀與按原版條件重新彙整。v3 reader 依 manifest 選擇版本，拒絕混用不同版本的 raw JSON；不能將不同 harness 版本或不同 runner 的候選數值當成 paired before/after 改善。v2 的 10 秒 deadline 結果保留為 inconclusive，不重新解讀成 v3 結果。最終 v3 比較只使用同一 run 內的 baseline/candidate。
 
 ## 固定條件
 
@@ -44,10 +46,10 @@ git worktree add --detach ../record-to-text-ui-baseline cc51ca8c53bfe756958e3938
 python3 scripts/measure-workspace-performance.py \
   --baseline ../record-to-text-ui-baseline \
   --candidate . \
-  --output /tmp/record-to-text-workspace-performance-v2
+  --output /tmp/record-to-text-workspace-performance-v3
 ```
 
-Runner 先驗證兩個 input worktrees 都沒有未提交或未追蹤變更、baseline HEAD 符合指定 commit，並從 candidate commit 讀取已提交的 v2 harness。若有未提交變更就拒絕，不悄悄改測另一版本。
+Runner 先驗證兩個 input worktrees 都沒有未提交或未追蹤變更、baseline HEAD 符合指定 commit，並從 candidate commit 讀取已提交的 v3 harness。若有未提交變更就拒絕，不悄悄改測另一版本。
 
 接著從這兩個固定 commit 建立**各自獨立的臨時 detached worktree**。所有 build、harness 複製及下列 instrumentation 都只發生在臨時 worktrees；呼叫者的 `--candidate .` 不會被 patch 或拿來 build。正常結束、build/test 失敗及 Python 例外都會經過 `finally` 移除本次建立的臨時 worktrees；cleanup 狀態寫入 manifest。硬性終止主機／process 無法保證執行 finally，但仍不會改寫 input 來源檔。
 
@@ -66,14 +68,14 @@ swift test -c release -Xswiftc -DDEBUG \
   --filter WorkspacePerformanceTests/testMeasureWorkspacePresentation --skip-build
 ```
 
-每個大小的奇數輪按 baseline→candidate 執行，偶數輪按 candidate→baseline 執行。這降低固定先後順序的偏差，但不清除 OS／檔案快取，也不保證沒有 runner 或熱節流噪音。v2 每次都建立乾淨測量 worktrees 並 build，因此沒有 runner 層的 `--skip-build` 選項。
+每個大小的奇數輪按 baseline→candidate 執行，偶數輪按 candidate→baseline 執行。這降低固定先後順序的偏差，但不清除 OS／檔案快取，也不保證沒有 runner 或熱節流噪音。v3 每次都建立乾淨測量 worktrees 並 build，因此沒有 runner 層的 `--skip-build` 選項。
 
 預設 build timeout 為每版 1,800 秒，每次量測 timeout 為 180 秒，可用 `--build-timeout`、`--run-timeout` 調整。每個 timeout 只終止該次呼叫的 process group，避免殘留編譯／XCTest process 干擾後續輪次。
 
 若需要重新彙整，這一步不需要 macOS：
 
 ```bash
-python3 scripts/measure-workspace-performance.py --summarize /tmp/record-to-text-workspace-performance-v2
+python3 scripts/measure-workspace-performance.py --summarize /tmp/record-to-text-workspace-performance-v3
 ```
 
 不要覆寫既有結果目錄。已有 `manifest.json` 時 runner 會要求換目錄，保留上一輪證據。
@@ -82,7 +84,7 @@ python3 scripts/measure-workspace-performance.py --summarize /tmp/record-to-text
 
 | JSON 欄位 | 測量區間 | 限制 |
 | --- | --- | --- |
-| `initially_expanded_render_proxy_ms` | 建立 window／container／hosting view 起，到 `onAppear`、native scroll extent 達下限，最後完成一次 bitmap `cacheDisplay` | 一開始就展開的 fixture；不是預設收合畫面、App process launch 或真人首次互動；包含 1 ms readiness polling 排程 |
+| `initially_expanded_render_proxy_ms` | 建立 window／container／hosting view 起，到 `onAppear`、非零 native clip viewport 與正值 scroll range，最後完成一次 bitmap `cacheDisplay` | 一開始就展開的 fixture；不是預設收合畫面、App process launch 或真人首次互動；包含 1 ms readiness polling 排程 |
 | `mount_construct_sync_ms` | 同步建立及掛載 visible window | 不包含後續排程與 display |
 | `mount_layout_and_draw_sections_ms` | readiness loop 各次同步 layout/display，及最後 bitmap draw | 不包含 loop 間的 await／polling |
 | `active_progress_publish_ms` | 10 次共同 DEBUG seam 的同步 array／active-ID publication | 不是真正 engine callback；seam 重新指定整個 job array 及同一 active ID |
@@ -92,9 +94,9 @@ python3 scripts/measure-workspace-performance.py --summarize /tmp/record-to-text
 | `peak_rss_*_bytes` | Darwin `getrusage(RUSAGE_SELF).ru_maxrss` 的 process lifetime high-water mark | 包含獨立 harness XCTest、合成 fixture、AppKit 與 bitmap；不是 App 單獨 footprint |
 | `max_instrumented_sync_section_ms` | 分開計時的同步 mount／publish／layout／scroll 區段最大值 | 未覆蓋所有 run-loop callbacks，不能證明不存在其他 >100 ms 卡頓 |
 
-Mount readiness 的輪詢 deadline 為 10 秒，固定 250 ms settling 在 mount 計時之後。展開驗證不再依賴 AX：除 source-fixture 契約外，初始和捲動時的 native scroll range 都須至少達到每筆歷史 20 pt，即 100 筆 ≥2,000 pt、500 筆 ≥10,000 pt；30 次操作至少有 20 次位置改變，實際觀察到的位置 span 至少達 range 下限的一半。這個保守門檻用來排除 v1 實際只有 0–25 pt 的折疊假場景，不是 row-height 或效能驗收門檻。
+Mount readiness 的輪詢 deadline 為 10 秒，固定 250 ms settling 在 mount 計時之後。展開驗證不再依賴 AX：除 source-fixture 契約外，完成捲動後的 native scroll range 須至少達到每筆歷史 20 pt，即 100 筆 ≥2,000 pt、500 筆 ≥10,000 pt；30 次操作至少有 20 次位置改變，實際觀察到的位置 span 至少達 range 下限的一半。這個保守門檻用來排除 v1 實際只有 0–25 pt 的折疊假場景，不是 row-height 或效能驗收門檻。
 
-Extent、移動距離或位置變化不足時，保留 raw 並將 v2 比較標為 inconclusive。Native scroll／extent 只證明畫面具有相應範圍，不代表全部 500 列同時常駐或所有內容已人工驗證。
+Extent、移動距離或位置變化不足時，保留 raw 並將 v3 比較標為 inconclusive。Native scroll／extent 只證明畫面具有相應範圍，不代表全部 500 列同時常駐或所有內容已人工驗證。
 
 Window 以 visible、固定 container 掛載，避免 detached hosting view 沒有有效內容的假量測。Key-window 和 application-active 必須在同一輪前後、兩版所有輪次保持一致，否則比較 inconclusive。兩者都為 false 時仍可比較該背景視窗場景，但不能當成前景 accent、對比或真人互動證據。Bitmap 只涵蓋 content view，不是完整 titlebar／toolbar 或 WindowServer 提交證據。
 

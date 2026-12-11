@@ -15,7 +15,7 @@ private final class PerformanceMountProbe {
     var didAppear = false
 }
 
-/// The v2 runner copies this file into isolated measurement worktrees and seeds
+/// The v3 runner copies this file into isolated measurement worktrees and seeds
 /// the common older-history State to true there. Product defaults stay intact.
 @MainActor
 final class WorkspacePerformanceTests: XCTestCase {
@@ -34,8 +34,8 @@ final class WorkspacePerformanceTests: XCTestCase {
         }
         let resultPath = try XCTUnwrap(environment["RECORD_TO_TEXT_PERF_RESULT"])
         let sourceFixture = try XCTUnwrap(environment["RECORD_TO_TEXT_PERF_SOURCE_FIXTURE"])
-        guard sourceFixture == "initially-expanded-v2" else {
-            XCTFail("Use the audited v2 runner's initially-expanded source fixture")
+        guard sourceFixture == "initially-expanded-v3" else {
+            XCTFail("Use the audited v3 runner's initially-expanded source fixture")
             return
         }
         let uiPatchHash = try XCTUnwrap(environment["RECORD_TO_TEXT_PERF_UI_PATCH_SHA256"])
@@ -103,8 +103,8 @@ final class WorkspacePerformanceTests: XCTestCase {
         XCTAssertFalse(model.manualDrainRequested)
 
         let peakBeforeMount = peakRSSBytes()
-        // A conservative 20 pt per completed row separates a real expanded
-        // document from the observed v1 collapsed range of only 0–25 pt.
+        // A conservative 20 pt per row verifies the document after scrolling.
+        // Lazy stacks may underestimate total height before rows are visited.
         let minimumScrollRange = Double(historyCount) * 20
         let mountStart = clock()
         let size = NSSize(width: 900, height: 780)
@@ -138,7 +138,7 @@ final class WorkspacePerformanceTests: XCTestCase {
             window.displayIfNeeded()
             mountLayoutMS.append(milliseconds(since: layoutStart))
             mountReady = window.isVisible && mountProbe.didAppear
-                && nativeScrollRange(largestScrollView(in: hosting)) >= minimumScrollRange
+                && hasVisibleScrollableViewport(largestScrollView(in: hosting))
             if mountReady { break }
         } while ProcessInfo.processInfo.systemUptime < mountDeadline
         let drawStart = clock()
@@ -146,6 +146,9 @@ final class WorkspacePerformanceTests: XCTestCase {
         mountLayoutMS.append(milliseconds(since: drawStart))
         let mountMS = milliseconds(since: mountStart)
         let peakAfterMount = peakRSSBytes()
+        let mountedScroll = largestScrollView(in: hosting)
+        let mountViewportSize = mountedScroll?.contentView.bounds.size ?? .zero
+        let mountScrollRange = nativeScrollRange(mountedScroll)
         let keyWindowAtMount = window.isKeyWindow
         let applicationActiveAtMount = NSApplication.shared.isActive
 
@@ -204,14 +207,13 @@ final class WorkspacePerformanceTests: XCTestCase {
         XCTAssertEqual(model.activeJob?.stage, .transcribing)
         let positionChanges = zip(scrollPositions, scrollPositions.dropFirst()).filter { abs($0.0 - $0.1) > 0.5 }.count
         let observedScrollSpan = (scrollPositions.max() ?? 0) - (scrollPositions.min() ?? 0)
-        let historyExpanded = initialScrollRange >= minimumScrollRange
-            && scrollRange >= minimumScrollRange && positionChanges >= 20
+        let historyExpanded = scrollRange >= minimumScrollRange && positionChanges >= 20
             && observedScrollSpan >= minimumScrollRange * 0.5
         let maximumSyncMS = ([constructMS] + mountLayoutMS + publishMS + layoutMS + scrollLayoutMS).max() ?? constructMS
 
         let report: [String: Any] = [
-            "schema_version": 2,
-            "harness_version": "workspace-presentation-v2",
+            "schema_version": 3,
+            "harness_version": "workspace-presentation-v3",
             "variant": environment["RECORD_TO_TEXT_PERF_VARIANT"] ?? "unspecified",
             "round": Int(environment["RECORD_TO_TEXT_PERF_ROUND"] ?? "0") ?? 0,
             "history_count": historyCount,
@@ -255,6 +257,10 @@ final class WorkspacePerformanceTests: XCTestCase {
                 "startup_inventory_settled": inventorySettled,
                 "visible_window": window.isVisible,
                 "mount_readiness_verified": mountReady,
+                "view_did_appear": mountProbe.didAppear,
+                "mount_viewport_width_points": Double(mountViewportSize.width),
+                "mount_viewport_height_points": Double(mountViewportSize.height),
+                "mount_scroll_range_points": mountScrollRange,
                 "main_thread_confirmed": pthread_main_np() == 1,
                 "window_key_at_mount": keyWindowAtMount,
                 "application_active_at_mount": applicationActiveAtMount,
@@ -271,7 +277,7 @@ final class WorkspacePerformanceTests: XCTestCase {
                 "manual_queue_start_requested": model.manualDrainRequested
             ] as [String: Any],
             "metric_definitions": [
-                "initially_expanded_render_proxy_ms": "Initially-expanded workspace wall time from visible NSWindow/fixed-container/NSHostingView construction until onAppear plus native scroll extent of at least 20 pt per history row, then bitmap cacheDisplay. The common audited source fixture seeds older history true; this is not the default collapsed workspace or launch-to-first-interaction. Includes 1 ms readiness polling, excludes fixture preparation and later async availability.",
+                "initially_expanded_render_proxy_ms": "Initially-expanded first-visible-content wall time from visible NSWindow/fixed-container/NSHostingView construction until onAppear plus a nonzero native clip viewport and positive scroll range, then bitmap cacheDisplay. Initial lazy document-height estimates need not cover every row; the unchanged post-scroll extent/span/movement checks separately verify the expanded fixture. This is not the default collapsed workspace or launch-to-first-interaction. Includes 1 ms readiness polling, excludes fixture preparation and later async availability.",
                 "active_progress_publish_ms": "10 MainActor synchronous array/active-ID publications through the shared DEBUG fixture seam in the initially-expanded workspace; engine execution is absent.",
                 "active_progress_layout_ms": "10 MainActor synchronous forced layoutSubtreeIfNeeded + displayIfNeeded sections after one Task.yield per update; deferred SwiftUI/CA work outside the section is excluded.",
                 "active_update_to_layout_wall_proxy_ms": "Publication-to-layout wall time including Task.yield scheduling; not continuous main-thread blocking.",
@@ -344,6 +350,12 @@ final class WorkspacePerformanceTests: XCTestCase {
     private func nativeScrollRange(_ scroll: NSScrollView?) -> Double {
         guard let scroll, let document = scroll.documentView else { return 0 }
         return Double(max(0, document.bounds.height - scroll.contentView.bounds.height))
+    }
+
+    private func hasVisibleScrollableViewport(_ scroll: NSScrollView?) -> Bool {
+        guard let scroll else { return false }
+        return scroll.contentView.bounds.width > 0 && scroll.contentView.bounds.height > 0
+            && nativeScrollRange(scroll) > 0
     }
 
     private func peakRSSBytes() -> Int64 {

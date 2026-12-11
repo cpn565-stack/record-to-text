@@ -27,8 +27,9 @@ import time
 
 
 HARNESS = Path("Tests/RecordToTextCoreTests/WorkspacePerformanceTests.swift")
-HARNESS_VERSION = "workspace-presentation-v2"
-SOURCE_FIXTURE = "initially-expanded-v2"
+HARNESS_VERSION = "workspace-presentation-v3"
+SCHEMAS = {"workspace-presentation-v1": 1, "workspace-presentation-v2": 2, HARNESS_VERSION: 3}
+SOURCE_FIXTURE = "initially-expanded-v3"
 UI_SOURCE = Path("Sources/RecordToTextApp/MainWindow/JobListView.swift")
 UI_NEEDLE = "    @State private var isOlderHistoryExpanded = false\n"
 UI_REPLACEMENT = "    @State private var isOlderHistoryExpanded = true\n"
@@ -197,9 +198,9 @@ def read_run(directory: Path, entry: dict[str, object], version: str) -> tuple[d
         return None, f"test process exit code {entry.get('exit_code')}"
     try:
         data = json.loads((directory / str(entry["result"])).read_text(encoding="utf-8"))
-        expected_schema = 2 if version == HARNESS_VERSION else 1
+        expected_schema = SCHEMAS[version]
         if data["schema_version"] != expected_schema or data["harness_version"] != version:
-            raise ValueError("Mixed or unsupported harness schema/version; v1 and v2 are not comparable")
+            raise ValueError("Mixed or unsupported harness schema/version; different versions are not comparable")
         for key in ("variant", "history_count", "round"):
             if data[key] != entry[key]:
                 raise ValueError(f"Result identity mismatch: {key}")
@@ -213,7 +214,7 @@ def read_run(directory: Path, entry: dict[str, object], version: str) -> tuple[d
             if type(data["quality"].get(key)) is not bool:
                 raise ValueError(f"Missing Boolean quality field: {key}")
         metrics = data["metrics"]
-        progress_count = 10 if version == HARNESS_VERSION else 50
+        progress_count = 50 if version == "workspace-presentation-v1" else 10
         for key in ("active_progress_publish_ms", "active_progress_layout_ms", "active_update_to_layout_wall_proxy_ms"):
             finite_numbers(metrics[key], progress_count)
         if data["configuration"]["progress_updates"] != progress_count:
@@ -222,11 +223,15 @@ def read_run(directory: Path, entry: dict[str, object], version: str) -> tuple[d
             raise ValueError("Scroll sample configuration mismatch")
         finite_numbers(metrics["scroll_layout_ms"])
         extent_keys = ["scroll_range_points", "scroll_position_changes"]
-        if version == HARNESS_VERSION:
+        if version != "workspace-presentation-v1":
             extent_keys += ["initial_scroll_range_points", "scroll_observed_span_points"]
+        if version == HARNESS_VERSION:
+            if type(data["quality"].get("view_did_appear")) is not bool:
+                raise ValueError("Missing Boolean quality field: view_did_appear")
+            extent_keys += ["mount_viewport_width_points", "mount_viewport_height_points", "mount_scroll_range_points"]
         for key in extent_keys:
             finite_numbers([data["quality"][key]], 1)
-        mount_key = "initially_expanded_render_proxy_ms" if version == HARNESS_VERSION else "mount_first_render_proxy_ms"
+        mount_key = "mount_first_render_proxy_ms" if version == "workspace-presentation-v1" else "initially_expanded_render_proxy_ms"
         for key in (mount_key, "peak_rss_process_bytes", "max_instrumented_sync_section_ms"):
             if not isinstance(metrics[key], (int, float)) or not math.isfinite(metrics[key]) or metrics[key] <= 0:
                 raise ValueError(f"Invalid scalar metric: {key}")
@@ -260,9 +265,10 @@ def metric_values(runs: list[dict[str, object]], key: str) -> list[float]:
 def summarize(directory: Path) -> dict[str, object]:
     manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
     version = manifest.get("harness_version", "workspace-presentation-v1")
-    if version not in ("workspace-presentation-v1", HARNESS_VERSION):
+    if version not in SCHEMAS:
         raise ValueError("Unsupported manifest harness version")
-    is_v2 = version == HARNESS_VERSION
+    uses_expanded_fixture = version != "workspace-presentation-v1"
+    is_v3 = version == HARNESS_VERSION
     grouped: dict[tuple[str, int], list[dict[str, object]]] = {}
     failures = []
     all_runs = []
@@ -297,9 +303,10 @@ def summarize(directory: Path) -> dict[str, object]:
         global_reasons.append("release build commands were not verified by this runner")
     if manifest.get("build_failures"):
         global_reasons.append("a worktree failed to build")
-    if is_v2:
+    if uses_expanded_fixture:
         audit = manifest.get("instrumentation", {})
-        audit_verified = manifest.get("source_fixture") == SOURCE_FIXTURE and all_runs
+        expected_fixture = SOURCE_FIXTURE if is_v3 else "initially-expanded-v2"
+        audit_verified = manifest.get("source_fixture") == expected_fixture and all_runs
         expected_hashes = {}
         for label in ("baseline", "candidate"):
             records = audit.get(label, [])
@@ -319,7 +326,7 @@ def summarize(directory: Path) -> dict[str, object]:
         for run in all_runs:
             config = run["configuration"]
             hashes = expected_hashes.get(run["variant"], {})
-            if (config.get("source_fixture") != SOURCE_FIXTURE
+            if (config.get("source_fixture") != expected_fixture
                     or config.get("ui_patch_sha256") != hashes.get(str(UI_SOURCE))
                     or config.get("package_patch_sha256") != hashes.get("Package.swift")):
                 audit_verified = False
@@ -335,7 +342,7 @@ def summarize(directory: Path) -> dict[str, object]:
 
     cases = []
     metric_names = (
-        "initially_expanded_render_proxy_ms" if is_v2 else "mount_first_render_proxy_ms",
+        "initially_expanded_render_proxy_ms" if uses_expanded_fixture else "mount_first_render_proxy_ms",
         "active_progress_layout_median_ms", "active_progress_layout_max_ms",
         "active_update_to_layout_wall_proxy_median_ms",
         "active_progress_publish_max_ms", "scroll_layout_median_ms", "peak_rss_process_bytes",
@@ -351,13 +358,18 @@ def summarize(directory: Path) -> dict[str, object]:
         if any(not run["quality"].get("visible_window") or not run["quality"].get("mount_readiness_verified")
                for run in baseline + candidate):
             quality_reasons.append("visible native mount readiness was not verified")
+        if is_v3 and any(not run["quality"]["view_did_appear"]
+                         or any(run["quality"][key] <= 0 for key in (
+                             "mount_viewport_width_points", "mount_viewport_height_points", "mount_scroll_range_points"))
+                         for run in baseline + candidate):
+            quality_reasons.append("first-visible native viewport readiness was not verified")
         if any(run["environment"].get("thermal_state", 0) >= 2 for run in baseline + candidate):
             quality_reasons.append("serious or critical thermal state observed")
         expanded = all(run["quality"]["history_expanded"] for run in baseline + candidate)
-        if is_v2:
+        if uses_expanded_fixture:
             expanded = bool(baseline and candidate) and expanded and all(
                 run["configuration"].get("minimum_scroll_range_points") == count * 20
-                and run["quality"].get("initial_scroll_range_points", 0) >= count * 20
+                and (is_v3 or run["quality"].get("initial_scroll_range_points", 0) >= count * 20)
                 and run["quality"].get("scroll_range_points", 0) >= count * 20
                 and run["quality"].get("scroll_observed_span_points", 0) >= count * 10
                 and run["quality"].get("scroll_position_changes", 0) >= 20
@@ -408,9 +420,9 @@ def summarize(directory: Path) -> dict[str, object]:
                                                      "assessment": stall_assessment}})
 
     summary = {
-        "schema_version": 2 if is_v2 else 1, "harness_version": version,
-        "scene": "initially-expanded workspace" if is_v2 else "legacy v1 workspace; expansion attempted via AX",
-        "progress_updates_per_process": 10 if is_v2 else 50,
+        "schema_version": SCHEMAS[version], "harness_version": version,
+        "scene": "initially-expanded workspace" if uses_expanded_fixture else "legacy v1 workspace; expansion attempted via AX",
+        "progress_updates_per_process": 10 if uses_expanded_fixture else 50,
         "overall_status": "partial_evidence_not_full_UXR18_acceptance",
         "manifest": "manifest.json", "cases": cases, "failed_runs": failures,
         "distribution_policy": {"rounds_per_variant_and_count": ROUNDS, "unstable_if_population_cv_above": MAX_CV,
@@ -424,7 +436,7 @@ def summarize(directory: Path) -> dict[str, object]:
                         "Process RSS includes the XCTest process and synthetic fixture objects.",
                         "Publication-to-layout wall proxy includes Task.yield scheduling and deferred work, not continuous main-thread blocking.",
                         "A visible background window does not establish foreground interaction or contrast behavior.",
-                        "Do not compare v1 and v2, or candidate measurements on different runners, as paired before/after evidence.",
+                        "Do not compare different harness versions, or candidate measurements on different runners, as paired before/after evidence.",
                         "10% assessments apply only to named proxies; they do not pass the complete specification."],
     }
     save_json(directory / "summary.json", summary)
@@ -479,14 +491,14 @@ def run_comparison(args: argparse.Namespace) -> int:
     # Read the committed harness, never an uncommitted caller-side source file.
     payload = subprocess.check_output(["git", "show", f"{revisions['candidate']}:{HARNESS}"], cwd=inputs["candidate"])
     if HARNESS_VERSION.encode("utf-8") not in payload:
-        raise ValueError("Candidate commit does not contain the v2 harness")
+        raise ValueError("Candidate commit does not contain the v3 harness")
     env = {key: value for key, value in os.environ.items() if not key.startswith("RECORD_TO_TEXT_PERF")}
     command = [args.swift, "test", "-c", "release", "-Xswiftc", "-DDEBUG", "--filter", FILTER]
     created_at = time.time()
     isolation = {"strategy": "temporary detached measurement worktrees; input worktrees are read-only",
                  "cleanup_complete": False, "cleanup_errors": []}
     manifest = {
-        "schema_version": 2, "harness_version": HARNESS_VERSION, "source_fixture": SOURCE_FIXTURE,
+        "schema_version": 3, "harness_version": HARNESS_VERSION, "source_fixture": SOURCE_FIXTURE,
         "created_at_epoch": created_at, "fixture_epoch": created_at,
         "baseline_revision": revisions["baseline"], "candidate_revision": revisions["candidate"],
         "harness_sha256": sha256(payload), "swift_version": capture([args.swift, "--version"]),
