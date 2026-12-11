@@ -116,6 +116,60 @@ final class HistoryPresentationTests: XCTestCase {
         XCTAssertEqual(HistoryDateBucket.resolve(lastYear, now: now, calendar: calendar).title, "2025年12月11日")
     }
 
+    func testDateLabelCacheResolvesEachLocalDayOnceAcrossProgressUpdates() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "Asia/Taipei"))
+        let now = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 11, hour: 12)))
+        let dates: [Date?] = (0..<500).map { now.addingTimeInterval(-Double($0 + 48) * 3_600) }
+        let uniqueDays = Set(dates.compactMap { $0 }.map { calendar.startOfDay(for: $0) })
+        let cache = HistoryDateLabelCache()
+        let initial = cache.buckets(for: dates, now: now, calendar: calendar)
+
+        for _ in 0..<50 {
+            XCTAssertEqual(cache.buckets(for: dates, now: now, calendar: calendar), initial)
+        }
+        XCTAssertEqual(cache.labelResolutionCount, uniqueDays.count)
+        XCTAssertEqual(cache.cachedDayCount, uniqueDays.count)
+        XCTAssertEqual(cache.buckets(for: [nil], now: now, calendar: calendar).first?.title, "時間未記錄")
+        XCTAssertEqual(cache.labelResolutionCount, uniqueDays.count)
+    }
+
+    func testDateLabelCacheInvalidatesAtLocalMidnightAndCalendarChanges() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "Asia/Taipei"))
+        calendar.locale = Locale(identifier: "zh_Hant_TW")
+        let now = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 11, hour: 0, minute: 5)))
+        let recorded = now.addingTimeInterval(-600)
+        let cache = HistoryDateLabelCache()
+        XCTAssertEqual(cache.buckets(for: [recorded], now: now, calendar: calendar).first?.title, "昨天")
+        XCTAssertEqual(cache.buckets(for: [recorded], now: now.addingTimeInterval(3_600), calendar: calendar).first?.title, "昨天")
+        XCTAssertEqual(cache.labelResolutionCount, 1)
+
+        let tomorrow = try XCTUnwrap(calendar.date(byAdding: .day, value: 1, to: now))
+        XCTAssertEqual(cache.buckets(for: [recorded], now: tomorrow, calendar: calendar).first?.title, "12月10日")
+        XCTAssertEqual(cache.labelResolutionCount, 2)
+
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        XCTAssertEqual(cache.buckets(for: [recorded], now: now, calendar: calendar).first?.title, "今天")
+        XCTAssertEqual(cache.labelResolutionCount, 3)
+        calendar.locale = Locale(identifier: "en_US")
+        XCTAssertEqual(cache.buckets(for: [recorded], now: now, calendar: calendar).first?.title, "今天")
+        XCTAssertEqual(cache.labelResolutionCount, 4)
+        XCTAssertEqual(cache.cachedDayCount, 1)
+    }
+
+    func testDateLabelCacheHasBoundedRetention() {
+        let cache = HistoryDateLabelCache(capacity: 3)
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let dates: [Date?] = (1...10).map { now.addingTimeInterval(-Double($0) * 86_400) }
+        let buckets = cache.buckets(for: dates, now: now, calendar: calendar)
+        XCTAssertEqual(buckets.count, dates.count)
+        XCTAssertEqual(cache.labelResolutionCount, 10)
+        XCTAssertEqual(cache.cachedDayCount, 3)
+    }
+
     func testAvailabilityLookupFindsSixthResultOffMainThreadAndStopsThere() async {
         let candidates = (0..<8).map { HistoryOutputCandidate(id: UUID(), path: "/output/\($0).txt") }
         let result = await HistoryOutputResolver.resolve(candidates) { path in

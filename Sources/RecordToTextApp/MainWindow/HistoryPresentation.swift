@@ -114,6 +114,56 @@ struct HistoryDateBucket: Hashable, Identifiable {
     }
 }
 
+/// One view's bounded memo of date labels, never job data or persisted UI state.
+/// Calendar equality includes its time zone and locale. Re-evaluating the local
+/// day on each grouping pass also invalidates relative labels after midnight.
+final class HistoryDateLabelCache {
+    private struct Context: Equatable {
+        let localDay: Date
+        let calendar: Calendar
+    }
+
+    private let capacity: Int
+    private var context: Context?
+    private var labels: [Date: HistoryDateBucket] = [:]
+    private var insertionOrder: [Date] = []
+    private(set) var labelResolutionCount = 0
+
+    var cachedDayCount: Int { labels.count }
+
+    init(capacity: Int = 512) {
+        self.capacity = max(1, capacity)
+    }
+
+    func buckets(
+        for dates: [Date?],
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> [HistoryDateBucket] {
+        let currentContext = Context(localDay: calendar.startOfDay(for: now), calendar: calendar)
+        if currentContext != context {
+            context = currentContext
+            labels.removeAll(keepingCapacity: true)
+            insertionOrder.removeAll(keepingCapacity: true)
+        }
+
+        return dates.map { date in
+            guard let date else { return HistoryDateBucket(day: nil, title: "時間未記錄") }
+            let day = calendar.startOfDay(for: date)
+            if let cached = labels[day] { return cached }
+
+            let bucket = HistoryDateBucket.resolve(date, now: now, calendar: calendar)
+            labelResolutionCount += 1
+            if labels.count == capacity {
+                labels.removeValue(forKey: insertionOrder.removeFirst())
+            }
+            labels[day] = bucket
+            insertionOrder.append(day)
+            return bucket
+        }
+    }
+}
+
 /// Reviewable results retain a discoverable document action even when they are
 /// not the recommended complete output. Availability and keyboard disclosure
 /// continue to come from the common row policy.

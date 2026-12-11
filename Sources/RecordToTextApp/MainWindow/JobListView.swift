@@ -25,6 +25,7 @@ struct JobListView: View {
     @State private var hasReportedOutput = false
     @State private var outputLookupTask: Task<Void, Never>?
     @State private var historyOrderCache = HistoryOrderCache()
+    @State private var historyDateLabelCache = HistoryDateLabelCache()
 
     struct ListStructureSignature: Equatable {
         let activeIDs: [UUID]
@@ -177,7 +178,7 @@ struct JobListView: View {
                         olderOutputShortcut(olderResult)
                     }
 
-                    ForEach(Self.dateSections(primarySlice)) { section in
+                    ForEach(Self.dateSections(primarySlice, labelCache: historyDateLabelCache)) { section in
                         historyDateHeading(section.bucket.title)
                         VStack(spacing: 0) {
                             ForEach(section.items) { item in
@@ -207,7 +208,7 @@ struct JobListView: View {
                         .accessibilityValue(isOlderHistoryExpanded ? "已展開" : "已收合")
                         if isOlderHistoryExpanded {
                             LazyVStack(alignment: .leading, spacing: 0) {
-                                ForEach(Self.dateSections(olderSlice)) { section in
+                                ForEach(Self.dateSections(olderSlice, labelCache: historyDateLabelCache)) { section in
                                     historyDateHeading(section.bucket.title)
                                     ForEach(section.items) { item in
                                         finishedRow(for: item, primaryCompletedID: primaryCompletedID)
@@ -281,12 +282,12 @@ struct JobListView: View {
         var id: Date? { bucket.id }
     }
 
-    private static func dateSections(_ items: [FinishedJobItem]) -> [DateSection] {
+    private static func dateSections(_ items: [FinishedJobItem], labelCache: HistoryDateLabelCache) -> [DateSection] {
         var sections: [DateSection] = []
         let now = Date()
         let calendar = Calendar.current
-        for item in items {
-            let bucket = HistoryDateBucket.resolve(item.recordedDate, now: now, calendar: calendar)
+        let buckets = labelCache.buckets(for: items.map(\.recordedDate), now: now, calendar: calendar)
+        for (item, bucket) in zip(items, buckets) {
             if sections.last?.bucket.id == bucket.id, !sections.isEmpty {
                 sections[sections.count - 1].items.append(item)
             } else {
