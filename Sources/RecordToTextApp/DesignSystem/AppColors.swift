@@ -27,7 +27,7 @@ enum AppColors {
         }
     })
     static let cardBackground = Color(nsColor: .controlBackgroundColor)
-    static let insetSurface = Color(nsColor: .textBackgroundColor).opacity(0.65)
+    static let insetSurface = Color(nsColor: .textBackgroundColor)
 
     static func cardBorder(colorSchemeContrast: ColorSchemeContrast = .standard) -> Color {
         let opacity = colorSchemeContrast == .increased ? 0.9 : 0.35
@@ -43,10 +43,32 @@ enum AppColors {
     static let activeRowTintOpacity: Double = 0.05
 }
 
+/// Materials belong to controls and chrome. Content surfaces stay opaque.
+enum AppSurfacePolicy {
+    static func usesOpaqueBackground(reduceTransparency: Bool, contrast: ColorSchemeContrast) -> Bool {
+        reduceTransparency || contrast == .increased
+    }
+}
+
+private struct AdaptiveMaterialSurface<S: Shape>: ViewModifier {
+    let shape: S
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    func body(content: Content) -> some View {
+        content.background {
+            if AppSurfacePolicy.usesOpaqueBackground(reduceTransparency: reduceTransparency, contrast: contrast) {
+                shape.fill(AppColors.cardBackground)
+            } else {
+                shape.fill(.regularMaterial)
+            }
+        }
+    }
+}
+
 extension View {
-    /// Applies a subtle material surface on macOS 14+; converged to a single branch
-    /// until native glass is adopted under a future macOS 26 SDK target.
+    /// macOS 14 material with an opaque accessibility fallback. No Liquid Glass API is required.
     func adaptiveGlassSurface<S: Shape>(in shape: S) -> some View {
-        self.background(.regularMaterial, in: shape)
+        modifier(AdaptiveMaterialSurface(shape: shape))
     }
 }

@@ -72,17 +72,19 @@ struct ToolbarModelMenu: View {
                     .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
                 Text(JobModelDisplayHelper.currentEngineSummary(viewModel.settings))
                     .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: 260, alignment: .leading)
             }
             .font(AppTypography.chipLabel)
         }
         .menuStyle(.button)
         .buttonStyle(.bordered)
         .buttonBorderShape(.capsule)
-        .fixedSize()
+        .fixedSize(horizontal: false, vertical: true)
         .help(modelMenuHelpText)
         .accessibilityLabel("轉錄模型")
         .accessibilityValue(JobModelDisplayHelper.currentEngineSummary(viewModel.settings))
-        .accessibilityHint("切換新錄音與等待中工作的後端與模型")
+        .accessibilityHint("切換新錄音與一般等待工作的後端與模型；執行中與續跑工作保留原設定")
     }
 
     @ViewBuilder
@@ -130,7 +132,7 @@ struct ToolbarModelMenu: View {
     }
 
     private var modelMenuHelpText: String {
-        "新加入與等待中的工作會套用最新選擇；雲端中斷工作切換引擎／模型後點重送亦可改用新設定續跑。"
+        "套用至一般等待工作與下一筆錄音。執行中、檢查點與續跑工作保留原設定；詞庫、背景與輸出保留加入時內容。"
     }
 }
 
@@ -196,12 +198,12 @@ struct ToolbarThinkingMenu: View {
             .help(
                 isXHigh
                     ? "目前思考強度：極高（⚠️ 長錄音易耗盡 64K 輸出上限或超時，建議改用中或高）"
-                    : "本次雲端任務的 Gemini 思考強度（切換後對新錄音與尚未開始的等待工作生效）"
+                    : "套用至新錄音與一般等待工作的 Gemini 思考強度；執行中、檢查點與續跑工作保留原設定"
             )
             .accessibilityIdentifier("toolbar-thinking-level-menu")
             .accessibilityLabel("Gemini 思考強度")
             .accessibilityValue(activeLevel.displayName)
-            .accessibilityHint("檢視或切換新錄音與等待中工作的思考強度")
+            .accessibilityHint("檢視或切換新錄音與一般等待工作的思考強度")
         }
     }
 }

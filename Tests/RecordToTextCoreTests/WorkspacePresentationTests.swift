@@ -1,0 +1,216 @@
+import Foundation
+import XCTest
+@testable import RecordToTextApp
+@testable import RecordToTextCore
+
+private struct WorkspaceTestCredentialStore: GoogleAIStudioCredentialStoring {
+    func loadAPIKey() throws -> String? { nil }
+    func saveAPIKey(_ apiKey: String?) throws {}
+}
+
+@MainActor
+final class WorkspacePresentationTests: XCTestCase {
+    func testPrimaryActionPrecedenceAndPausedStartGuidance() {
+        let empty = presentation()
+        XCTAssertEqual(empty.primaryAction(hasAvailableCompletedOutput: false), .importAudio)
+        XCTAssertEqual(empty.primaryAction(hasAvailableCompletedOutput: true), .openCompleted)
+
+        let queued = presentation(queued: true)
+        XCTAssertEqual(queued.primaryAction(hasAvailableCompletedOutput: true), .start)
+        XCTAssertTrue(queued.canStart)
+        XCTAssertTrue(queued.allowsProminentStart)
+        XCTAssertFalse(queued.allowsProminentCompletedOutput)
+
+        let paused = presentation(queued: true, paused: true)
+        XCTAssertEqual(paused.primaryAction(hasAvailableCompletedOutput: true), .resolveAttention)
+        XCTAssertTrue(paused.canStart, "Keep the existing click-through recovery guidance reachable")
+        XCTAssertFalse(paused.allowsProminentStart)
+        XCTAssertFalse(paused.allowsProminentCompletedOutput)
+
+        for cancelling in [false, true] {
+            let active = presentation(active: true, queued: true, paused: true, cancelling: cancelling)
+            XCTAssertEqual(active.primaryAction(hasAvailableCompletedOutput: true), .none)
+            XCTAssertFalse(active.canStart)
+            XCTAssertFalse(active.allowsProminentCompletedOutput)
+        }
+        for busy in [presentation(queued: true, startup: true),
+                     presentation(queued: true, splitting: true),
+                     presentation(queued: true, savingContinuation: true)] {
+            XCTAssertEqual(busy.primaryAction(hasAvailableCompletedOutput: true), .none)
+            XCTAssertFalse(busy.canStart)
+        }
+    }
+
+    func testSummaryUsesSnapshotsAndExistingFreshQueueEligibility() {
+        var settings = AppSettings(defaultOutputDirectory: "/fixture")
+        settings.backendType = .vertexAI
+        settings.vertexAIProjectID = "project-a"
+        settings.vertexAILocation = "us-central1"
+        let initial = snapshot().withEngineSettings(settings)
+        let fresh = TranscriptionJob(sourcePath: "/fixture/fresh.m4a", snapshot: initial)
+        var checkpoint = TranscriptionJob(sourcePath: "/fixture/checkpoint.m4a", snapshot: initial,
+            resumeFromRecoveryDirectory: "/fixture/recovery")
+        var continuation = TranscriptionJob(sourcePath: "/fixture/continuation.m4a", snapshot: initial)
+        continuation.continuationParentJobID = UUID()
+
+        var summary = QueueSettingsSummary(jobs: [fresh, checkpoint, continuation], activeJobID: nil, settings: settings)
+        XCTAssertEqual(summary.preservedCount, 2)
+        XCTAssertEqual(summary.configuration, .partiallyPreserved)
+        XCTAssertEqual(summary.text, "等待 3 筆 · 其中 2 筆保留原設定")
+
+        summary = QueueSettingsSummary(jobs: [checkpoint, continuation], activeJobID: nil, settings: settings)
+        XCTAssertEqual(summary.configuration, .preserved)
+
+        settings.vertexAIProjectID = "project-b"
+        var updated = fresh
+        updated.snapshot = fresh.snapshot.withEngineSettings(settings)
+        summary = QueueSettingsSummary(jobs: [updated, checkpoint], activeJobID: nil, settings: settings)
+        XCTAssertEqual(summary.configuration, .different, "Same model in different projects is a different execution configuration")
+        XCTAssertEqual(summary.text, "等待 2 筆 · 使用不同工作設定")
+        XCTAssertEqual(updated.snapshot.terms, initial.terms)
+        XCTAssertEqual(updated.snapshot.cloudRecordingContext, initial.cloudRecordingContext)
+        XCTAssertEqual(updated.snapshot.outputDirectory, initial.outputDirectory)
+
+        checkpoint.startedAt = Date()
+        XCTAssertFalse(checkpoint.canUpdateQueuedEngine(activeJobID: nil))
+        XCTAssertFalse(fresh.canUpdateQueuedEngine(activeJobID: fresh.id))
+    }
+
+    func testEngineComparisonIncludesRegionThinkingAndRoutingButNotIntakeContent() {
+        var settings = AppSettings(defaultOutputDirectory: "/fixture")
+        settings.backendType = .vertexAI
+        settings.vertexAIProjectID = "project"
+        settings.vertexAILocation = "us-central1"
+        let base = snapshot().withEngineSettings(settings)
+        var changes = [AppSettings]()
+        var region = settings; region.vertexAILocation = "global"; changes.append(region)
+        var thinking = settings; thinking.geminiThinkingLevel = .medium; changes.append(thinking)
+        var bucket = settings; bucket.vertexAIGCSBucket = "fixture-bucket"; changes.append(bucket)
+        var fallback = settings; fallback.cloudFallbackPolicy = .flashOnly; changes.append(fallback)
+        var fastFailover = settings; fastFailover.vertexFastRateLimitFailover.toggle(); changes.append(fastFailover)
+        for changed in changes {
+            XCTAssertNotEqual(QueuedEngineConfiguration(base), QueuedEngineConfiguration(base.withEngineSettings(changed)))
+        }
+        let otherIntake = JobSnapshot(modelID: base.modelID, glossaryID: "other", glossaryName: "另一詞庫",
+            terms: ["另一詞"], prompt: "另一份提示", cloudRecordingContext: "另一場訪談",
+            outputLocationMode: .sameAsSource, outputDirectory: "/another", keepRawTranscript: true)
+            .withEngineSettings(settings)
+        XCTAssertEqual(QueuedEngineConfiguration(base), QueuedEngineConfiguration(otherIntake))
+        let fresh = TranscriptionJob(sourcePath: "/fixture/a.m4a", snapshot: base)
+        XCTAssertEqual(QueueSettingsSummary(jobs: [fresh], activeJobID: nil, settings: settings).configuration, .currentSelection)
+    }
+
+    func testCleanupPreviewsMatchDeletionAndKeepTheirDifferentRecoveryContracts() async throws {
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = ApplicationPaths(root: root.appendingPathComponent("Support"))
+        let isolatedTemp = root.appendingPathComponent("SystemTemp")
+        try FileManager.default.createDirectory(at: isolatedTemp, withIntermediateDirectories: true)
+        let model = AppViewModel(paths: paths, systemTempRoot: isolatedTemp, credentialStore: WorkspaceTestCredentialStore())
+        await model.waitForCredentialLoading()
+        var paused = TranscriptionJob(sourcePath: root.appendingPathComponent("paused.m4a").path,
+            snapshot: snapshot(), stage: .interrupted)
+        paused.networkRecovery = CloudNetworkRecovery(state: .paused, waitedSeconds: 10,
+            remainingWaitSeconds: 0, segmentIndex: 2, segmentCount: 5,
+            completedSegmentCount: 1, resultUnknown: true)
+        let queued = TranscriptionJob(sourcePath: root.appendingPathComponent("queued.m4a").path, snapshot: snapshot())
+        var finished = TranscriptionJob(sourcePath: root.appendingPathComponent("done.m4a").path,
+            snapshot: snapshot(), stage: .completed)
+        finished.outputCompleteness = .complete
+        let recovery = paths.tempRecovery.appendingPathComponent(paused.id.uuidString)
+        try FileManager.default.createDirectory(at: recovery, withIntermediateDirectories: true)
+        model.installSnapshotFixture(jobs: [paused, queued, finished], activeJobID: nil)
+
+        XCTAssertEqual(model.finishedCleanupPreview.recordCount, 2)
+        XCTAssertEqual(model.finishedCleanupPreview.pausedCount, 1)
+        XCTAssertTrue(model.finishedCleanupPreview.message.contains("復原資料目錄均保留"))
+        model.removeAllFinishedJobs()
+        XCTAssertEqual(model.jobs.map(\.id), [queued.id])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: recovery.path))
+
+        model.installSnapshotFixture(jobs: [paused, queued, finished], activeJobID: nil)
+        let expected = model.unsuccessfulCleanupPreview
+        XCTAssertEqual(expected.recordCount, 1)
+        XCTAssertEqual(expected.pausedCount, 1)
+        let removed = await model.cleanUpUnsuccessfulJobsAndResidualFiles()
+        XCTAssertEqual(removed.removedRecords, expected.recordCount)
+        XCTAssertTrue(model.jobs.contains { $0.id == finished.id })
+        XCTAssertTrue(model.jobs.contains { $0.id == queued.id })
+        XCTAssertFalse(model.jobs.contains { $0.id == paused.id })
+        await model.stopAllForTermination()
+    }
+
+    func testVertexFastFailoverComparesActualBackupThinkingWithLegacyFallbackDisabled() {
+        var settings = AppSettings(defaultOutputDirectory: "/fixture")
+        settings.backendType = .vertexAI
+        settings.vertexAIModelID = "gemini-4-neon"
+        settings.vertexFastRateLimitFailover = true
+        settings.cloudFallbackPolicy = .disabled
+        settings.geminiThinkingLevelsByModel["gemini-4-carbon"] = .low
+        let first = snapshot().withEngineSettings(settings)
+        settings.geminiThinkingLevelsByModel["gemini-4-carbon"] = .high
+        let second = snapshot().withEngineSettings(settings)
+        XCTAssertNotEqual(QueuedEngineConfiguration(first), QueuedEngineConfiguration(second))
+        let beforeUnrelatedEdit = QueuedEngineConfiguration(second)
+        settings.googleAIStudioModelID = "unrelated-studio-choice"
+        XCTAssertEqual(beforeUnrelatedEdit, QueuedEngineConfiguration(snapshot().withEngineSettings(settings)))
+        settings.vertexFastRateLimitFailover = false
+        let disabled = snapshot().withEngineSettings(settings)
+        settings.geminiThinkingLevelsByModel["gemini-4-carbon"] = .low
+        XCTAssertEqual(QueuedEngineConfiguration(disabled), QueuedEngineConfiguration(snapshot().withEngineSettings(settings)))
+    }
+
+    func testCleanupCountsProtectedHistoryCopiesAndUnstartedContinuationPlaceholders() async throws {
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = ApplicationPaths(root: root.appendingPathComponent("Support"))
+        let temporary = root.appendingPathComponent("SystemTemp")
+        try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
+        let model = AppViewModel(paths: paths, systemTempRoot: temporary, credentialStore: WorkspaceTestCredentialStore())
+        await model.waitForCredentialLoading()
+        var parent = TranscriptionJob(sourcePath: "/fixture/parent.m4a", snapshot: snapshot(), stage: .interrupted)
+        parent.networkRecovery = CloudNetworkRecovery(state: .paused, waitedSeconds: 10,
+            remainingWaitSeconds: 0, segmentIndex: 2, segmentCount: 5, completedSegmentCount: 1, resultUnknown: true)
+        var child = TranscriptionJob(sourcePath: parent.sourcePath, snapshot: parent.snapshot)
+        parent.continuationJobID = child.id
+        parent.continuationPending = true
+        child.continuationParentJobID = parent.id
+        let ordinary = TranscriptionJob(sourcePath: "/fixture/completed.m4a", snapshot: snapshot(), stage: .completed)
+        model.installSnapshotFixture(jobs: [parent, child, ordinary], activeJobID: nil,
+            recentJobs: [RecentJobSummary(job: parent), RecentJobSummary(job: ordinary)])
+        let finished = model.finishedCleanupPreview
+        XCTAssertEqual(finished.recordCount, 1)
+        XCTAssertEqual(finished.pausedCount, 0)
+        XCTAssertEqual(finished.retainedHistoryCopyCount, 1)
+        XCTAssertTrue(finished.message.contains("原工作與最近紀錄會保留"))
+        XCTAssertTrue(model.hasClearableFinishedJobs)
+        model.removeAllFinishedJobs()
+        XCTAssertEqual(Set(model.jobs.map(\.id)), Set([parent.id, child.id]))
+        XCTAssertEqual(model.recentJobs.map(\.id), [parent.id], "Persistence retains the protected parent's history summary")
+        XCTAssertFalse(model.hasClearableFinishedJobs)
+        XCTAssertEqual(model.finishedCleanupPreview.recordCount, 0)
+
+        let unsuccessful = model.unsuccessfulCleanupPreview
+        XCTAssertEqual(unsuccessful.recordCount, 2, "The original cleanup also removes its unstarted continuation placeholder")
+        XCTAssertEqual(unsuccessful.pausedCount, 1)
+        let result = await model.cleanUpUnsuccessfulJobsAndResidualFiles()
+        XCTAssertEqual(result.removedRecords, unsuccessful.recordCount)
+        XCTAssertTrue(model.jobs.isEmpty)
+        await model.stopAllForTermination()
+    }
+
+    private func presentation(active: Bool = false, queued: Bool = false, paused: Bool = false,
+                              startup: Bool = false, splitting: Bool = false,
+                              savingContinuation: Bool = false, cancelling: Bool = false) -> WorkspacePresentation {
+        WorkspacePresentation(hasActiveJob: active, hasQueuedJobs: queued, hasPausedJob: paused,
+            isWaitingForStartup: startup, isSplitting: splitting, isSavingContinuation: savingContinuation,
+            isCancelling: cancelling)
+    }
+
+    private func snapshot() -> JobSnapshot {
+        JobSnapshot(modelID: ASRModelDescriptor.appleSiliconDefault.id, glossaryID: "interview",
+            glossaryName: "訪談詞庫", terms: ["測試詞彙"], prompt: "測試用提示", cloudRecordingContext: "訪談背景",
+            outputLocationMode: .fixedDirectory, outputDirectory: "/fixture/output", keepRawTranscript: false,
+            backendType: .vertexAI)
+    }
+}

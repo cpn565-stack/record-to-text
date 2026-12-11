@@ -30,7 +30,19 @@ jobs:
         env:
           REQUIRE_XCTEST: "1"
           SKIP_APP_BUNDLE: "1"
+          RECORD_TO_TEXT_UI_SNAPSHOT_DIR: ${{ github.workspace }}/.build/ui-snapshots
         run: scripts/run-checks.sh
+
+      - name: Upload native workspace review images
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: record-to-text-native-ui-${{ github.sha }}
+          path: |
+            .build/ui-snapshots/*.png
+            .build/ui-snapshots/*.json
+          if-no-files-found: warn
+          retention-days: 14
 
       - name: Build development delivery artifact
         env:

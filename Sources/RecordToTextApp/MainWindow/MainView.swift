@@ -10,6 +10,7 @@ struct MainView: View {
     @State private var isDropTargeted = false
     @State private var logExpansion = JobLogExpansionState()
     @State private var recentDiagnosticsExpansion = JobLogExpansionState()
+    @State private var availableCompletedOutputID: UUID?
 
     init(viewModel: AppViewModel) {
         self.viewModel = viewModel
@@ -29,12 +30,17 @@ struct MainView: View {
                     waitingForStartupCallout
                 }
 
-                ComposerView(viewModel: viewModel, isDropTargeted: isDropTargeted)
+                ComposerView(
+                    viewModel: viewModel,
+                    isDropTargeted: isDropTargeted,
+                    hasAvailableCompletedOutput: availableCompletedOutputID != nil
+                )
 
                 JobListView(
                     viewModel: viewModel,
                     logExpansion: $logExpansion,
-                    recentDiagnosticsExpansion: $recentDiagnosticsExpansion
+                    recentDiagnosticsExpansion: $recentDiagnosticsExpansion,
+                    onAvailableCompletedOutputChanged: { availableCompletedOutputID = $0 }
                 )
             }
             .frame(maxWidth: 920, alignment: .leading)
@@ -195,29 +201,9 @@ struct MainView: View {
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text(unsuccessfulCleanupConfirmationMessage)
+            Text(viewModel.unsuccessfulCleanupPreview.message)
         }
         .tint(AppColors.accent)
-    }
-
-    private var unsuccessfulCleanupConfirmationMessage: String {
-        let recordCount = viewModel.unsuccessfulJobCount
-        let pausedCount = viewModel.pausedUnsuccessfulJobCount
-        let dirCount = viewModel.cleanableRecoveryItemCount
-        var targets: [String] = []
-        if recordCount > 0 {
-            targets.append("\(recordCount) 筆未成功紀錄（失敗／取消／中斷）")
-        }
-        if dirCount > 0 {
-            targets.append("\(dirCount) 個系統暫存／Temp-Recovery 殘留目錄")
-        }
-        let summary = targets.isEmpty
-            ? "將清除所有未成功紀錄與 App 暫存／Temp-Recovery 殘留目錄。"
-            : "將一併清除 " + targets.joined(separator: " 與 ") + "。"
-        let pausedSentence = pausedCount > 0
-            ? "其中 \(pausedCount) 筆是上方「進行中」暫停的雲端工作，清除後無法再續跑。"
-            : ""
-        return "\(summary)\(pausedSentence)\n\n所有「完成」與「完成（含缺口）」紀錄、已輸出的 .txt 文字稿，以及原始錄音檔皆會完整保留。"
     }
 
     private var navigationSubtitleText: String {
@@ -225,6 +211,7 @@ struct MainView: View {
             return "正在載入啟動資料，完成後會開始"
         }
         if let active = viewModel.activeJob {
+            if viewModel.isCancellingCurrentJob { return "正在取消：\(active.displayName)" }
             let totalPending = max(1, 1 + viewModel.queuedJobCount)
             if totalPending > 1 {
                 return "轉錄中（1／\(totalPending)）：\(active.displayName)"
@@ -235,10 +222,9 @@ struct MainView: View {
             return "已暫停 · 等待恢復或手動重送"
         }
         if viewModel.hasQueuedJobs {
-            let backend = JobModelDisplayHelper.shortBackendName(viewModel.settings.backendType)
-            return "等待中 \(viewModel.queuedJobCount) 筆 · 準備使用 \(backend)"
+            return viewModel.queueSettingsSummary.text
         }
-        return "就緒 · \(JobModelDisplayHelper.currentEngineWithThinkingSummary(viewModel.settings))"
+        return viewModel.hasFinishedJobs ? "最近的轉錄紀錄" : "加入錄音，開始轉文字"
     }
 
     private func persistenceErrorCallout(_ error: String) -> some View {

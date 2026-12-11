@@ -21,9 +21,11 @@ private final class TransactionRecorder {
     }
 
     var entries: [Entry] = []
+    var renderedSteps: [Int] = []
 
     func clear() {
         entries.removeAll()
+        renderedSteps.removeAll()
     }
 }
 
@@ -32,15 +34,36 @@ private struct TransactionProbeView: View {
     let recorder: TransactionRecorder
 
     var body: some View {
-        Text("step-\(state.step)")
-            .transaction { transaction in
-                recorder.entries.append(
-                    .init(
-                        animation: transaction.animation,
-                        disablesAnimations: transaction.disablesAnimations
-                    )
-                )
-            }
+        RenderedStepTransactionProbe(step: state.step, recorder: recorder)
+    }
+}
+
+/// Observe the transaction that actually applies a new revision to a native view.
+/// A `.transaction` modifier also runs for host measurement/display transactions;
+/// those unrelated passes do not inherit a previous mutation's disablesAnimations.
+private struct RenderedStepTransactionProbe: NSViewRepresentable {
+    let step: Int
+    let recorder: TransactionRecorder
+
+    final class Coordinator {
+        var renderedStep: Int?
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSTextField {
+        NSTextField(labelWithString: "")
+    }
+
+    func updateNSView(_ view: NSTextField, context: Context) {
+        guard context.coordinator.renderedStep != step else { return }
+        context.coordinator.renderedStep = step
+        view.stringValue = "step-\(step)"
+        recorder.renderedSteps.append(step)
+        recorder.entries.append(.init(
+            animation: context.transaction.animation,
+            disablesAnimations: context.transaction.disablesAnimations
+        ))
     }
 }
 
@@ -134,12 +157,13 @@ final class MainWindowMotionTests: XCTestCase {
         }
     }
 
-    func testAppMotionPerformExecutesUpdatesSynchronouslyOnceInBothModes() {
+    func testAppMotionPerformExecutesUpdatesSynchronouslyOnceInBothModes() async throws {
         let state = TransitionHarnessState()
         let recorder = TransactionRecorder()
         let hosting = NSHostingView(rootView: TransactionProbeView(state: state, recorder: recorder))
-        hosting.frame = NSRect(x: 0, y: 0, width: 120, height: 40)
-        hosting.layoutSubtreeIfNeeded()
+        let window = mountHostingView(hosting, size: NSSize(width: 120, height: 40))
+        defer { closeHostingWindow(window) }
+        try await settleHostingView(hosting, minimumMilliseconds: 100)
         recorder.clear()
 
         var reducedCounter = 0
@@ -149,7 +173,8 @@ final class MainWindowMotionTests: XCTestCase {
         }
         XCTAssertEqual(reducedCounter, 1)
         XCTAssertEqual(state.step, 1)
-        hosting.layoutSubtreeIfNeeded()
+        try await settleHostingView(hosting, until: { !recorder.entries.isEmpty })
+        XCTAssertEqual(recorder.renderedSteps, [1], "Capture the rendered state mutation, not a layout-only pass")
         XCTAssertFalse(recorder.entries.isEmpty)
         XCTAssertTrue(recorder.entries.allSatisfy { $0.animation == nil })
 
@@ -161,22 +186,24 @@ final class MainWindowMotionTests: XCTestCase {
         }
         XCTAssertEqual(animatedCounter, 1)
         XCTAssertEqual(state.step, 2)
-        hosting.layoutSubtreeIfNeeded()
+        try await settleHostingView(hosting, minimumMilliseconds: 450, until: { !recorder.entries.isEmpty })
+        XCTAssertEqual(recorder.renderedSteps, [2])
         XCTAssertTrue(recorder.entries.contains { $0.animation == AppMotion.layout })
 
         recorder.clear()
         AppMotion.performWithoutAnimation {
             state.step += 1
         }
-        hosting.layoutSubtreeIfNeeded()
+        try await settleHostingView(hosting, until: { !recorder.entries.isEmpty })
+        XCTAssertEqual(recorder.renderedSteps, [3])
         XCTAssertFalse(recorder.entries.isEmpty)
         XCTAssertTrue(
             recorder.entries.allSatisfy { $0.disablesAnimations && $0.animation == nil },
-            "performWithoutAnimation must propagate disablesAnimations == true and nil animation"
+            "performWithoutAnimation must propagate disablesAnimations == true and nil animation to the rendered mutation: \(recorder.entries)"
         )
     }
 
-    func testAppMotionTransitionSelectsOpacityFallbackUnderReduceMotionAndRendersBothPaths() {
+    func testAppMotionTransitionSelectsOpacityFallbackUnderReduceMotionAndRendersBothPaths() async throws {
         XCTAssertEqual(AppMotion.transitionDisposition(reduceMotion: true), .opacityOnly)
         XCTAssertEqual(AppMotion.transitionDisposition(reduceMotion: false), .spatial)
 
@@ -195,22 +222,28 @@ final class MainWindowMotionTests: XCTestCase {
             let hosting = NSHostingView(
                 rootView: TransitionHarnessView(state: state, reduceMotion: reduceMotion)
             )
-            hosting.frame = NSRect(x: 0, y: 0, width: 240, height: 80)
-            hosting.layoutSubtreeIfNeeded()
+            let window = mountHostingView(hosting, size: NSSize(width: 240, height: 80))
+            defer { closeHostingWindow(window) }
+            try await settleHostingView(hosting, minimumMilliseconds: 100)
             let collapsedHeight = hosting.fittingSize.height
 
             AppMotion.perform(AppMotion.snappy, reduceMotion: reduceMotion) {
                 state.isVisible = true
             }
-            hosting.layoutSubtreeIfNeeded()
+            try await settleHostingView(hosting, minimumMilliseconds: 450, until: {
+                hosting.fittingSize.height > collapsedHeight
+            })
             let expandedHeight = hosting.fittingSize.height
             XCTAssertGreaterThan(expandedHeight, collapsedHeight)
 
             AppMotion.perform(AppMotion.snappy, reduceMotion: reduceMotion) {
                 state.isVisible = false
             }
-            hosting.layoutSubtreeIfNeeded()
+            try await settleHostingView(hosting, minimumMilliseconds: 450, until: {
+                abs(hosting.fittingSize.height - collapsedHeight) < 0.5
+            })
             XCTAssertLessThanOrEqual(hosting.fittingSize.height, expandedHeight)
+            XCTAssertEqual(hosting.fittingSize.height, collapsedHeight, accuracy: 0.5)
         }
     }
 
@@ -227,8 +260,9 @@ final class MainWindowMotionTests: XCTestCase {
             rootView: ComposerView(viewModel: model, isDropTargeted: false)
                 .frame(width: 852)
         )
-        composerHosting.frame = NSRect(x: 0, y: 0, width: 852, height: 340)
-        composerHosting.layoutSubtreeIfNeeded()
+        let composerWindow = mountHostingView(composerHosting, size: NSSize(width: 852, height: 340))
+        defer { closeHostingWindow(composerWindow) }
+        try await settleHostingView(composerHosting, minimumMilliseconds: 100)
 
         XCTAssertEqual(
             DropZoneView.resolveMode(
@@ -257,7 +291,9 @@ final class MainWindowMotionTests: XCTestCase {
         historyJob.outputCompleteness = .complete
 
         model.installSnapshotFixture(jobs: [historyJob], activeJobID: nil)
-        composerHosting.layoutSubtreeIfNeeded()
+        try await settleHostingView(composerHosting, minimumMilliseconds: 450, until: {
+            composerHosting.fittingSize.height < heroSize.height
+        })
         XCTAssertEqual(
             DropZoneView.resolveMode(
                 hasQueuedOrActiveWork: model.hasQueuedJobs || model.hasActiveJob,
@@ -286,7 +322,7 @@ final class MainWindowMotionTests: XCTestCase {
             stage: .queued
         )
         model.installSnapshotFixture(jobs: [trackedJob, historyJob], activeJobID: nil)
-        composerHosting.layoutSubtreeIfNeeded()
+        try await settleHostingView(composerHosting, minimumMilliseconds: 450)
         XCTAssertEqual(
             DropZoneView.resolveMode(
                 hasQueuedOrActiveWork: model.hasQueuedJobs || model.hasActiveJob,
@@ -299,18 +335,10 @@ final class MainWindowMotionTests: XCTestCase {
         XCTAssertGreaterThan(compactSize.height, 0)
 
         // 2. Persistently mounted MainView driving the SAME job UUID across queued -> active -> completed
-        let windowRect = NSRect(x: 0, y: 0, width: 900, height: 780)
-        let window = NSWindow(
-            contentRect: windowRect,
-            styleMask: [.borderless],
-            backing: .buffered,
-            defer: false
-        )
-        window.isReleasedWhenClosed = false
         let mainHosting = NSHostingView(rootView: MainView(viewModel: model))
-        mainHosting.frame = windowRect
-        window.contentView = mainHosting
-        mainHosting.layoutSubtreeIfNeeded()
+        let window = mountHostingView(mainHosting, size: NSSize(width: 900, height: 780))
+        defer { closeHostingWindow(window) }
+        try await settleHostingView(mainHosting, minimumMilliseconds: 100)
         XCTAssertGreaterThan(mainHosting.fittingSize.height, 0)
         XCTAssertEqual(JobListView.makeStructureSignature(for: model).queuedIDs, [trackedJob.id])
 
@@ -320,7 +348,7 @@ final class MainWindowMotionTests: XCTestCase {
         trackedJob.progressUnit = "waiting|1|3"
         trackedJob.logLines = ["正在轉錄第 1/3 段…"]
         model.installSnapshotFixture(jobs: [trackedJob, historyJob], activeJobID: trackedJob.id)
-        mainHosting.layoutSubtreeIfNeeded()
+        try await settleHostingView(mainHosting, minimumMilliseconds: 450)
         XCTAssertGreaterThan(mainHosting.fittingSize.height, 0)
         XCTAssertEqual(JobListView.makeStructureSignature(for: model).activeIDs, [trackedJob.id])
 
@@ -330,14 +358,10 @@ final class MainWindowMotionTests: XCTestCase {
         trackedJob.outputPath = outputTracked.path
         trackedJob.outputCompleteness = .complete
         model.installSnapshotFixture(jobs: [trackedJob, historyJob], activeJobID: nil)
-        mainHosting.layoutSubtreeIfNeeded()
-        try await settleRunLoop(milliseconds: 120)
-        mainHosting.layoutSubtreeIfNeeded()
+        try await settleHostingView(mainHosting, minimumMilliseconds: 450)
         XCTAssertGreaterThan(mainHosting.fittingSize.height, 0)
         XCTAssertTrue(JobListView.makeStructureSignature(for: model).primaryFinishedIDs.contains(trackedJob.id))
 
-        window.contentView = nil
-        window.close()
         await model.stopAllForTermination()
     }
 
@@ -395,19 +419,24 @@ final class MainWindowMotionTests: XCTestCase {
 
             // Stale generation, cancellation, and success must NOT increment trigger
             let staleToken = UUID()
-            let cancelledToken = controller.apiKeyTestState.begin(testedInput: "synthetic-key-a")
+            let apiKeyContext = ConnectionProbeContext(
+                backend: .googleAIStudio, credentialRevision: UUID(), modelID: model.settings.googleAIStudioModelID
+            )
+            let cancelledToken = controller.apiKeyTestState.begin(context: apiKeyContext)
             XCTAssertFalse(
                 controller.completeAPIKeyTest(
                     generation: staleToken,
+                    currentContext: apiKeyContext,
                     succeeded: false,
                     message: "過期回應"
                 )
             )
             controller.apiKeyTestState.handleCancellation(generation: cancelledToken)
-            let successToken = controller.apiKeyTestState.begin(testedInput: "synthetic-key-b")
+            let successToken = controller.apiKeyTestState.begin(context: apiKeyContext)
             XCTAssertTrue(
                 controller.completeAPIKeyTest(
                     generation: successToken,
+                    currentContext: apiKeyContext,
                     succeeded: true,
                     message: "連線成功"
                 )
@@ -416,10 +445,11 @@ final class MainWindowMotionTests: XCTestCase {
             XCTAssertEqual(controller.apiKeyFailureShakeTrigger, 1)
 
             // Current valid request failure increments AI Studio trigger
-            let failedToken = controller.apiKeyTestState.begin(testedInput: "synthetic-key-c")
+            let failedToken = controller.apiKeyTestState.begin(context: apiKeyContext)
             XCTAssertTrue(
                 controller.completeAPIKeyTest(
                     generation: failedToken,
+                    currentContext: apiKeyContext,
                     succeeded: false,
                     message: "驗證失敗：本機模擬錯誤"
                 )
@@ -434,29 +464,36 @@ final class MainWindowMotionTests: XCTestCase {
             }
             settingsHosting.layoutSubtreeIfNeeded()
 
-            let vertexCancelled = controller.vertexAuthTestState.begin()
+            let vertexContext = ConnectionProbeContext(
+                backend: .vertexAI, credentialRevision: UUID(), modelID: model.settings.vertexAIModelID,
+                projectID: "motion-test-project", location: "global", gcloudConfigurationIdentity: "test-config"
+            )
+            let vertexCancelled = controller.vertexAuthTestState.begin(context: vertexContext)
             XCTAssertFalse(
                 controller.completeVertexTest(
                     generation: UUID(),
+                    currentContext: vertexContext,
                     succeeded: false,
                     message: "過期 Vertex 回應"
                 )
             )
             controller.vertexAuthTestState.handleCancellation(generation: vertexCancelled)
-            let vertexSuccess = controller.vertexAuthTestState.begin()
+            let vertexSuccess = controller.vertexAuthTestState.begin(context: vertexContext)
             XCTAssertTrue(
                 controller.completeVertexTest(
                     generation: vertexSuccess,
+                    currentContext: vertexContext,
                     succeeded: true,
                     message: "驗證成功"
                 )
             )
             XCTAssertEqual(controller.vertexFailureShakeTrigger, 0)
 
-            let vertexFailed = controller.vertexAuthTestState.begin()
+            let vertexFailed = controller.vertexAuthTestState.begin(context: vertexContext)
             XCTAssertTrue(
                 controller.completeVertexTest(
                     generation: vertexFailed,
+                    currentContext: vertexContext,
                     succeeded: false,
                     message: "驗證失敗：本機模擬憑證缺失"
                 )
@@ -1023,17 +1060,9 @@ final class MainWindowMotionTests: XCTestCase {
                 violations.append("\(relativePath):\(call.line): `.animation(...)` missing top-level `value:` argument")
             }
 
-            // Audit legacy ad-hoc `.easeOut` / `.easeInOut` / `.easeIn` outside BreathingProgressBar's 1.4s glow
+            // Every curve belongs in AppMotion; progress has no decorative repeating glow.
             for legacy in [".easeOut(", ".easeInOut(", ".easeIn("] where stripped.contains(legacy) {
-                if fileURL.lastPathComponent == "ActiveJobProgressView.swift" && legacy == ".easeInOut(" {
-                    // BreathingProgressBar's 1.4s glow is the sole curve exemption, and must remain Reduce Motion gated.
-                    XCTAssertTrue(
-                        stripped.contains("if reduceMotion"),
-                        "BreathingProgressBar glow in ActiveJobProgressView.swift must remain gated by reduceMotion"
-                    )
-                } else {
-                    violations.append("\(relativePath): unexpected legacy curve `\(legacy)`")
-                }
+                violations.append("\(relativePath): unexpected legacy curve `\(legacy)`")
             }
         }
 
@@ -1071,8 +1100,84 @@ final class MainWindowMotionTests: XCTestCase {
             credentialStore: MotionTestCredentialStore()
         )
         await model.waitForCredentialLoading()
+        // A mounted MainView must exercise the workspace, not an onboarding sheet
+        // or a system notification permission prompt from the fresh test settings.
+        model.setSetting(\.showNotificationWhenCompleted, to: false)
+        model.completeOnboarding()
+        XCTAssertFalse(model.isOnboardingPresented)
         model.selectQuickTranscriptionChoice(.aiStudioGemini4Carbon)
         return (model, makeSyntheticSnapshot(outputDirectory: root.path))
+    }
+
+    /// Keep a real AppKit viewport alive while SwiftUI schedules observable-object
+    /// invalidations. A bare, off-window hosting view can retain its previous graph
+    /// even after layoutSubtreeIfNeeded(), especially for unanimated mutations.
+    private func mountHostingView<Content: View>(
+        _ hosting: NSHostingView<Content>,
+        size: NSSize
+    ) -> NSWindow {
+        _ = NSApplication.shared
+        let rect = NSRect(origin: .zero, size: size)
+        let window = NSWindow(contentRect: rect, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+
+        // The container owns the fixed viewport. Setting an empty SwiftUI host
+        // directly as contentView can project a zero contentMaxSize onto the window.
+        let container = NSView(frame: rect)
+        hosting.frame = container.bounds
+        hosting.autoresizingMask = [.width, .height]
+        container.addSubview(hosting)
+        window.contentView = container
+        window.orderFrontRegardless()
+        container.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        return window
+    }
+
+    private func closeHostingWindow(_ window: NSWindow) {
+        window.orderOut(nil)
+        window.contentView = nil
+        window.close()
+    }
+
+    /// Await actual render opportunities and a stationary measured size rather
+    /// than measuring the old graph immediately after publishing a new state.
+    /// The minimum interval lets removal transitions finish; the deadline reports
+    /// a failed update instead of weakening the caller's layout assertions.
+    private func settleHostingView<Content: View>(
+        _ hosting: NSHostingView<Content>,
+        minimumMilliseconds: Int = 0,
+        until predicate: () -> Bool = { true },
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws {
+        let window = try XCTUnwrap(hosting.window, "Expected a mounted NSHostingView", file: file, line: line)
+        XCTAssertTrue(window.isVisible, "The hosting fixture must participate in window rendering", file: file, line: line)
+        let clock = ContinuousClock()
+        let start = clock.now
+        let readyAfter = start.advanced(by: .milliseconds(max(0, minimumMilliseconds)))
+        let deadline = start.advanced(by: .seconds(3))
+        var previousSize: NSSize?
+        var stableSamples = 0
+
+        while clock.now < deadline {
+            // Suspending the MainActor permits SwiftUI/AppKit's queued graph update.
+            try await settleRunLoop(milliseconds: 20)
+            window.contentView?.layoutSubtreeIfNeeded()
+            hosting.layoutSubtreeIfNeeded()
+            window.displayIfNeeded()
+            let size = hosting.fittingSize
+            if size.width.isFinite, size.height.isFinite,
+               size == previousSize, clock.now >= readyAfter, predicate() {
+                stableSamples += 1
+                if stableSamples >= 3 { return }
+            } else {
+                stableSamples = 0
+            }
+            previousSize = size
+        }
+
+        XCTFail("Mounted SwiftUI content did not settle; last fitting size: \(String(describing: previousSize))", file: file, line: line)
     }
 
     private func settleRunLoop(milliseconds: Int) async throws {

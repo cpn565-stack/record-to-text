@@ -6,11 +6,12 @@ import SwiftUI
 struct ComposerView: View {
     @ObservedObject var viewModel: AppViewModel
     let isDropTargeted: Bool
+    var hasAvailableCompletedOutput = false
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var hasQueuedOrActiveWork: Bool {
-        viewModel.hasQueuedJobs || viewModel.hasActiveJob
+        viewModel.hasQueuedJobs || viewModel.hasActiveJob || viewModel.jobs.contains(where: \.isCloudRecoveryPaused)
     }
 
     private var hasAnyHistory: Bool {
@@ -32,6 +33,9 @@ struct ComposerView: View {
             DropZoneView(
                 isTargeted: isDropTargeted,
                 mode: dropZoneMode,
+                isPrimaryAction: viewModel.workspacePresentation.primaryAction(
+                    hasAvailableCompletedOutput: hasAvailableCompletedOutput
+                ) == .importAudio,
                 showOnboardingSteps: dropZoneMode == .hero,
                 chooseFiles: { viewModel.chooseAudioFiles() }
             )
@@ -46,7 +50,7 @@ struct ComposerView: View {
         .padding(AppSpacing.lg)
         .frame(maxWidth: .infinity, alignment: .leading)
         .clipped()
-        .appCardSurface(radius: AppRadius.composer)
+        .background(AppColors.cardBackground, in: RoundedRectangle(cornerRadius: AppRadius.composer))
         .animation(AppMotion.resolved(AppMotion.layout, reduceMotion: reduceMotion), value: dropZoneMode)
     }
 }

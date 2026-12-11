@@ -119,7 +119,7 @@ struct OnboardingView: View {
             VStack(spacing: 6) {
                 Text("選擇適合的轉錄方式")
                     .font(.system(size: 25, weight: .semibold))
-                Text("可依隱私與部署需求隨時切換引擎。雲端模式會上傳音訊片段；本機模式全程留在這台 Mac。")
+                Text("可依隱私與部署需求隨時切換引擎。雲端模式會傳送音訊片段、Prompt 與詞彙；本機轉錄留在這台 Mac，首次下載模型仍可能需要網路。")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
@@ -131,7 +131,7 @@ struct OnboardingView: View {
             VStack(alignment: .leading, spacing: 8) {
                 OnboardingFact(
                     icon: "person.wave.2.fill",
-                    text: "Gemini 雲端支援講者區分與時間戳；本機 Qwen 完全離線不外傳"
+                    text: "Gemini 雲端支援講者區分與時間戳；本機 Qwen 備妥模型後可離線轉錄"
                 )
                 OnboardingFact(
                     icon: "character.book.closed.fill",
@@ -264,7 +264,7 @@ struct OnboardingView: View {
                             .foregroundStyle(allReady ? AppColors.success : AppColors.warning)
 
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(allReady ? "環境已就緒" : "尚有設定可於開始前補齊")
+                            Text(allReady ? "基本環境已備妥" : "尚有設定可於開始前補齊")
                                 .font(.headline)
                             Text(environmentStatusMessage(report: report, allReady: allReady))
                                 .font(.caption)
@@ -296,7 +296,14 @@ struct OnboardingView: View {
 
     private func environmentStatusMessage(report: EnvironmentReport, allReady: Bool) -> String {
         if allReady {
-            return "目前選擇的轉錄引擎與相關工具皆已備妥，可直接拖入錄音開始。"
+            switch report.backendType {
+            case .googleAIStudio:
+                return "已找到音訊工具與 API Key；請在「設定 → 轉錄服務」驗證金鑰、模型權限與連線。"
+            case .vertexAI:
+                return "已找到音訊工具與 gcloud CLI；請在「設定 → 轉錄服務」驗證 CLI 登入、專案與模型。"
+            case .localQwen:
+                return "本機執行環境與模型快取已備妥，可以拖入錄音。"
+            }
         }
         if !report.isReady {
             let missing = report.components

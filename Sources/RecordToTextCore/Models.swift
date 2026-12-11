@@ -138,7 +138,7 @@ public enum ASRBackendType: String, Codable, CaseIterable, Sendable {
         case .googleAIStudio:
             return "Google AI Studio (Gemini API Key)"
         case .vertexAI:
-            return "Google Cloud Vertex AI (GCP / ADC)"
+            return "Google Cloud Vertex AI（gcloud CLI）"
         case .localQwen:
             return "本機 Qwen ASR（不上雲）"
         }

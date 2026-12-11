@@ -15,13 +15,13 @@ enum AppMotion {
     static let layout: Animation = .spring(duration: 0.32, bounce: 0.0)
 
     /// Subtle tactile bounce reserved strictly for physical arrival events (file drop target, job completion highlight).
-    static let celebrate: Animation = .spring(duration: 0.38, bounce: 0.20)
+    static let celebrate: Animation = .spring(duration: 0.30, bounce: 0.12)
 
     /// Smooth fade-out curve for transient completion highlights.
-    static let highlightSettle: Animation = .smooth(duration: 0.50, extraBounce: 0.0)
+    static let highlightSettle: Animation = .smooth(duration: 0.28, extraBounce: 0.0)
 
-    /// Continuous linear interpolation bridging 0.35s periodic progress ticks without stepping.
-    static let progressGlide: Animation = .linear(duration: 0.38)
+    /// A short transition for observed progress changes; never estimates work between events.
+    static let progressGlide: Animation = .linear(duration: 0.22)
 
     /// Micro-press spring for custom plain-styled interactive pills and cards.
     static let press: Animation = .snappy(duration: 0.14, extraBounce: 0.0)

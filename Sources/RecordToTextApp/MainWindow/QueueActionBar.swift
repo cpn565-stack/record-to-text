@@ -128,28 +128,42 @@ struct QueueActionBar: View {
     }
 
     private var queuedBarContent: some View {
-        let count = viewModel.queuedJobCount
-        let engineLabel = JobModelDisplayHelper.currentEngineWithThinkingSummary(viewModel.settings)
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .center, spacing: AppSpacing.md) {
+                queuedSummary
+                Spacer(minLength: AppSpacing.md)
+                queuedActions
+            }
+            VStack(alignment: .leading, spacing: AppSpacing.md) {
+                queuedSummary
+                HStack { Spacer(); queuedActions }
+            }
+        }
+    }
 
-        return HStack(alignment: .center, spacing: AppSpacing.md) {
+    private var queuedSummary: some View {
+        let summary = viewModel.queueSettingsSummary
+        return VStack(alignment: .leading, spacing: AppSpacing.sm) {
             VStack(alignment: .leading, spacing: 3) {
                 Text(
                     isSplittingAudio
                         ? "正在切分音檔…"
-                        : "等待 \(count) 筆 · 將以 \(engineLabel) 執行"
+                        : summary.text
                 )
                     .font(AppTypography.rowMeta)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .help(summary.help)
                     .contentTransition(reduceMotion ? .identity : .numericText())
-                    .animation(AppMotion.resolved(AppMotion.snappy, reduceMotion: reduceMotion), value: count)
+                    .animation(AppMotion.resolved(AppMotion.snappy, reduceMotion: reduceMotion), value: summary.count)
 
                 if hasCloudRecoveryPausedJob {
                     Label(
-                        "佇列暫停中：請先重送或取消上方暫停的雲端工作",
+                        "請先處理上方暫停工作，再開始等待佇列",
                         systemImage: "pause.circle.fill"
                     )
-                    .font(.caption)
+                    .font(AppTypography.rowMeta)
                     .foregroundStyle(AppColors.warning)
                     .lineLimit(2)
                     .transition(
@@ -160,26 +174,31 @@ struct QueueActionBar: View {
                     )
                 }
 
-                sleepCheckbox
             }
-
-            Spacer(minLength: AppSpacing.md)
-
-            HStack(spacing: AppSpacing.sm) {
-                splitQueuedAction
-
-                Button {
-                    viewModel.startQueuedJobs()
-                } label: {
-                    Label("開始轉文字", systemImage: "play.fill")
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-                .disabled(viewModel.isWaitingForStartup || isSplittingAudio)
-                .help("開始依序處理佇列中等待的錄音（⌘↩）")
-            }
-            .fixedSize()
+            sleepCheckbox
         }
+    }
+
+    private var queuedActions: some View {
+        HStack(spacing: AppSpacing.sm) {
+            splitQueuedAction
+            if viewModel.workspacePresentation.allowsProminentStart {
+                startButton.buttonStyle(.borderedProminent)
+            } else {
+                startButton.buttonStyle(.bordered)
+            }
+        }
+        .fixedSize()
+    }
+
+    private var startButton: some View {
+        Button { viewModel.startQueuedJobs() } label: {
+            Label("開始轉文字", systemImage: "play.fill")
+        }
+        .controlSize(.large)
+        .disabled(!viewModel.workspacePresentation.canStart)
+        .help("開始依序處理佇列中等待的錄音（⌘↩）；若有暫停工作，會先提供處理指引")
+        .accessibilityIdentifier("workspace-start-transcription")
     }
 
     // MARK: - Scenario B: Active work in progress
@@ -189,15 +208,15 @@ struct QueueActionBar: View {
 
         return HStack(alignment: .center, spacing: AppSpacing.md) {
             VStack(alignment: .leading, spacing: 3) {
-                if let active = viewModel.activeJob {
+                if viewModel.activeJob != nil {
                     Text(
                         queuedCount > 0
-                            ? "轉錄進行中：\(active.displayName)（另有 \(queuedCount) 筆等待）"
-                            : "轉錄進行中：\(active.displayName)"
+                            ? "目前工作進行中 · 另有 \(queuedCount) 筆等待"
+                            : "目前工作進行中"
                     )
                     .font(AppTypography.rowMeta)
                     .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                    .lineLimit(2)
                     .truncationMode(.middle)
                     .contentTransition(reduceMotion ? .identity : .numericText())
                     .animation(AppMotion.resolved(AppMotion.snappy, reduceMotion: reduceMotion), value: queuedCount)
@@ -228,10 +247,11 @@ struct QueueActionBar: View {
                 Button(role: .destructive) {
                     viewModel.cancelCurrentJob()
                 } label: {
-                    Label("取消目前工作", systemImage: "stop.fill")
+                    Label(viewModel.isCancellingCurrentJob ? "正在取消…" : "取消目前工作", systemImage: "stop.fill")
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.regular)
+                .disabled(viewModel.isCancellingCurrentJob)
                 .help("停止目前進行中的轉錄工作（⌘.）")
             }
             .fixedSize()
@@ -260,7 +280,7 @@ struct QueueActionBar: View {
             Image(systemName: "moon.stars")
                 .foregroundStyle(.secondary)
             Text(message)
-                .font(.caption)
+                .font(AppTypography.rowMeta)
                 .foregroundStyle(.secondary)
                 .textSelection(.enabled)
             Spacer()

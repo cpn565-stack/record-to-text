@@ -5,11 +5,13 @@ import SwiftUI
 struct GeminiModelPicker: View {
     @Binding var modelID: String
     @State private var isEditingCustomModel: Bool
+    @State private var isCustomDetailsExpanded: Bool
     @State private var customModelDraft: String
 
     init(modelID: Binding<String>) {
         _modelID = modelID
         _isEditingCustomModel = State(initialValue: !Self.isPreset(modelID.wrappedValue))
+        _isCustomDetailsExpanded = State(initialValue: !Self.isPreset(modelID.wrappedValue))
         _customModelDraft = State(initialValue: modelID.wrappedValue)
     }
 
@@ -20,6 +22,7 @@ struct GeminiModelPicker: View {
                 if selection == "custom" {
                     customModelDraft = modelID
                     isEditingCustomModel = true
+                    isCustomDetailsExpanded = true
                 } else {
                     isEditingCustomModel = false
                     customModelDraft = selection
@@ -37,21 +40,24 @@ struct GeminiModelPicker: View {
         .onChange(of: modelID) { _, newValue in
             customModelDraft = newValue
             isEditingCustomModel = !Self.isPreset(newValue)
+            if isEditingCustomModel { isCustomDetailsExpanded = true }
         }
 
         if isEditingCustomModel {
-            HStack {
-                TextField("自訂模型 ID (Model ID)", text: $customModelDraft)
-                    .textFieldStyle(.roundedBorder)
-                    .onSubmit(applyCustomModel)
-                    .accessibilityIdentifier("gemini-custom-model-id")
-                Button("套用", action: applyCustomModel)
-                    .disabled(normalizedDraft.isEmpty || normalizedDraft == modelID)
-                    .accessibilityIdentifier("gemini-apply-custom-model")
+            DisclosureGroup("自訂模型 ID", isExpanded: $isCustomDetailsExpanded) {
+                HStack {
+                    TextField("自訂模型 ID (Model ID)", text: $customModelDraft)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit(applyCustomModel)
+                        .accessibilityIdentifier("gemini-custom-model-id")
+                    Button("套用", action: applyCustomModel)
+                        .disabled(normalizedDraft.isEmpty || normalizedDraft == modelID)
+                        .accessibilityIdentifier("gemini-apply-custom-model")
+                }
+                Text("自訂模型 ID 輸入完成後按「套用」。目前使用：\(modelID)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
-            Text("自訂模型 ID 輸入完成後按「套用」。目前使用：\(modelID)")
-                .font(.caption)
-                .foregroundStyle(.secondary)
         }
 
         if let preset = GeminiModelDescriptor.presetModels.first(where: { $0.id == modelID }) {

@@ -844,17 +844,20 @@ final class OptimizationSpec20261208Batch3Tests: XCTestCase {
     func testAC15_SettingsConnectionTestCancellationAndAPIKeyDraftPolicyAndCredentialIOQueue() async throws {
         // 1. SettingsConnectionTestState resets on disappear and ignores stale completions.
         var state = SettingsConnectionTestState()
+        let context = ConnectionProbeContext(
+            backend: .googleAIStudio, credentialRevision: UUID(), modelID: "gemini-test"
+        )
         XCTAssertFalse(state.isTesting)
-        let gen1 = state.begin()
+        let gen1 = state.begin(context: context)
         XCTAssertTrue(state.isTesting)
 
         state.cancelForDisappear()
         XCTAssertFalse(state.isTesting)
-        state.complete(generation: gen1, succeeded: true, message: "stale success")
+        state.complete(generation: gen1, currentContext: context, succeeded: true, message: "stale success")
         XCTAssertNil(state.result)
         XCTAssertFalse(state.isTesting)
 
-        let gen2 = state.begin()
+        let gen2 = state.begin(context: context)
         XCTAssertTrue(state.isTesting)
         state.handleCancellation(generation: gen1) // stale cancellation must not stop gen2
         XCTAssertTrue(state.isTesting)

@@ -13,7 +13,7 @@ public enum GCloudAuthError: LocalizedError, Equatable {
             return "找不到 gcloud CLI 工具。請確認已安裝 Google Cloud SDK，且位於 PATH 或常用路徑（如 /opt/homebrew/bin/gcloud）。"
         case let .commandFailed(status, message):
             let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
-            return "gcloud 執行失敗（結束碼 \(status)）：\(trimmed.isEmpty ? "未登入或憑證已過期，請於終端機執行 `gcloud auth login` 或 `gcloud auth application-default login`" : trimmed)"
+            return "gcloud 執行失敗（結束碼 \(status)）：\(trimmed.isEmpty ? "未登入或憑證已過期，請於終端機執行 `gcloud auth login`（此模式使用 gcloud CLI 憑證）" : trimmed)"
         case .tokenEmpty:
             return "gcloud 回傳的 Access Token 為空。"
         case .projectNotFound:

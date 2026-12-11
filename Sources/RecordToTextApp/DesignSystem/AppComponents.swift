@@ -11,7 +11,7 @@ struct AppCard<Content: View>: View {
         content
             .padding(AppSpacing.lg)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: AppRadius.card))
+            .background(AppColors.cardBackground, in: RoundedRectangle(cornerRadius: AppRadius.card))
             .overlay {
                 RoundedRectangle(cornerRadius: AppRadius.card)
                     .stroke(AppColors.cardBorder(colorSchemeContrast: contrast), lineWidth: 1)
@@ -32,6 +32,7 @@ struct AppCardSurface: ViewModifier {
     func body(content: Content) -> some View {
         content
             .background(fill, in: RoundedRectangle(cornerRadius: radius))
+            .background(AppColors.cardBackground, in: RoundedRectangle(cornerRadius: radius))
             .overlay {
                 RoundedRectangle(cornerRadius: radius)
                     .stroke(
@@ -105,10 +106,10 @@ struct StatusBadge: View {
 
     var body: some View {
         Text(text)
-            .font(.caption2.weight(.medium))
+            .font(AppTypography.statusLabel)
             .lineLimit(1)
             .fixedSize(horizontal: true, vertical: false)
-            .foregroundStyle(color)
+            .foregroundStyle(.primary)
             .padding(.horizontal, AppSpacing.sm)
             .padding(.vertical, 3)
             .background(color.opacity(AppColors.statusTintOpacity), in: RoundedRectangle(cornerRadius: AppRadius.badge))
@@ -134,15 +135,15 @@ struct RowOverflowMenu<Content: View>: View {
         } label: {
             Image(systemName: "ellipsis")
                 .foregroundStyle(.secondary)
-                .frame(minWidth: 24, minHeight: 20)
+                .frame(minWidth: AppControlMetrics.minimumHitTarget, minHeight: AppControlMetrics.minimumHitTarget)
                 .contentShape(Rectangle())
         }
         .menuStyle(.button)
         .buttonStyle(.borderless)
         .menuIndicator(.hidden)
         .tint(.secondary)
-        .frame(width: 24)
-        .frame(minHeight: 20)
+        .frame(width: AppControlMetrics.minimumHitTarget)
+        .frame(minHeight: AppControlMetrics.minimumHitTarget)
         .contentShape(Rectangle())
         .help(help)
         .accessibilityLabel("更多操作")
@@ -229,10 +230,11 @@ struct InlineCallout<Content: View>: View {
             .padding(.vertical, 10)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(color.opacity(AppColors.statusTintOpacity), in: RoundedRectangle(cornerRadius: AppRadius.row))
+            .background(AppColors.cardBackground, in: RoundedRectangle(cornerRadius: AppRadius.row))
             .overlay {
                 if contrast == .increased {
                     RoundedRectangle(cornerRadius: AppRadius.row)
-                        .stroke(color.opacity(0.5), lineWidth: 1)
+                        .stroke(AppColors.hairlineBorder(colorSchemeContrast: contrast), lineWidth: 1)
                 }
             }
     }
@@ -281,6 +283,7 @@ struct SettingChip<LabelContent: View>: View {
                 .foregroundStyle(chipForeground)
                 .padding(.horizontal, AppSpacing.md)
                 .padding(.vertical, 6)
+                .frame(minHeight: AppControlMetrics.minimumHitTarget)
                 .background {
                     Capsule()
                         .fill(chipBackground)
@@ -295,7 +298,6 @@ struct SettingChip<LabelContent: View>: View {
                 }
         }
         .buttonStyle(TactileSurfaceButtonStyle(pressedScale: 0.97, isLocked: isLocked))
-        .opacity(isLocked ? 0.68 : 1)
         .onHover { hovering in
             isHovered = hovering
         }

@@ -54,7 +54,7 @@ struct SettingChipsBar: View {
                     .foregroundStyle(.secondary)
             }
         }
-        .help("選擇專案詞庫（加入錄音時與共用詞彙一併鎖定為 Snapshot）")
+        .help("供下一筆錄音使用；已加入的錄音保留加入時的詞庫與共用詞彙")
         .accessibilityElement(children: .combine)
         .accessibilityLabel("專案詞庫")
         .accessibilityValue(selectedName ?? "不使用")
@@ -70,7 +70,7 @@ struct SettingChipsBar: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("專案詞庫")
                     .font(.headline)
-                Text("加入錄音時會與共用詞彙一併鎖定為該工作的 Snapshot。")
+                Text("供下一筆錄音使用。已加入的錄音保留加入時的詞庫與共用詞彙，切換模型也不會改變。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -151,7 +151,7 @@ struct SettingChipsBar: View {
                     .animation(AppMotion.resolved(AppMotion.snappy, reduceMotion: reduceMotion), value: count)
             }
         }
-        .help(viewModel.promptErrorMessage ?? "設定本次批次補充的專有名詞（加入檔案時鎖定）")
+        .help(viewModel.promptErrorMessage ?? "供下一筆錄音使用；已加入的錄音保留原有補充詞彙")
         .accessibilityElement(children: .combine)
         .accessibilityLabel("本次補充詞彙")
         .accessibilityValue(hasError ? "設定錯誤" : (count > 0 ? "\(count) 個" : "未填寫"))
@@ -207,7 +207,7 @@ struct SettingChipsBar: View {
             }
             .accessibilityLabel("本次補充專有名詞")
 
-            Text("可用逗號、頓號、分號、空格（中文詞彙）或換行分隔。加入檔案時會鎖定為該工作的 Snapshot。")
+            Text("可用逗號、頓號、分號、空格（中文詞彙）或換行分隔。這裡的變更用於下一筆錄音，已加入的錄音保留原有內容。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
@@ -235,7 +235,7 @@ struct SettingChipsBar: View {
     private var recordingContextChip: some View {
         let count = viewModel.recordingContextCount
         let hasError = viewModel.recordingContextErrorMessage != nil
-        let labelText = count == 0 ? "錄音背景：未填寫" : "錄音背景：\(count)/500 字"
+        let labelText = count == 0 ? "錄音背景：未填寫" : "錄音背景：已填寫"
 
         return SettingChip(
             isActive: count > 0,
@@ -358,7 +358,7 @@ struct SettingChipsBar: View {
                     .foregroundStyle(.secondary)
             }
         }
-        .help("輸出位置：\(viewModel.outputLocationSummary)")
+        .help("下一筆錄音的輸出位置：\(viewModel.outputLocationSummary)；已加入的錄音保留原有位置")
         .accessibilityElement(children: .combine)
         .accessibilityLabel("輸出位置")
         .accessibilityValue(shortSummary)
@@ -374,7 +374,7 @@ struct SettingChipsBar: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("輸出位置")
                     .font(.headline)
-                Text("決定轉錄完成後的文字稿儲存方式。")
+                Text("決定下一筆錄音的儲存方式。已加入的錄音保留原有輸出位置。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

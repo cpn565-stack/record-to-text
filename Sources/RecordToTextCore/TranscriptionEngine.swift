@@ -1474,7 +1474,7 @@ public final class TranscriptionEngine {
         }
     }
 
-    static func backupVertexModelID(for primaryModelID: String) -> String {
+    public static func backupVertexModelID(for primaryModelID: String) -> String {
         primaryModelID == "gemini-4-carbon" ? "gemini-4-neon" : "gemini-4-carbon"
     }
 

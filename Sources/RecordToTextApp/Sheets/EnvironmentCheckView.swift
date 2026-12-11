@@ -131,7 +131,7 @@ struct EnvironmentCheckView: View {
                         .foregroundStyle(allReady ? AppColors.success : AppColors.warning)
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(allReady ? "環境已就緒" : "仍有項目待完成")
+                        Text(allReady ? "基本環境已備妥" : "仍有項目待完成")
                             .font(.headline)
                         Text(summarySubtitle(report: report, allReady: allReady))
                             .font(.caption)
@@ -148,9 +148,9 @@ struct EnvironmentCheckView: View {
         if allReady {
             switch report.backendType {
             case .googleAIStudio:
-                return "音訊工具與 Google AI Studio API Key 皆已備妥，可直接開始轉錄。"
+                return "已找到音訊工具與 API Key；金鑰、模型權限及服務連線請至「轉錄服務」驗證。"
             case .vertexAI:
-                return "音訊工具與 gcloud CLI 已就緒，可直接開始 Vertex AI 轉錄。"
+                return "已找到音訊工具與 gcloud CLI；CLI 登入、專案及模型權限請至「轉錄服務」驗證。"
             case .localQwen:
                 return "本機 Qwen Runtime 與模型快取皆已就緒，可離線轉錄。"
             }
@@ -210,7 +210,7 @@ struct EnvironmentCheckView: View {
             supplementaryRow(
                 title: "Google AI Studio API Key",
                 detail: viewModel.googleAIStudioCredentialStorageDescription,
-                badgeText: hasKey ? "就緒" : "未設定",
+                badgeText: hasKey ? "已提供 · 連線另行驗證" : "未設定",
                 badgeColor: hasKey ? AppColors.success : AppColors.warning,
                 actionTitle: (hasKey || !showsOpenSettingsButton) ? nil : "前往設定…"
             ) {
@@ -226,7 +226,7 @@ struct EnvironmentCheckView: View {
                     ? "App 模型目錄已包含可用 snapshot。"
                     : (viewModel.isSelectedModelInDefaultHFCache
                         ? "偵測到 ~/.cache/huggingface 有同模型，可於設定一鍵匯入。"
-                        : "尚未下載模型；請至「設定 → 轉錄引擎」下載。"),
+                        : "尚未下載模型；請至「設定 → 轉錄服務」下載。"),
                 badgeText: ready ? "就緒" : "需準備",
                 badgeColor: ready ? AppColors.success : AppColors.warning,
                 actionTitle: (ready || !showsOpenSettingsButton) ? nil : "前往設定…"
