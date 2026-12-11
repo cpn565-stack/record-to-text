@@ -1209,7 +1209,7 @@ private struct SettingsContentView: View {
                     Button("刪除全部已結束紀錄…") {
                         isLocalFinishedCleanupPresented = true
                     }
-                    .disabled(!viewModel.hasFinishedJobs)
+                    .disabled(!viewModel.hasClearableFinishedJobs)
 
                     if viewModel.hasUnsuccessfulItemsToClean {
                         Button("清除未成功項目與殘留檔…", role: .destructive) {

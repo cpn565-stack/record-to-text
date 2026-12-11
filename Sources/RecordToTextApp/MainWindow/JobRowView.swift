@@ -62,12 +62,11 @@ struct JobRowView: View {
             isFocused: focusedSecondaryAction != nil,
             assistiveAccessActive: voiceOverEnabled || NSApplication.shared.isFullKeyboardAccessEnabled
         )
-        return CompletedRowActionDescriptor(
-            showsUnavailableBadge: descriptor.showsUnavailableBadge,
-            revealsSecondaryActions: descriptor.revealsSecondaryActions,
-            usesProminentOpenButton: descriptor.usesProminentOpenButton
-                && viewModel.workspacePresentation.allowsProminentCompletedOutput,
-            isOpenButtonEnabled: descriptor.isOpenButtonEnabled
+        return HistoryCompletedActionPolicy.resolve(
+            base: descriptor,
+            completeness: job.resolvedOutputCompleteness,
+            hasTimestampNotice: job.cloudDiagnostics?.timestampNotice != nil,
+            allowsProminentOutput: viewModel.workspacePresentation.allowsProminentCompletedOutput
         )
     }
 

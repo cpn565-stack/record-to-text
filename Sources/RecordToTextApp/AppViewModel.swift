@@ -1236,9 +1236,12 @@ final class AppViewModel: ObservableObject {
     private var finishedCleanupTargets: JobCleanupTargets {
         let protected = JobRetentionPolicy.continuationAncestorIDs(jobs).union(continuationInFlight)
         let liveIDs = Set(jobs.filter { $0.stage.isTerminal && !protected.contains($0.id) }.map(\.id))
+        // persistJobs recreates summaries for terminal jobs that remain live.
+        // Their protected history copies are retained, not cleanup targets.
+        let retainedTerminalIDs = Set(jobs.filter { $0.stage.isTerminal && protected.contains($0.id) }.map(\.id))
         return JobCleanupTargets(
             liveIDs: liveIDs,
-            recentIDs: Set(recentJobs.map(\.id)),
+            recentIDs: Set(recentJobs.map(\.id)).subtracting(retainedTerminalIDs),
             pausedIDs: Set(jobs.filter { liveIDs.contains($0.id) && $0.isCloudRecoveryPaused }.map(\.id))
         )
     }
@@ -1248,12 +1251,14 @@ final class AppViewModel: ObservableObject {
         let retainedLiveIDs = Set(jobs.map(\.id)).subtracting(targets.liveIDs)
         return JobCleanupPreview(kind: .finishedRecords, recordCount: targets.recordCount,
             pausedCount: targets.pausedIDs.count, recoveryDirectoryCount: 0,
-            historyCopiesOfRetainedJobs: targets.recentIDs.intersection(retainedLiveIDs).count)
+            retainedHistoryCopyCount: Set(recentJobs.map(\.id)).intersection(retainedLiveIDs).subtracting(targets.recentIDs).count)
     }
 
     var hasFinishedJobs: Bool {
         jobs.contains(where: { $0.stage.isTerminal }) || !recentJobs.isEmpty
     }
+
+    var hasClearableFinishedJobs: Bool { finishedCleanupTargets.recordCount > 0 }
 
     /// Stages counted as unsuccessful (excludes `.completed`, including `.hasGaps`).
     static func isUnsuccessfulStage(_ stage: TranscriptionStage) -> Bool {

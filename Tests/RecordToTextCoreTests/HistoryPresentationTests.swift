@@ -65,6 +65,43 @@ final class HistoryPresentationTests: XCTestCase {
         XCTAssertEqual(HistoryRowPresentation(summary: RecentJobSummary(job: job)).status, "完成（含缺口）")
     }
 
+    func testAvailableWarningOutputsKeepSecondaryActionsVisibleWithoutHover() {
+        let ordinary = RowActionVisibility.resolveCompletedRowActions(
+            isOutputUnavailable: false, isPrimaryCompleted: false, outputIsAvailable: true,
+            isHovered: false, isFocused: false, assistiveAccessActive: false
+        )
+        for (completeness, hasTimestampNotice) in [(OutputCompleteness.hasGaps, false), (.complete, true)] {
+            let warning = HistoryCompletedActionPolicy.resolve(
+                base: ordinary, completeness: completeness, hasTimestampNotice: hasTimestampNotice,
+                allowsProminentOutput: true
+            )
+            XCTAssertTrue(warning.revealsSecondaryActions)
+            XCTAssertTrue(warning.isOpenButtonEnabled)
+            XCTAssertFalse(warning.usesProminentOpenButton)
+
+            let missing = RowActionVisibility.resolveCompletedRowActions(
+                isOutputUnavailable: true, isPrimaryCompleted: false, outputIsAvailable: false,
+                isHovered: false, isFocused: true, assistiveAccessActive: true
+            )
+            XCTAssertEqual(HistoryCompletedActionPolicy.resolve(
+                base: missing, completeness: completeness, hasTimestampNotice: hasTimestampNotice,
+                allowsProminentOutput: true
+            ), missing)
+        }
+        let primary = RowActionVisibility.resolveCompletedRowActions(
+            isOutputUnavailable: false, isPrimaryCompleted: true, outputIsAvailable: true,
+            isHovered: false, isFocused: false, assistiveAccessActive: false
+        )
+        XCTAssertEqual(HistoryCompletedActionPolicy.resolve(
+            base: primary, completeness: .complete, hasTimestampNotice: false, allowsProminentOutput: true
+        ), primary)
+        let timestampReview = HistoryCompletedActionPolicy.resolve(
+            base: primary, completeness: .complete, hasTimestampNotice: true, allowsProminentOutput: true
+        )
+        XCTAssertTrue(timestampReview.revealsSecondaryActions)
+        XCTAssertFalse(timestampReview.usesProminentOpenButton)
+    }
+
     func testDateGroupsUseTheUsersCalendarAcrossMidnight() throws {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "Asia/Taipei"))

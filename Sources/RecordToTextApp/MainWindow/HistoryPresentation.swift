@@ -114,6 +114,27 @@ struct HistoryDateBucket: Hashable, Identifiable {
     }
 }
 
+/// Reviewable results retain a discoverable document action even when they are
+/// not the recommended complete output. Availability and keyboard disclosure
+/// continue to come from the common row policy.
+enum HistoryCompletedActionPolicy {
+    static func resolve(
+        base: CompletedRowActionDescriptor,
+        completeness: OutputCompleteness,
+        hasTimestampNotice: Bool,
+        allowsProminentOutput: Bool
+    ) -> CompletedRowActionDescriptor {
+        let needsReview = completeness == .hasGaps || hasTimestampNotice
+        let showsReviewActions = needsReview && base.isOpenButtonEnabled && !base.showsUnavailableBadge
+        return CompletedRowActionDescriptor(
+            showsUnavailableBadge: base.showsUnavailableBadge,
+            revealsSecondaryActions: base.revealsSecondaryActions || showsReviewActions,
+            usesProminentOpenButton: base.usesProminentOpenButton && allowsProminentOutput && !needsReview,
+            isOpenButtonEnabled: base.isOpenButtonEnabled
+        )
+    }
+}
+
 struct HistoryRowHeader<Icon: View, Actions: View>: View {
     let presentation: HistoryRowPresentation
     let statusText: String

@@ -138,7 +138,7 @@ struct JobCleanupPreview: Equatable {
     let recordCount: Int
     let pausedCount: Int
     let recoveryDirectoryCount: Int
-    var historyCopiesOfRetainedJobs = 0
+    var retainedHistoryCopyCount = 0
 
     var message: String {
         switch kind {
@@ -149,8 +149,8 @@ struct JobCleanupPreview: Equatable {
         case .finishedRecords:
             let paused = pausedCount > 0
                 ? "其中 \(pausedCount) 筆是「需處理」的暫停工作，移除後會失去原列的續跑入口；復原資料仍保留，可由復原掃描檢視。" : ""
-            let copies = historyCopiesOfRetainedJobs > 0
-                ? "其中 \(historyCopiesOfRetainedJobs) 筆僅移除最近紀錄的複本，受保護的原工作與續跑入口仍保留。" : ""
+            let copies = retainedHistoryCopyCount > 0
+                ? "另有 \(retainedHistoryCopyCount) 筆受保護的原工作與最近紀錄會保留，續跑入口仍可使用。" : ""
             return "將移除 \(recordCount) 筆已結束與最近紀錄。\(paused)\(copies)\n\n來源錄音、輸出文字檔與復原資料目錄均保留。執行中、等待中的工作及受保護的續跑來源工作仍保留。"
         }
     }

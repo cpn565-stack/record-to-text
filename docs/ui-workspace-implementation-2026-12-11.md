@@ -29,7 +29,11 @@
 
 ### 自動驗證
 
-新增 `WorkspacePresentationTests`、`WorkspaceProgressPresentationTests`、`SettingsConnectionContextTests`、歷史呈現測試及 `WorkspaceNativeVisualTests`。後者在隔離資料夾建立合成來源／文字稿，實際以 AppKit／SwiftUI 渲染 760×680 的七種狀態亮暗、900×780／1200×900 的 active 狀態、深色高對比和 archived 畫面。CI 透過 `RECORD_TO_TEXT_UI_SNAPSHOT_DIR` 匯出 PNG review artifact；檔名、內容、憑證 store 均為合成資料，不呼叫雲端轉錄。
+新增 `WorkspacePresentationTests`、`WorkspaceProgressPresentationTests`、`SettingsConnectionContextTests`、歷史呈現測試及 `WorkspaceNativeVisualTests`。後者在隔離資料夾建立合成來源／文字稿，實際以 AppKit／SwiftUI 渲染 760×680 的七種狀態亮暗、900×780／1200×900 的 active 狀態及 archived 畫面，另嘗試指定高對比 NSAppearance。CI 透過 `RECORD_TO_TEXT_UI_SNAPSHOT_DIR` 匯出 PNG 與 window activation JSON review artifact；檔名、內容、憑證 store 均為合成資料，不呼叫雲端轉錄。指定 NSAppearance 不代表系統 Increase Contrast 已生效；首輪高對比嘗試與普通深色圖片相同，因此不計為高對比驗收。
+
+第一輪完整回歸發現並修正兩個問題：動畫 harness 改為觀察實際套用 state revision 的 native view transaction，排除無關 layout pass，保留原本 disable-animation 斷言；清理集合則排除 `persistJobs` 必定重新建立的受保護 terminal summary，讓數量、確認說明與儲存後結果一致。只剩受保護紀錄時不提供無效的清除操作。原生畫面 review 另外補上含缺口／時間待核對成果常駐的次要開稿入口。
+
+`workspace-performance.yml` 在同一台 Apple Silicon runner 建立原始 `cc51ca8` 與候選版本，以相同 harness 跑 100／500 筆各五輪 Release。測量定義、原始結果格式與限制見 [performance-measurement.md](performance-measurement.md)；正常 XCTest 不啟用此昂貴測量。測量代理值與完整 UXR-18 人工互動驗收分開判讀。
 
 已保留既有完整 CI，包括 Swift build、XCTest、Python／mock pipeline 與 App bundle／DMG 驗證。實際通過／失敗結果以 [PR #2](https://github.com/cpn565-stack/record-to-text/pull/2) 的 macOS workflow 紀錄為準；本文件不以靜態檢查冒充編譯通過。
 

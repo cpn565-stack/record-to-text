@@ -1,0 +1,55 @@
+name: Workspace performance
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/workspace-performance.yml"
+      - "Sources/RecordToTextApp/**"
+      - "Tests/RecordToTextCoreTests/WorkspacePerformanceTests.swift"
+      - "scripts/measure-workspace-performance.py"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compare-native-workspace:
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      BASELINE_SHA: cc51ca8c53bfe756958e3938581600cc2459730f
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Prepare the baseline on the same Apple Silicon runner
+        shell: bash
+        run: |
+          test "$(uname -m)" = "arm64"
+          git worktree add --detach "$RUNNER_TEMP/record-to-text-ui-baseline" "$BASELINE_SHA"
+
+      - name: Compare five Release rounds at 100 and 500 history rows
+        shell: bash
+        run: |
+          python3 scripts/measure-workspace-performance.py \
+            --baseline "$RUNNER_TEMP/record-to-text-ui-baseline" \
+            --candidate "$GITHUB_WORKSPACE" \
+            --output "$RUNNER_TEMP/workspace-performance"
+
+      - name: Publish measurement definitions and results
+        if: always()
+        shell: bash
+        run: |
+          if test -f "$RUNNER_TEMP/workspace-performance/summary.md"; then
+            cat "$RUNNER_TEMP/workspace-performance/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload raw measurements and build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: record-to-text-workspace-performance-${{ github.sha }}
+          path: ${{ runner.temp }}/workspace-performance
+          if-no-files-found: error
+          retention-days: 14

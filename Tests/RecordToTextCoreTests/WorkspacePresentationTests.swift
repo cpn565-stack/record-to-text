@@ -175,15 +175,20 @@ final class WorkspacePresentationTests: XCTestCase {
         parent.continuationJobID = child.id
         parent.continuationPending = true
         child.continuationParentJobID = parent.id
-        model.installSnapshotFixture(jobs: [parent, child], activeJobID: nil, recentJobs: [RecentJobSummary(job: parent)])
+        let ordinary = TranscriptionJob(sourcePath: "/fixture/completed.m4a", snapshot: snapshot(), stage: .completed)
+        model.installSnapshotFixture(jobs: [parent, child, ordinary], activeJobID: nil,
+            recentJobs: [RecentJobSummary(job: parent), RecentJobSummary(job: ordinary)])
         let finished = model.finishedCleanupPreview
         XCTAssertEqual(finished.recordCount, 1)
         XCTAssertEqual(finished.pausedCount, 0)
-        XCTAssertEqual(finished.historyCopiesOfRetainedJobs, 1)
-        XCTAssertTrue(finished.message.contains("僅移除最近紀錄的複本"))
+        XCTAssertEqual(finished.retainedHistoryCopyCount, 1)
+        XCTAssertTrue(finished.message.contains("原工作與最近紀錄會保留"))
+        XCTAssertTrue(model.hasClearableFinishedJobs)
         model.removeAllFinishedJobs()
         XCTAssertEqual(Set(model.jobs.map(\.id)), Set([parent.id, child.id]))
-        XCTAssertTrue(model.recentJobs.isEmpty)
+        XCTAssertEqual(model.recentJobs.map(\.id), [parent.id], "Persistence retains the protected parent's history summary")
+        XCTAssertFalse(model.hasClearableFinishedJobs)
+        XCTAssertEqual(model.finishedCleanupPreview.recordCount, 0)
 
         let unsuccessful = model.unsuccessfulCleanupPreview
         XCTAssertEqual(unsuccessful.recordCount, 2, "The original cleanup also removes its unstarted continuation placeholder")

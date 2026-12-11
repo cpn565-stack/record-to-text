@@ -14,7 +14,10 @@ private struct VisualFixtureCredentialStore: GoogleAIStudioCredentialStoring {
 @MainActor
 final class WorkspaceNativeVisualTests: XCTestCase {
     func testNativeWorkspaceStateAndSizeMatrix() async throws {
-        _ = NSApplication.shared
+        let application = NSApplication.shared
+        let originalActivationPolicy = application.activationPolicy()
+        _ = application.setActivationPolicy(.regular)
+        defer { _ = application.setActivationPolicy(originalActivationPolicy) }
         let root = try TestSupport.makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
         let paths = ApplicationPaths(root: root.appendingPathComponent("Support"))
@@ -100,7 +103,7 @@ final class WorkspaceNativeVisualTests: XCTestCase {
         }
         model.installSnapshotFixture(jobs: [warning], activeJobID: nil, recentJobs: [])
         try await render(model, size: NSSize(width: 760, height: 680), appearance: .accessibilityHighContrastDarkAqua,
-            name: "warning-760x680-high-contrast-dark", exportDirectory: exportDirectory)
+            name: "warning-760x680-high-contrast-appearance-attempt", exportDirectory: exportDirectory)
         model.installSnapshotFixture(jobs: [], activeJobID: nil, recentJobs: completed.map(RecentJobSummary.init(job:)))
         try await render(model, size: NSSize(width: 760, height: 680), appearance: .aqua,
             name: "archived-760x680-light", exportDirectory: exportDirectory)
@@ -113,10 +116,16 @@ final class WorkspaceNativeVisualTests: XCTestCase {
             styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.appearance = NSAppearance(named: appearance)
-        let hosting = NSHostingView(rootView: MainView(viewModel: model).frame(width: size.width, height: size.height))
+        let hosting = NSHostingView(rootView: MainView(viewModel: model)
+            .tint(AppColors.accent).frame(width: size.width, height: size.height))
         hosting.frame = NSRect(origin: .zero, size: size)
-        window.contentView = hosting
-        defer { window.contentView = nil; window.close() }
+        let container = NSView(frame: hosting.frame)
+        container.addSubview(hosting)
+        window.contentView = container
+        window.makeKeyAndOrderFront(nil)
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        XCTAssertTrue(window.isVisible)
+        defer { window.orderOut(nil); window.contentView = nil; window.close() }
         hosting.layoutSubtreeIfNeeded()
         // Let background availability and the native layout settle; no engine is running.
         try await Task.sleep(for: .milliseconds(450))
@@ -126,7 +135,19 @@ final class WorkspaceNativeVisualTests: XCTestCase {
         let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
         XCTAssertGreaterThan(png.count, 1_000, "Expected rendered native content for \(name)")
         assertNoHorizontalOverflow(in: hosting, name: name)
-        if let exportDirectory { try png.write(to: exportDirectory.appendingPathComponent(name + ".png")) }
+        if let exportDirectory {
+            try png.write(to: exportDirectory.appendingPathComponent(name + ".png"))
+            // Keep activation evidence beside pixels: an inactive CI window
+            // must not be mistaken for the app's foreground accent rendering.
+            let context: [String: Any] = [
+                "name": name, "width_points": size.width, "height_points": size.height,
+                "appearance": appearance.rawValue, "window_visible": window.isVisible,
+                "window_key": window.isKeyWindow, "application_active": NSApplication.shared.isActive,
+                "scope": "SwiftUI hosting content; native titlebar and toolbar excluded"
+            ]
+            let data = try JSONSerialization.data(withJSONObject: context, options: [.prettyPrinted, .sortedKeys])
+            try data.write(to: exportDirectory.appendingPathComponent(name + ".json"))
+        }
     }
 
     private func assertNoHorizontalOverflow(in view: NSView, name: String) {

@@ -21,9 +21,11 @@ private final class TransactionRecorder {
     }
 
     var entries: [Entry] = []
+    var renderedSteps: [Int] = []
 
     func clear() {
         entries.removeAll()
+        renderedSteps.removeAll()
     }
 }
 
@@ -32,15 +34,36 @@ private struct TransactionProbeView: View {
     let recorder: TransactionRecorder
 
     var body: some View {
-        Text("step-\(state.step)")
-            .transaction { transaction in
-                recorder.entries.append(
-                    .init(
-                        animation: transaction.animation,
-                        disablesAnimations: transaction.disablesAnimations
-                    )
-                )
-            }
+        RenderedStepTransactionProbe(step: state.step, recorder: recorder)
+    }
+}
+
+/// Observe the transaction that actually applies a new revision to a native view.
+/// A `.transaction` modifier also runs for host measurement/display transactions;
+/// those unrelated passes do not inherit a previous mutation's disablesAnimations.
+private struct RenderedStepTransactionProbe: NSViewRepresentable {
+    let step: Int
+    let recorder: TransactionRecorder
+
+    final class Coordinator {
+        var renderedStep: Int?
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSTextField {
+        NSTextField(labelWithString: "")
+    }
+
+    func updateNSView(_ view: NSTextField, context: Context) {
+        guard context.coordinator.renderedStep != step else { return }
+        context.coordinator.renderedStep = step
+        view.stringValue = "step-\(step)"
+        recorder.renderedSteps.append(step)
+        recorder.entries.append(.init(
+            animation: context.transaction.animation,
+            disablesAnimations: context.transaction.disablesAnimations
+        ))
     }
 }
 
@@ -151,6 +174,7 @@ final class MainWindowMotionTests: XCTestCase {
         XCTAssertEqual(reducedCounter, 1)
         XCTAssertEqual(state.step, 1)
         try await settleHostingView(hosting, until: { !recorder.entries.isEmpty })
+        XCTAssertEqual(recorder.renderedSteps, [1], "Capture the rendered state mutation, not a layout-only pass")
         XCTAssertFalse(recorder.entries.isEmpty)
         XCTAssertTrue(recorder.entries.allSatisfy { $0.animation == nil })
 
@@ -163,6 +187,7 @@ final class MainWindowMotionTests: XCTestCase {
         XCTAssertEqual(animatedCounter, 1)
         XCTAssertEqual(state.step, 2)
         try await settleHostingView(hosting, minimumMilliseconds: 450, until: { !recorder.entries.isEmpty })
+        XCTAssertEqual(recorder.renderedSteps, [2])
         XCTAssertTrue(recorder.entries.contains { $0.animation == AppMotion.layout })
 
         recorder.clear()
@@ -170,10 +195,11 @@ final class MainWindowMotionTests: XCTestCase {
             state.step += 1
         }
         try await settleHostingView(hosting, until: { !recorder.entries.isEmpty })
+        XCTAssertEqual(recorder.renderedSteps, [3])
         XCTAssertFalse(recorder.entries.isEmpty)
         XCTAssertTrue(
             recorder.entries.allSatisfy { $0.disablesAnimations && $0.animation == nil },
-            "performWithoutAnimation must propagate disablesAnimations == true and nil animation"
+            "performWithoutAnimation must propagate disablesAnimations == true and nil animation to the rendered mutation: \(recorder.entries)"
         )
     }
 
