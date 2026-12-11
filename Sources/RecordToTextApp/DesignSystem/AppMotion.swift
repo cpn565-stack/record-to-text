@@ -40,9 +40,16 @@ enum AppMotion {
         }
     }
 
+    /// Tracks active nested `performWithoutAnimation` scopes on `MainActor` so tests can verify
+    /// asynchronous disk callbacks execute synchronously inside the disabled-animation transaction.
+    @MainActor private(set) static var withoutAnimationDepth: Int = 0
+
     /// Executes asynchronous disk/cache state writebacks with animations strictly disabled so
     /// initial mounts, scroll remounts, and file-status updates never trigger value animations.
+    @MainActor
     static func performWithoutAnimation(_ updates: () -> Void) {
+        withoutAnimationDepth += 1
+        defer { withoutAnimationDepth -= 1 }
         var transaction = Transaction(animation: nil)
         transaction.disablesAnimations = true
         withTransaction(transaction, updates)

@@ -46,6 +46,17 @@ struct JobRowView: View {
         job.stage == .completed && (fileStatus == .outputMissing || fileStatus == .sourceAndOutputMissing)
     }
 
+    private var completedActionDescriptor: CompletedRowActionDescriptor {
+        RowActionVisibility.resolveCompletedRowActions(
+            isOutputUnavailable: isOutputUnavailable,
+            isPrimaryCompleted: isPrimaryCompleted,
+            outputIsAvailable: outputIsAvailable,
+            isHovered: isHovered,
+            isFocused: focusedSecondaryAction != nil,
+            assistiveAccessActive: voiceOverEnabled || NSApplication.shared.isFullKeyboardAccessEnabled
+        )
+    }
+
     private var completedExtras: [String] {
         var extras: [String] = []
         if let tokens = job.cloudTokenSummary, !tokens.isEmpty {
@@ -621,24 +632,20 @@ struct JobRowView: View {
             .help("從佇列移除")
             .accessibilityLabel("從佇列移除")
         } else if job.stage == .completed {
-            if !isOutputUnavailable {
-                let revealed = RowActionVisibility.revealsSecondaryActions(
-                    isPrimary: isPrimaryCompleted && outputIsAvailable,
-                    isHovered: isHovered,
-                    isFocused: focusedSecondaryAction != nil,
-                    assistiveAccessActive: voiceOverEnabled || NSApplication.shared.isFullKeyboardAccessEnabled
-                )
+            let descriptor = completedActionDescriptor
+            if !descriptor.showsUnavailableBadge {
+                let revealed = descriptor.revealsSecondaryActions
 
                 HStack(spacing: AppSpacing.sm) {
                     TranscriptQuickLookButton(
                         outputPath: job.outputPath,
-                        isOutputAvailable: outputIsAvailable
+                        isOutputAvailable: descriptor.isOpenButtonEnabled
                     ) { url in
                         onQuickLook?(url)
                     }
                     .focused($focusedSecondaryAction, equals: .quickLook)
 
-                    if isPrimaryCompleted && outputIsAvailable {
+                    if descriptor.usesProminentOpenButton {
                         Button("打開文字檔") {
                             viewModel.openOutput(for: job)
                         }
@@ -651,7 +658,7 @@ struct JobRowView: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
-                        .disabled(!outputIsAvailable)
+                        .disabled(!descriptor.isOpenButtonEnabled)
                         .focused($focusedSecondaryAction, equals: .openText)
                     }
                 }
@@ -672,6 +679,10 @@ struct JobRowView: View {
             }
 
             completedOverflowMenu
+                .preference(
+                    key: CompletedRowActionPreferenceKey.self,
+                    value: [job.id: descriptor]
+                )
         } else if job.stage == .failed || job.stage == .cancelled || job.stage == .interrupted {
             terminalPrimaryRetryButton
 

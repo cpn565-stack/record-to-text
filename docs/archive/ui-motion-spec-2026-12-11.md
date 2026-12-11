@@ -277,7 +277,7 @@
    - 節點間連接線（`maxWidth: 26, height: 1.5` 圓角線條）：底層維持分隔線灰底，上層疊加 `AppColors.success.opacity(0.65)` 填色層，以 `.scaleEffect(x: index < activeIndex ? 1 : 0, y: 1, anchor: .leading)` 從左至右平滑填滿。
    - 整個 `StageStepperView` 綁定 `.animation(AppMotion.resolved(AppMotion.layout, reduceMotion: reduceMotion), value: activeIndex)`。
 3. **進度／復原提示切換與計時數字槽輪**：
-   - 定義輕量列舉 `private enum ProgressDisplayMode: Equatable { case serviceRecovery(CloudServiceRecovery.State), networkRecovery(CloudNetworkRecovery.State), cloudSegments, determinate, indeterminate }`，讓 `progressOrRecoveryBody` 在正常進度與冷卻／斷網等待提示間切換時，以 `.appBlurScale(radius: 4, scale: 0.985)` 搭配 `AppMotion.layout` 平滑過渡。
+   - 定義輕量列舉 `private enum ProgressDisplayMode: Hashable { case serviceRecovery(CloudServiceRecovery.State), networkRecovery(CloudNetworkRecovery.State), cloudSegments, determinate, indeterminate }`，讓 `progressOrRecoveryBody` 在正常進度與冷卻／斷網等待提示間切換時，以 `.appBlurScale(radius: 4, scale: 0.985)` 搭配 `AppMotion.layout` 平滑過渡。
    - `serviceRecoveryCallout` 與 `networkRecoveryCallout` 的倒數秒數文字加上 `.contentTransition(.numericText(countsDown: true))` 與 `.animation(AppMotion.resolved(AppMotion.snappy, reduceMotion: reduceMotion), value: remaining)`。
    - `cloudSegmentProgress` 的 `· 本段已耗時 \(segSeconds) 秒` 與 `JobElapsedView`（`ActiveJobProgressView.swift:437`）的時間字串加上 `.contentTransition(.numericText())`（並於 `TimelineView` 內對秒數變化綁定 `AppMotion.resolved(AppMotion.snappy, reduceMotion: reduceMotion)`）。
 

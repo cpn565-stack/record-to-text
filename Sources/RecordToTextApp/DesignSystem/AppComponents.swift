@@ -149,6 +149,25 @@ struct RowOverflowMenu<Content: View>: View {
     }
 }
 
+/// Resolved button & badge presentation descriptor for a completed job row.
+struct CompletedRowActionDescriptor: Equatable {
+    let showsUnavailableBadge: Bool
+    let revealsSecondaryActions: Bool
+    let usesProminentOpenButton: Bool
+    let isOpenButtonEnabled: Bool
+}
+
+struct CompletedRowActionPreferenceKey: PreferenceKey {
+    static var defaultValue: [UUID: CompletedRowActionDescriptor] = [:]
+
+    static func reduce(
+        value: inout [UUID: CompletedRowActionDescriptor],
+        nextValue: () -> [UUID: CompletedRowActionDescriptor]
+    ) {
+        value.merge(nextValue()) { _, latest in latest }
+    }
+}
+
 /// Pure visibility helper for hover-revealed secondary actions on completed job rows.
 enum RowActionVisibility {
     static func revealsSecondaryActions(
@@ -158,6 +177,37 @@ enum RowActionVisibility {
         assistiveAccessActive: Bool
     ) -> Bool {
         isPrimary || isHovered || isFocused || assistiveAccessActive
+    }
+
+    static func resolveCompletedRowActions(
+        isOutputUnavailable: Bool,
+        isPrimaryCompleted: Bool,
+        outputIsAvailable: Bool,
+        isHovered: Bool,
+        isFocused: Bool,
+        assistiveAccessActive: Bool
+    ) -> CompletedRowActionDescriptor {
+        guard !isOutputUnavailable else {
+            return CompletedRowActionDescriptor(
+                showsUnavailableBadge: true,
+                revealsSecondaryActions: false,
+                usesProminentOpenButton: false,
+                isOpenButtonEnabled: false
+            )
+        }
+        let isPromotedPrimary = isPrimaryCompleted && outputIsAvailable
+        let revealed = revealsSecondaryActions(
+            isPrimary: isPromotedPrimary,
+            isHovered: isHovered,
+            isFocused: isFocused,
+            assistiveAccessActive: assistiveAccessActive
+        )
+        return CompletedRowActionDescriptor(
+            showsUnavailableBadge: false,
+            revealsSecondaryActions: revealed,
+            usesProminentOpenButton: isPromotedPrimary,
+            isOpenButtonEnabled: outputIsAvailable
+        )
     }
 }
 
