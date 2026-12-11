@@ -6,14 +6,61 @@ struct ActiveJobProgressView: View {
     let job: TranscriptionJob
     @ObservedObject var viewModel: AppViewModel
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var trackedSegment: Int?
     @State private var currentSegmentStartedAt = Date()
+
+    private enum ProgressDisplayMode: Hashable {
+        case serviceRecovery(CloudServiceRecovery.State)
+        case networkRecovery(CloudNetworkRecovery.State)
+        case cloudSegments
+        case determinate
+        case indeterminate
+    }
+
+    private var progressDisplayMode: ProgressDisplayMode {
+        if let recovery = job.serviceRecovery,
+           recovery.state == .coolingDown || recovery.state == .retrying
+        {
+            return .serviceRecovery(recovery.state)
+        }
+        if let recovery = job.networkRecovery,
+           recovery.state == .waiting || recovery.state == .retrying
+        {
+            return .networkRecovery(recovery.state)
+        }
+        if job.snapshot.backendType != .localQwen,
+           CloudSegmentProgressState(unit: job.progressUnit) != nil
+        {
+            return .cloudSegments
+        }
+        if job.progressCurrent != nil,
+           let total = job.progressTotal,
+           total > 0
+        {
+            return .determinate
+        }
+        return .indeterminate
+    }
+
+    private var modeTransition: AnyTransition {
+        AppMotion.transition(.appBlurScale(radius: 4, scale: 0.985), reduceMotion: reduceMotion)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: AppSpacing.sm) {
             StageStepperView(stage: job.stage)
 
-            progressOrRecoveryBody
+            ZStack(alignment: .leading) {
+                progressOrRecoveryBody
+                    .id(progressDisplayMode)
+                    .transition(modeTransition)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .animation(
+                AppMotion.resolved(AppMotion.layout, reduceMotion: reduceMotion),
+                value: progressDisplayMode
+            )
         }
         .onAppear(perform: rememberCurrentSegment)
         .onChange(of: job.progressUnit) { _, _ in
@@ -72,6 +119,11 @@ struct ActiveJobProgressView: View {
                             Text("約 \(remaining) 秒後再嘗試 · 已發送 \(recovery.attempts)／4 次")
                                 .font(AppTypography.numericCaption)
                                 .foregroundStyle(.secondary)
+                                .contentTransition(reduceMotion ? .identity : .numericText(countsDown: true))
+                                .animation(
+                                    AppMotion.resolved(AppMotion.snappy, reduceMotion: reduceMotion),
+                                    value: remaining
+                                )
                         }
                     }
                 }
@@ -99,6 +151,11 @@ struct ActiveJobProgressView: View {
                             Text("約 \(remaining) 秒後重試")
                                 .font(AppTypography.numericCaption)
                                 .foregroundStyle(.secondary)
+                                .contentTransition(reduceMotion ? .identity : .numericText(countsDown: true))
+                                .animation(
+                                    AppMotion.resolved(AppMotion.snappy, reduceMotion: reduceMotion),
+                                    value: remaining
+                                )
                         }
                     }
                 }
@@ -139,6 +196,11 @@ struct ActiveJobProgressView: View {
                         Text("· 本段已耗時 \(segSeconds) 秒")
                             .font(AppTypography.numericCaption)
                             .foregroundStyle(.tertiary)
+                            .contentTransition(reduceMotion ? .identity : .numericText())
+                            .animation(
+                                AppMotion.resolved(AppMotion.snappy, reduceMotion: reduceMotion),
+                                value: segSeconds
+                            )
                     }
                 }
             }
@@ -211,6 +273,9 @@ struct ActiveJobProgressView: View {
 struct StageStepperView: View {
     let stage: TranscriptionStage
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var stepBounceTriggers: [Int] = Array(repeating: 0, count: titles.count)
+
     private static let titles = ["準備音訊", "模型轉錄", "繁體校正", "寫入檔案"]
 
     private var activeIndex: Int {
@@ -237,6 +302,8 @@ struct StageStepperView: View {
                     Image(systemName: symbolName(for: index))
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(symbolColor(for: index))
+                        .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+                        .symbolEffect(.bounce, value: stepBounceTriggers[index])
 
                     Text(Self.titles[index])
                         .font(.caption.weight(index == activeIndex ? .semibold : .regular))
@@ -245,14 +312,25 @@ struct StageStepperView: View {
                 }
 
                 if index < Self.titles.count - 1 {
-                    Rectangle()
-                        .fill(
-                            index < activeIndex
-                                ? AppColors.success.opacity(0.45)
-                                : Color(nsColor: .separatorColor).opacity(0.45)
-                        )
-                        .frame(maxWidth: 26, maxHeight: 1)
+                    Capsule()
+                        .fill(Color(nsColor: .separatorColor).opacity(0.45))
+                        .overlay {
+                            Capsule()
+                                .fill(AppColors.success.opacity(0.65))
+                                .scaleEffect(x: index < activeIndex ? 1 : 0, y: 1, anchor: .leading)
+                        }
+                        .frame(maxWidth: 26, maxHeight: 1.5)
                 }
+            }
+        }
+        .animation(AppMotion.resolved(AppMotion.layout, reduceMotion: reduceMotion), value: activeIndex)
+        .onChange(of: activeIndex) { oldIndex, newIndex in
+            guard !reduceMotion, newIndex > oldIndex else { return }
+            let lower = max(0, oldIndex)
+            let upper = min(Self.titles.count, newIndex)
+            guard lower < upper else { return }
+            for idx in lower..<upper {
+                stepBounceTriggers[idx] += 1
             }
         }
         .accessibilityElement(children: .ignore)
@@ -342,6 +420,10 @@ struct BreathingProgressBar: View {
                                 )
                         }
                         .frame(width: activeWidth)
+                        .animation(
+                            AppMotion.resolved(AppMotion.progressGlide, reduceMotion: reduceMotion),
+                            value: fraction
+                        )
                 }
             }
         }
@@ -437,12 +519,20 @@ struct CloudSegmentProgressState {
 struct JobElapsedView: View {
     let startedAt: Date?
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     var body: some View {
         if let startedAt {
             TimelineView(.periodic(from: .now, by: 1)) { context in
-                Text(Self.formatter.string(from: max(context.date.timeIntervalSince(startedAt), 0)) ?? "")
+                let elapsedSeconds = Int(max(context.date.timeIntervalSince(startedAt), 0))
+                Text(Self.formatter.string(from: TimeInterval(elapsedSeconds)) ?? "")
                     .font(AppTypography.numericCaption)
                     .foregroundStyle(.secondary)
+                    .contentTransition(reduceMotion ? .identity : .numericText())
+                    .animation(
+                        AppMotion.resolved(AppMotion.snappy, reduceMotion: reduceMotion),
+                        value: elapsedSeconds
+                    )
             }
         }
     }

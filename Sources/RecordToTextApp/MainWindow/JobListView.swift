@@ -9,6 +9,7 @@ struct JobListView: View {
     @Binding var recentDiagnosticsExpansion: JobLogExpansionState
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var jobCardNamespace
 
     @State private var previewURL: URL?
     @State private var isClearFinishedJobsPresented = false
@@ -17,6 +18,15 @@ struct JobListView: View {
     @State private var recentlyCompletedHighlightID: UUID?
     @State private var highlightClearTask: Task<Void, Never>?
     @State private var missingOutputIDs: Set<UUID> = []
+
+    struct ListStructureSignature: Equatable {
+        let activeIDs: [UUID]
+        let queuedIDs: [UUID]
+        let primaryFinishedIDs: [UUID]
+        let olderFinishedCount: Int
+        let primaryCompletedID: UUID?
+        let hasResidualBanner: Bool
+    }
 
     private static let visibleFinishedLimit = 5
 
@@ -53,12 +63,27 @@ struct JobListView: View {
     }
 
     var body: some View {
-        let active = activeJobs
-        let queued = queuedJobs
-        let finished = finishedItems
+        let active = Self.activeJobs(for: viewModel)
+        let queued = Self.queuedJobs(for: viewModel)
+        let finished = Self.finishedItems(for: viewModel)
         let primaryCompletedID = Self.resolvePrimaryCompletedID(
             candidates: finished.map { (id: $0.id, isSeamlessCompleted: $0.isSeamlessCompleted) },
             missingOutputIDs: missingOutputIDs
+        )
+        let structureSignature = Self.makeStructureSignature(
+            active: active,
+            queued: queued,
+            finished: finished,
+            primaryCompletedID: primaryCompletedID,
+            hasUnsuccessfulItemsToClean: viewModel.hasUnsuccessfulItemsToClean
+        )
+        let rowTransition = AppMotion.transition(
+            .appBlurScale(radius: 4, scale: 0.975, yOffset: 6),
+            reduceMotion: reduceMotion
+        )
+        let sectionTransition = AppMotion.transition(
+            .appBlurScale(radius: 4, scale: 0.99),
+            reduceMotion: reduceMotion
         )
 
         VStack(alignment: .leading, spacing: AppSpacing.xl) {
@@ -66,8 +91,13 @@ struct JobListView: View {
                 VStack(alignment: .leading, spacing: AppSpacing.sm) {
                     Text(active.count > 1 ? "進行中 · \(active.count)" : "進行中")
                         .font(AppTypography.sectionTitle)
+                        .contentTransition(reduceMotion ? .identity : .numericText())
+                        .animation(
+                            AppMotion.resolved(AppMotion.snappy, reduceMotion: reduceMotion),
+                            value: active.count
+                        )
 
-                    LazyVStack(spacing: AppSpacing.sm) {
+                    VStack(spacing: AppSpacing.sm) {
                         ForEach(active) { job in
                             JobRowView(
                                 job: job,
@@ -75,17 +105,25 @@ struct JobListView: View {
                                 isLogExpanded: expansionBinding(in: $logExpansion, for: job.id),
                                 onQuickLook: { previewURL = $0 }
                             )
+                            .matchedGeometryEffect(id: job.id, in: jobCardNamespace)
+                            .transition(rowTransition)
                         }
                     }
                 }
+                .transition(sectionTransition)
             }
 
             if !queued.isEmpty {
                 VStack(alignment: .leading, spacing: AppSpacing.sm) {
                     Text("等待中 · \(queued.count)")
                         .font(AppTypography.sectionTitle)
+                        .contentTransition(reduceMotion ? .identity : .numericText())
+                        .animation(
+                            AppMotion.resolved(AppMotion.snappy, reduceMotion: reduceMotion),
+                            value: queued.count
+                        )
 
-                    LazyVStack(spacing: AppSpacing.sm) {
+                    VStack(spacing: AppSpacing.sm) {
                         ForEach(queued) { job in
                             JobRowView(
                                 job: job,
@@ -93,9 +131,12 @@ struct JobListView: View {
                                 isLogExpanded: expansionBinding(in: $logExpansion, for: job.id),
                                 onQuickLook: { previewURL = $0 }
                             )
+                            .matchedGeometryEffect(id: job.id, in: jobCardNamespace)
+                            .transition(rowTransition)
                         }
                     }
                 }
+                .transition(sectionTransition)
             }
 
             if !finished.isEmpty {
@@ -106,6 +147,11 @@ struct JobListView: View {
                     HStack(alignment: .center, spacing: AppSpacing.md) {
                         Text("已結束 · \(finished.count)")
                             .font(AppTypography.sectionTitle)
+                            .contentTransition(reduceMotion ? .identity : .numericText())
+                            .animation(
+                                AppMotion.resolved(AppMotion.snappy, reduceMotion: reduceMotion),
+                                value: finished.count
+                            )
 
                         Spacer()
 
@@ -131,6 +177,11 @@ struct JobListView: View {
                                 }
                             } label: {
                                 Text(organizeMenuTitle)
+                                    .contentTransition(reduceMotion ? .identity : .numericText())
+                                    .animation(
+                                        AppMotion.resolved(AppMotion.snappy, reduceMotion: reduceMotion),
+                                        value: organizeMenuTitle
+                                    )
                             }
                             // Deliberately retain accent tint on borderlessButton so the section action stands out (deviation from UI-06).
                             .menuStyle(.borderlessButton)
@@ -141,9 +192,11 @@ struct JobListView: View {
                         }
                     }
 
-                    LazyVStack(spacing: AppSpacing.sm) {
+                    VStack(spacing: AppSpacing.sm) {
                         ForEach(primarySlice) { item in
                             finishedRow(for: item, primaryCompletedID: primaryCompletedID)
+                                .matchedGeometryEffect(id: item.id, in: jobCardNamespace)
+                                .transition(rowTransition)
                         }
                     }
 
@@ -163,10 +216,13 @@ struct JobListView: View {
                         .padding(.top, AppSpacing.xs)
                     }
                 }
+                .transition(sectionTransition)
             } else if viewModel.hasUnsuccessfulItemsToClean {
                 residualCleanupBanner
+                    .transition(sectionTransition)
             }
         }
+        .animation(AppMotion.resolved(AppMotion.layout, reduceMotion: reduceMotion), value: structureSignature)
         .transcriptQuickLookPreview($previewURL)
         .onAppear {
             previousActiveJobID = viewModel.activeJobID
@@ -250,26 +306,66 @@ struct JobListView: View {
         missingOutputIDs.formIntersection(validIDs)
     }
 
-    // MARK: - Section Partitioning
+    // MARK: - Section Partitioning & Formal Structure Signature
 
-    private func isActiveSectionJob(_ job: TranscriptionJob) -> Bool {
-        (job.id == viewModel.activeJobID && !job.stage.isTerminal)
+    static func makeStructureSignature(
+        for viewModel: AppViewModel,
+        missingOutputIDs: Set<UUID> = []
+    ) -> ListStructureSignature {
+        let active = activeJobs(for: viewModel)
+        let queued = queuedJobs(for: viewModel)
+        let finished = finishedItems(for: viewModel)
+        let primaryCompletedID = resolvePrimaryCompletedID(
+            candidates: finished.map { (id: $0.id, isSeamlessCompleted: $0.isSeamlessCompleted) },
+            missingOutputIDs: missingOutputIDs
+        )
+        return makeStructureSignature(
+            active: active,
+            queued: queued,
+            finished: finished,
+            primaryCompletedID: primaryCompletedID,
+            hasUnsuccessfulItemsToClean: viewModel.hasUnsuccessfulItemsToClean
+        )
+    }
+
+    private static func makeStructureSignature(
+        active: [TranscriptionJob],
+        queued: [TranscriptionJob],
+        finished: [FinishedJobItem],
+        primaryCompletedID: UUID?,
+        hasUnsuccessfulItemsToClean: Bool
+    ) -> ListStructureSignature {
+        ListStructureSignature(
+            activeIDs: active.map(\.id),
+            queuedIDs: queued.map(\.id),
+            primaryFinishedIDs: finished.prefix(visibleFinishedLimit).map(\.id),
+            olderFinishedCount: max(0, finished.count - visibleFinishedLimit),
+            primaryCompletedID: primaryCompletedID,
+            hasResidualBanner: finished.isEmpty && hasUnsuccessfulItemsToClean
+        )
+    }
+
+    private static func isActiveSectionJob(_ job: TranscriptionJob, activeJobID: UUID?) -> Bool {
+        (job.id == activeJobID && !job.stage.isTerminal)
             || job.isCloudRecoveryPaused
             || (!job.stage.isTerminal && job.stage != .queued)
     }
 
-    private var activeJobs: [TranscriptionJob] {
-        viewModel.jobs.filter(isActiveSectionJob)
+    private static func activeJobs(for viewModel: AppViewModel) -> [TranscriptionJob] {
+        let activeID = viewModel.activeJobID
+        return viewModel.jobs.filter { isActiveSectionJob($0, activeJobID: activeID) }
     }
 
-    private var queuedJobs: [TranscriptionJob] {
-        viewModel.jobs.filter { !isActiveSectionJob($0) && $0.stage == .queued }
+    private static func queuedJobs(for viewModel: AppViewModel) -> [TranscriptionJob] {
+        let activeID = viewModel.activeJobID
+        return viewModel.jobs.filter { !isActiveSectionJob($0, activeJobID: activeID) && $0.stage == .queued }
     }
 
-    private var finishedItems: [FinishedJobItem] {
+    private static func finishedItems(for viewModel: AppViewModel) -> [FinishedJobItem] {
+        let activeID = viewModel.activeJobID
         let liveIDs = Set(viewModel.jobs.map(\.id))
         let liveFinished = viewModel.jobs
-            .filter { !isActiveSectionJob($0) && $0.stage.isTerminal }
+            .filter { !isActiveSectionJob($0, activeJobID: activeID) && $0.stage.isTerminal }
             .map(FinishedJobItem.live)
         let archivedFinished = viewModel.recentJobs
             .filter { !liveIDs.contains($0.id) }
