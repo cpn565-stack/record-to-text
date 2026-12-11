@@ -37,6 +37,7 @@ final class WorkspacePerformanceTests: XCTestCase {
         let anchor = Date(timeIntervalSince1970: epoch)
         XCTAssertTrue(Thread.isMainThread)
         _ = NSApplication.shared
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
 
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("record-to-text-perf-\(UUID().uuidString)", isDirectory: true)
@@ -103,7 +104,6 @@ final class WorkspacePerformanceTests: XCTestCase {
         window.appearance = NSAppearance(named: .aqua)
         let mountProbe = PerformanceMountProbe()
         let hosting = NSHostingView(rootView: MainView(viewModel: model)
-            .environment(\.accessibilityReduceMotion, false)
             .environment(\.colorScheme, .light)
             .onAppear { mountProbe.didAppear = true }
             .frame(width: size.width, height: size.height))
@@ -214,7 +214,7 @@ final class WorkspacePerformanceTests: XCTestCase {
             "configuration": [
                 "build": "release-optimized-with-DEBUG-test-seam",
                 "width_points": 900, "height_points": 780,
-                "appearance": "aqua", "reduce_motion": false,
+                "appearance": "aqua", "reduce_motion": reduceMotion,
                 "history_visibility": historyExpanded ? "expanded" : "expansion_unverified",
                 "progress_updates": 50, "requested_scroll_samples": 30,
                 "fixture_epoch": epoch, "fixture_source": "live completed jobs plus one synthetic active job",
@@ -240,6 +240,7 @@ final class WorkspacePerformanceTests: XCTestCase {
                 "visible_window": window.isVisible,
                 "mount_readiness_verified": mountReady,
                 "main_thread_confirmed": Thread.isMainThread,
+                "reduce_motion_preference_unchanged": reduceMotion == NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
                 "history_expanded": historyExpanded,
                 "native_scroll_found": scroll != nil,
                 "scroll_range_points": scrollRange,

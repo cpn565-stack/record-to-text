@@ -13,7 +13,7 @@
 | 工具鏈 | 同一個 `swift` executable；版本寫入 manifest |
 | Build | `swift test -c release -Xswiftc -DDEBUG` |
 | 測試 seam | 兩版既有 `installSnapshotFixture(jobs:activeJobID:)`；不改正式 product code |
-| 視窗 | 可見原生 NSWindow，content 900×780 pt、Aqua、Reduce Motion=false |
+| 視窗 | 可見原生 NSWindow，content 900×780 pt、Aqua；Reduce Motion 使用 runner 實際偏好並記錄，兩版各輪須一致 |
 | 工作資料 | 每次 100 或 500 筆 live completed history，加一筆 synthetic active cloud job |
 | 輪數 | 每個大小、每個版本各 5 個獨立 XCTest process，共 20 次 |
 | 每輪進度 | 50 次既有 DEBUG fixture publication，以及同步 native layout/display |
@@ -98,7 +98,7 @@ result-directory/
   summary.md
 ```
 
-每個 raw JSON 有 process ID、OS、architecture、hardware model、記憶體容量、thermal state、fixture 大小、所有 samples、metric definitions 與 limitations。固定 fixture 時間由 runner 一次產生後傳給所有輪次，避免兩版的歷史日期分組使用不同資料。
+每個 raw JSON 有 process ID、OS、architecture、hardware model、記憶體容量、thermal state、fixture 大小、所有 samples、metric definitions 與 limitations。Reduce Motion 從 `NSWorkspace.shared.accessibilityDisplayShouldReduceMotion` 讀取，記入 `configuration.reduce_motion`，並確認同一輪前後未變；兩版任一輪缺失、不同或改變，都讓比較標為 inconclusive。Harness 不覆寫唯讀 SwiftUI 環境偏好，也不修改 runner 系統設定。固定 fixture 時間由 runner 一次產生後傳給所有輪次，避免兩版的歷史日期分組使用不同資料。
 
 彙整分兩層：先對每個 process 的 50 次 progress／30 次 scroll 取指定 median 或 maximum，再比較五輪 process-level 分布。報告保留全部五輪值、median、min／max、p10／p90、population coefficient of variation（CV）與 range／median，不把 250 次同 process 內更新當成 250 個獨立啟動樣本。
 

@@ -160,6 +160,12 @@ def summarize(directory: Path) -> dict[str, object]:
     global_reasons = []
     if not host_verified:
         global_reasons.append("missing or mismatched Apple Silicon host metadata")
+    reduce_motion_values = [run.get("configuration", {}).get("reduce_motion") for run in all_runs]
+    if (not reduce_motion_values
+            or any(type(value) is not bool for value in reduce_motion_values)
+            or len(set(reduce_motion_values)) != 1
+            or any(run.get("quality", {}).get("reduce_motion_preference_unchanged") is not True for run in all_runs)):
+        global_reasons.append("missing, mismatched or changed Reduce Motion preference")
     if not manifest.get("builds_verified", False):
         global_reasons.append("release build commands were not verified by this runner")
     if manifest.get("build_failures"):
