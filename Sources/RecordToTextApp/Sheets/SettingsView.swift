@@ -85,11 +85,13 @@ struct SettingsConnectionTestState: Equatable, Sendable {
         return token
     }
 
-    mutating func complete(generation token: UUID, succeeded: Bool, message: String) {
-        guard generation == token else { return }
+    @discardableResult
+    mutating func complete(generation token: UUID, succeeded: Bool, message: String) -> Bool {
+        guard generation == token else { return false }
         isTesting = false
         self.succeeded = succeeded
         result = message
+        return true
     }
 
     mutating func handleCancellation(generation token: UUID) {
@@ -116,9 +118,81 @@ struct SettingsConnectionTestState: Equatable, Sendable {
     }
 }
 
+@MainActor
+final class SettingsConnectionTestController: ObservableObject {
+    @Published var apiKeyTestState = SettingsConnectionTestState()
+    @Published var vertexAuthTestState = SettingsConnectionTestState()
+    @Published private(set) var apiKeyFailureShakeTrigger = 0
+    @Published private(set) var vertexFailureShakeTrigger = 0
+
+    func recordImmediateAPIKeyFailure(_ message: String, testedInput: String? = nil) {
+        apiKeyTestState.setImmediateFailure(message, testedInput: testedInput)
+        apiKeyFailureShakeTrigger += 1
+    }
+
+    @discardableResult
+    func completeAPIKeyTest(generation: UUID, succeeded: Bool, message: String) -> Bool {
+        let accepted = apiKeyTestState.complete(
+            generation: generation,
+            succeeded: succeeded,
+            message: message
+        )
+        if accepted && !succeeded {
+            apiKeyFailureShakeTrigger += 1
+        }
+        return accepted
+    }
+
+    @discardableResult
+    func completeVertexTest(generation: UUID, succeeded: Bool, message: String) -> Bool {
+        let accepted = vertexAuthTestState.complete(
+            generation: generation,
+            succeeded: succeeded,
+            message: message
+        )
+        if accepted && !succeeded {
+            vertexFailureShakeTrigger += 1
+        }
+        return accepted
+    }
+}
+
 struct SettingsView: View {
     @ObservedObject var viewModel: AppViewModel
+    private let externalConnectionController: SettingsConnectionTestController?
+    private let reduceMotionOverride: Bool?
+    @StateObject private var defaultConnectionController = SettingsConnectionTestController()
+
+    init(
+        viewModel: AppViewModel,
+        connectionController: SettingsConnectionTestController? = nil,
+        reduceMotionOverride: Bool? = nil
+    ) {
+        self.viewModel = viewModel
+        self.externalConnectionController = connectionController
+        self.reduceMotionOverride = reduceMotionOverride
+    }
+
+    var body: some View {
+        SettingsContentView(
+            viewModel: viewModel,
+            connectionController: externalConnectionController ?? defaultConnectionController,
+            reduceMotionOverride: reduceMotionOverride
+        )
+    }
+}
+
+private struct SettingsContentView: View {
+    @ObservedObject var viewModel: AppViewModel
+    @ObservedObject var connectionController: SettingsConnectionTestController
+    let reduceMotionOverride: Bool?
+
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+
+    private var effectiveReduceMotion: Bool {
+        reduceMotionOverride ?? systemReduceMotion
+    }
 
     private var supportedThinkingLevels: [GeminiThinkingLevel] {
         GeminiGenerationConfig.supportedThinkingLevels(modelID: viewModel.settings.selectedGeminiModelID)
@@ -130,7 +204,6 @@ struct SettingsView: View {
 
     // Google AI Studio credential & connection test state
     @State private var apiKeyDraft = ""
-    @State private var apiKeyTestState = SettingsConnectionTestState()
     @State private var apiKeyTestTask: Task<Void, Never>?
 
     // Vertex AI draft & connection test state
@@ -138,7 +211,6 @@ struct SettingsView: View {
     @State private var vertexLocationDraft = "global"
     @State private var vertexBucketDraft = ""
     @State private var customGCloudPathDraft = ""
-    @State private var vertexAuthTestState = SettingsConnectionTestState()
     @State private var vertexAuthTestTask: Task<Void, Never>?
     @State private var environmentDebounceTask: Task<Void, Never>?
 
@@ -185,17 +257,17 @@ struct SettingsView: View {
             if let pendingAPIKey = GoogleAIStudioAPIKeyDraftPolicy.pendingAutoSaveDraft(
                 normalizedDraft: normalizedAPIKeyDraft,
                 normalizedInMemoryAPIKey: normalizedInMemoryAPIKey,
-                testState: apiKeyTestState
+                testState: connectionController.apiKeyTestState
             ) {
                 let targetViewModel = viewModel
                 Task { @MainActor in
                     await targetViewModel.setGoogleAIStudioAPIKey(pendingAPIKey)
                 }
             }
-            apiKeyTestState.cancelForDisappear()
+            connectionController.apiKeyTestState.cancelForDisappear()
             apiKeyTestTask?.cancel()
             apiKeyTestTask = nil
-            vertexAuthTestState.cancelForDisappear()
+            connectionController.vertexAuthTestState.cancelForDisappear()
             vertexAuthTestTask?.cancel()
             vertexAuthTestTask = nil
             environmentDebounceTask?.cancel()
@@ -347,56 +419,79 @@ struct SettingsView: View {
 
             Divider()
 
-            Form {
-                switch viewModel.settings.backendType {
-                case .googleAIStudio:
-                    googleAIStudioCredentialsSection
-                    cloudModelAndThinkingSection(modelBinding: setting(\.googleAIStudioModelID), isVertex: false)
-                    cloudSegmentationAndPostprocessingSection(isVertex: false)
+            ZStack {
+                Form {
+                    switch viewModel.settings.backendType {
+                    case .googleAIStudio:
+                        googleAIStudioCredentialsSection
+                        cloudModelAndThinkingSection(modelBinding: setting(\.googleAIStudioModelID), isVertex: false)
+                        cloudSegmentationAndPostprocessingSection(isVertex: false)
 
-                case .vertexAI:
-                    vertexAICredentialsSection
-                    cloudModelAndThinkingSection(modelBinding: setting(\.vertexAIModelID), isVertex: true)
-                    cloudSegmentationAndPostprocessingSection(isVertex: true)
+                    case .vertexAI:
+                        vertexAICredentialsSection
+                        cloudModelAndThinkingSection(modelBinding: setting(\.vertexAIModelID), isVertex: true)
+                        cloudSegmentationAndPostprocessingSection(isVertex: true)
 
-                case .localQwen:
-                    localQwenRuntimeSection
-                    localQwenModelSection
-                    localQwenSegmentationSection
-                }
+                    case .localQwen:
+                        localQwenRuntimeSection
+                        localQwenModelSection
+                        localQwenSegmentationSection
+                    }
 
-                Section {
-                    HStack {
-                        Button("執行環境檢查…") {
-                            commitPendingDrafts()
-                            if let pendingAPIKey = GoogleAIStudioAPIKeyDraftPolicy.pendingAutoSaveDraft(
-                                normalizedDraft: normalizedAPIKeyDraft,
-                                normalizedInMemoryAPIKey: normalizedInMemoryAPIKey,
-                                testState: apiKeyTestState
-                            ) {
-                                Task { @MainActor in
-                                    await viewModel.setGoogleAIStudioAPIKey(pendingAPIKey)
-                                    viewModel.refreshEnvironment()
-                                    isLocalEnvironmentPresented = true
-                                }
-                            } else {
-                                Task { @MainActor in
-                                    await viewModel.waitForPendingCredentialSaves()
-                                    viewModel.refreshEnvironment()
-                                    isLocalEnvironmentPresented = true
+                    Section {
+                        HStack {
+                            Button("執行環境檢查…") {
+                                commitPendingDrafts()
+                                if let pendingAPIKey = GoogleAIStudioAPIKeyDraftPolicy.pendingAutoSaveDraft(
+                                    normalizedDraft: normalizedAPIKeyDraft,
+                                    normalizedInMemoryAPIKey: normalizedInMemoryAPIKey,
+                                    testState: connectionController.apiKeyTestState
+                                ) {
+                                    Task { @MainActor in
+                                        await viewModel.setGoogleAIStudioAPIKey(pendingAPIKey)
+                                        viewModel.refreshEnvironment()
+                                        isLocalEnvironmentPresented = true
+                                    }
+                                } else {
+                                    Task { @MainActor in
+                                        await viewModel.waitForPendingCredentialSaves()
+                                        viewModel.refreshEnvironment()
+                                        isLocalEnvironmentPresented = true
+                                    }
                                 }
                             }
+                            Spacer()
                         }
-                        Spacer()
                     }
                 }
+                .formStyle(.grouped)
+                .id(viewModel.settings.backendType)
+                .transition(
+                    AppMotion.transition(
+                        .appBlurScale(radius: 4, scale: 0.99),
+                        reduceMotion: effectiveReduceMotion
+                    )
+                )
             }
-            .formStyle(.grouped)
+            .animation(
+                AppMotion.resolved(AppMotion.snappy, reduceMotion: effectiveReduceMotion),
+                value: viewModel.settings.backendType
+            )
         }
     }
 
     private var googleAIStudioCredentialsSection: some View {
-        Section("連線與憑證") {
+        let feedbackTransition = AppMotion.transition(
+            .appBlurScale(radius: 3, scale: 0.98, yOffset: -3),
+            reduceMotion: effectiveReduceMotion
+        )
+        let currentUnsavedHint = GoogleAIStudioAPIKeyDraftPolicy.unsavedDraftHint(
+            normalizedDraft: normalizedAPIKeyDraft,
+            normalizedInMemoryAPIKey: normalizedInMemoryAPIKey,
+            testState: connectionController.apiKeyTestState
+        )
+
+        return Section("連線與憑證") {
             SecureField(
                 "Gemini API Key",
                 text: $apiKeyDraft,
@@ -404,6 +499,10 @@ struct SettingsView: View {
             )
             .textFieldStyle(.roundedBorder)
             .disabled(viewModel.isGoogleAIStudioCredentialLoading || viewModel.isGoogleAIStudioCredentialSaving)
+            .appErrorShake(
+                trigger: connectionController.apiKeyFailureShakeTrigger,
+                reduceMotion: effectiveReduceMotion
+            )
             .onSubmit {
                 if let draft = GoogleAIStudioAPIKeyDraftPolicy.pendingAutoSaveDraft(
                     normalizedDraft: normalizedAPIKeyDraft,
@@ -412,24 +511,22 @@ struct SettingsView: View {
                     Task { @MainActor in
                         await viewModel.setGoogleAIStudioAPIKey(draft)
                     }
-                    apiKeyTestState.clearResult()
+                    connectionController.apiKeyTestState.clearResult()
                 }
             }
 
-            if let unsavedHint = GoogleAIStudioAPIKeyDraftPolicy.unsavedDraftHint(
-                normalizedDraft: normalizedAPIKeyDraft,
-                normalizedInMemoryAPIKey: normalizedInMemoryAPIKey,
-                testState: apiKeyTestState
-            ) {
+            if let unsavedHint = currentUnsavedHint {
                 Text(unsavedHint)
                     .font(.caption)
                     .foregroundStyle(AppColors.warning)
+                    .id(unsavedHint)
+                    .transition(feedbackTransition)
             }
 
             HStack(spacing: AppSpacing.sm) {
                 Button("儲存到 Keychain") {
                     Task { await viewModel.setGoogleAIStudioAPIKey(apiKeyDraft) }
-                    apiKeyTestState.clearResult()
+                    connectionController.apiKeyTestState.clearResult()
                 }
                 .disabled(
                     viewModel.isGoogleAIStudioCredentialLoading
@@ -445,7 +542,11 @@ struct SettingsView: View {
                 Button("測試連線") {
                     testGoogleAIStudioAPIKey()
                 }
-                .disabled(viewModel.isGoogleAIStudioCredentialLoading || apiKeyTestState.isTesting || normalizedAPIKeyDraft == nil)
+                .disabled(
+                    viewModel.isGoogleAIStudioCredentialLoading
+                        || connectionController.apiKeyTestState.isTesting
+                        || normalizedAPIKeyDraft == nil
+                )
 
                 Button("清除", role: .destructive) {
                     Task {
@@ -456,7 +557,7 @@ struct SettingsView: View {
                             attemptedDraft: attemptedDraft,
                             inMemoryAPIKey: viewModel.settings.googleAIStudioAPIKey
                         )
-                        apiKeyTestState.clearResult()
+                        connectionController.apiKeyTestState.clearResult()
                     }
                 }
                 .disabled(
@@ -467,22 +568,36 @@ struct SettingsView: View {
                     )
                 )
 
-                if apiKeyTestState.isTesting {
+                if connectionController.apiKeyTestState.isTesting {
                     ProgressView()
                         .controlSize(.small)
                 }
             }
 
-            if let result = apiKeyTestState.result {
+            if let result = connectionController.apiKeyTestState.result {
                 Text(result)
                     .font(.caption)
-                    .foregroundStyle(apiKeyTestState.succeeded == true ? AppColors.success : AppColors.danger)
+                    .foregroundStyle(
+                        connectionController.apiKeyTestState.succeeded == true
+                            ? AppColors.success
+                            : AppColors.danger
+                    )
+                    .id(result)
+                    .transition(feedbackTransition)
             }
 
             Text(viewModel.googleAIStudioCredentialStorageDescription)
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
+        .animation(
+            AppMotion.resolved(AppMotion.layout, reduceMotion: effectiveReduceMotion),
+            value: currentUnsavedHint
+        )
+        .animation(
+            AppMotion.resolved(AppMotion.layout, reduceMotion: effectiveReduceMotion),
+            value: connectionController.apiKeyTestState
+        )
     }
 
     private var vertexAICredentialsSection: some View {
@@ -540,20 +655,39 @@ struct SettingsView: View {
                 Button("測試 gcloud 與專案連線") {
                     testVertexAIAuthentication()
                 }
-                .disabled(vertexAuthTestState.isTesting)
+                .disabled(connectionController.vertexAuthTestState.isTesting)
 
-                if vertexAuthTestState.isTesting {
+                if connectionController.vertexAuthTestState.isTesting {
                     ProgressView()
                         .controlSize(.small)
                 }
             }
+            .appErrorShake(
+                trigger: connectionController.vertexFailureShakeTrigger,
+                reduceMotion: effectiveReduceMotion
+            )
 
-            if let vertexResult = vertexAuthTestState.result {
+            if let vertexResult = connectionController.vertexAuthTestState.result {
                 Text(vertexResult)
                     .font(.caption)
-                    .foregroundStyle(vertexAuthTestState.succeeded == true ? AppColors.success : AppColors.danger)
+                    .foregroundStyle(
+                        connectionController.vertexAuthTestState.succeeded == true
+                            ? AppColors.success
+                            : AppColors.danger
+                    )
+                    .id(vertexResult)
+                    .transition(
+                        AppMotion.transition(
+                            .appBlurScale(radius: 3, scale: 0.98, yOffset: -3),
+                            reduceMotion: effectiveReduceMotion
+                        )
+                    )
             }
         }
+        .animation(
+            AppMotion.resolved(AppMotion.layout, reduceMotion: effectiveReduceMotion),
+            value: connectionController.vertexAuthTestState
+        )
     }
 
     private func cloudModelAndThinkingSection(
@@ -1194,14 +1328,14 @@ struct SettingsView: View {
 
     private func testGoogleAIStudioAPIKey() {
         guard let key = normalizedAPIKeyDraft else {
-            apiKeyTestState.setImmediateFailure("請先輸入 API Key")
+            connectionController.recordImmediateAPIKeyFailure("請先輸入 API Key")
             return
         }
 
         let selectedModelID = viewModel.settings.googleAIStudioModelID
 
         apiKeyTestTask?.cancel()
-        let generation = apiKeyTestState.begin(testedInput: key)
+        let generation = connectionController.apiKeyTestState.begin(testedInput: key)
 
         let needsSaveWarning = GoogleAIStudioAPIKeyDraftPolicy.shouldDisableSave(
             normalizedDraft: key,
@@ -1221,7 +1355,7 @@ struct SettingsView: View {
                 )
                 guard !Task.isCancelled else {
                     await MainActor.run {
-                        apiKeyTestState.handleCancellation(generation: generation)
+                        connectionController.apiKeyTestState.handleCancellation(generation: generation)
                     }
                     return
                 }
@@ -1230,7 +1364,7 @@ struct SettingsView: View {
                     ? "連線成功：API Key 與模型 \(modelSummary) 可用（按 Return、點「儲存到 Keychain」或關閉視窗即自動套用）。"
                     : "連線成功：API Key 與模型 \(modelSummary) 可用。"
                 await MainActor.run {
-                    apiKeyTestState.complete(
+                    _ = connectionController.completeAPIKeyTest(
                         generation: generation,
                         succeeded: true,
                         message: message
@@ -1238,14 +1372,14 @@ struct SettingsView: View {
                 }
             } catch is CancellationError {
                 await MainActor.run {
-                    apiKeyTestState.handleCancellation(generation: generation)
+                    connectionController.apiKeyTestState.handleCancellation(generation: generation)
                 }
             } catch {
                 await MainActor.run {
                     if Task.isCancelled {
-                        apiKeyTestState.handleCancellation(generation: generation)
+                        connectionController.apiKeyTestState.handleCancellation(generation: generation)
                     } else {
-                        apiKeyTestState.complete(
+                        _ = connectionController.completeAPIKeyTest(
                             generation: generation,
                             succeeded: false,
                             message: "驗證失敗：\(error.localizedDescription)"
@@ -1266,7 +1400,7 @@ struct SettingsView: View {
         let selectedModelID = viewModel.settings.vertexAIModelID
 
         vertexAuthTestTask?.cancel()
-        let generation = vertexAuthTestState.begin()
+        let generation = connectionController.vertexAuthTestState.begin()
 
         vertexAuthTestTask = Task {
             let probeSession = GeminiTransportHelper.makeInteractiveProbeSession()
@@ -1286,14 +1420,14 @@ struct SettingsView: View {
                 )
                 guard !Task.isCancelled else {
                     await MainActor.run {
-                        vertexAuthTestState.handleCancellation(generation: generation)
+                        connectionController.vertexAuthTestState.handleCancellation(generation: generation)
                     }
                     return
                 }
                 let trimmedLocation = selectedLocation.trimmingCharacters(in: .whitespacesAndNewlines)
                 let resolvedLocation = trimmedLocation.isEmpty ? "global" : trimmedLocation
                 await MainActor.run {
-                    vertexAuthTestState.complete(
+                    _ = connectionController.completeVertexTest(
                         generation: generation,
                         succeeded: true,
                         message: "驗證成功：專案 \(resolvedProject)（\(resolvedLocation)）與模型 \(selectedModelID) 連線可用。"
@@ -1301,14 +1435,14 @@ struct SettingsView: View {
                 }
             } catch is CancellationError {
                 await MainActor.run {
-                    vertexAuthTestState.handleCancellation(generation: generation)
+                    connectionController.vertexAuthTestState.handleCancellation(generation: generation)
                 }
             } catch {
                 await MainActor.run {
                     if Task.isCancelled {
-                        vertexAuthTestState.handleCancellation(generation: generation)
+                        connectionController.vertexAuthTestState.handleCancellation(generation: generation)
                     } else {
-                        vertexAuthTestState.complete(
+                        _ = connectionController.completeVertexTest(
                             generation: generation,
                             succeeded: false,
                             message: "驗證失敗：\(error.localizedDescription)"

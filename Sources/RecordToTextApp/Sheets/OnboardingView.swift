@@ -18,15 +18,24 @@ struct OnboardingView: View {
             VStack(spacing: AppSpacing.lg) {
                 progressIndicator
 
-                Group {
-                    switch step {
-                    case 0:
-                        backendSelectionStep
-                    case 1:
-                        outputStep
-                    default:
-                        environmentStep
+                ZStack {
+                    Group {
+                        switch step {
+                        case 0:
+                            backendSelectionStep
+                        case 1:
+                            outputStep
+                        default:
+                            environmentStep
+                        }
                     }
+                    .id(step)
+                    .transition(
+                        AppMotion.transition(
+                            .appBlurScale(radius: 5, scale: 0.98),
+                            reduceMotion: reduceMotion
+                        )
+                    )
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -84,12 +93,8 @@ struct OnboardingView: View {
     }
 
     private func advanceStep(to target: Int) {
-        if reduceMotion {
+        AppMotion.perform(AppMotion.layout, reduceMotion: reduceMotion) {
             step = target
-        } else {
-            withAnimation(.easeOut(duration: 0.18)) {
-                step = target
-            }
         }
     }
 
@@ -101,7 +106,7 @@ struct OnboardingView: View {
                     .frame(width: index == step ? 34 : 14, height: 5)
             }
         }
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: step)
+        .animation(AppMotion.resolved(AppMotion.layout, reduceMotion: reduceMotion), value: step)
         .accessibilityLabel("設定步驟 \(step + 1)，共 \(stepCount) 步")
     }
 

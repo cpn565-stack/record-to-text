@@ -439,7 +439,9 @@ struct BreathingProgressBar: View {
 
     private func updateBreathingAnimation(reduceMotion: Bool) {
         if reduceMotion {
-            isBreathing = false
+            AppMotion.performWithoutAnimation {
+                isBreathing = false
+            }
         } else {
             withAnimation(.easeInOut(duration: 1.4).repeatForever(autoreverses: true)) {
                 isBreathing = true

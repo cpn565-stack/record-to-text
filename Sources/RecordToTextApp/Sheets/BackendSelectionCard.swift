@@ -6,6 +6,9 @@ struct BackendSelectionRow: View {
     @ObservedObject var viewModel: AppViewModel
     var compact: Bool = false
 
+    @Namespace private var backendSelectionNamespace
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     var body: some View {
         HStack(spacing: compact ? AppSpacing.sm : AppSpacing.md) {
             ForEach(ASRBackendType.allCases, id: \.self) { backend in
@@ -13,10 +16,13 @@ struct BackendSelectionRow: View {
                     backend: backend,
                     isSelected: viewModel.settings.backendType == backend,
                     badge: statusBadge(for: backend),
-                    compact: compact
+                    compact: compact,
+                    selectionNamespace: backendSelectionNamespace
                 ) {
                     guard viewModel.settings.backendType != backend else { return }
-                    viewModel.setSetting(\.backendType, to: backend)
+                    AppMotion.perform(AppMotion.snappy, reduceMotion: reduceMotion) {
+                        viewModel.setSetting(\.backendType, to: backend)
+                    }
                     if backend == .localQwen {
                         viewModel.refreshSelectedModelCacheStatus()
                     }
@@ -76,9 +82,12 @@ struct BackendSelectionCard: View {
     let isSelected: Bool
     let badge: (text: String, color: Color)
     var compact: Bool = false
+    let selectionNamespace: Namespace.ID
     let action: () -> Void
 
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered = false
 
     var body: some View {
         Button {
@@ -91,14 +100,33 @@ struct BackendSelectionCard: View {
                     regularContent
                 }
             }
-            .background(cardBackground, in: RoundedRectangle(cornerRadius: AppRadius.card))
+            .background {
+                ZStack {
+                    RoundedRectangle(cornerRadius: AppRadius.card)
+                        .fill(AppColors.cardBackground)
+
+                    if isSelected {
+                        RoundedRectangle(cornerRadius: AppRadius.card)
+                            .fill(AppColors.accent.opacity(0.07))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: AppRadius.card)
+                                    .stroke(AppColors.accent, lineWidth: 1.5)
+                            }
+                            .matchedGeometryEffect(id: "selectedBackendCard", in: selectionNamespace)
+                    }
+                }
+            }
             .overlay {
-                RoundedRectangle(cornerRadius: AppRadius.card)
-                    .stroke(cardBorder, lineWidth: isSelected ? 1.5 : 1)
+                if !isSelected {
+                    RoundedRectangle(cornerRadius: AppRadius.card)
+                        .stroke(unselectedBorderColor, lineWidth: 1)
+                }
             }
             .contentShape(RoundedRectangle(cornerRadius: AppRadius.card))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(TactileSurfaceButtonStyle(pressedScale: 0.985))
+        .onHover { isHovered = $0 }
+        .animation(AppMotion.resolved(AppMotion.snappy, reduceMotion: reduceMotion), value: isHovered)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(shortTitle)，\(badge.text)")
         .accessibilityHint(subtitle)
@@ -208,15 +236,10 @@ struct BackendSelectionCard: View {
         }
     }
 
-    private var cardBackground: Color {
-        isSelected
-            ? AppColors.accent.opacity(0.08)
-            : AppColors.cardBackground
-    }
-
-    private var cardBorder: Color {
-        isSelected
-            ? AppColors.accent
-            : AppColors.hairlineBorder(colorSchemeContrast: contrast)
+    private var unselectedBorderColor: Color {
+        if isHovered && !isSelected {
+            return Color(nsColor: .separatorColor).opacity(contrast == .increased ? 0.95 : 0.78)
+        }
+        return AppColors.hairlineBorder(colorSchemeContrast: contrast)
     }
 }

@@ -150,6 +150,11 @@ struct GlossaryManagerView: View {
                             text: "\(viewModel.glossaryCollection.commonTerms.count)",
                             color: AppColors.neutral
                         )
+                        .contentTransition(reduceMotion ? .identity : .numericText())
+                        .animation(
+                            AppMotion.resolved(AppMotion.snappy, reduceMotion: reduceMotion),
+                            value: viewModel.glossaryCollection.commonTerms.count
+                        )
                     }
                     .tag(GlossarySelection.common)
                 }
@@ -168,6 +173,11 @@ struct GlossaryManagerView: View {
                                 StatusBadge(
                                     text: "\(glossary.terms.count)",
                                     color: AppColors.neutral
+                                )
+                                .contentTransition(reduceMotion ? .identity : .numericText())
+                                .animation(
+                                    AppMotion.resolved(AppMotion.snappy, reduceMotion: reduceMotion),
+                                    value: glossary.terms.count
                                 )
                             }
                             .tag(GlossarySelection.glossary(glossary.id))
@@ -301,6 +311,12 @@ struct GlossaryManagerView: View {
                             AppColors.warning.opacity(AppColors.statusTintOpacity),
                             in: Capsule()
                         )
+                        .transition(
+                            AppMotion.transition(
+                                .appBlurScale(radius: 3, scale: 0.97),
+                                reduceMotion: reduceMotion
+                            )
+                        )
                         .accessibilityLabel("有未儲存的變更")
                     }
 
@@ -321,6 +337,12 @@ struct GlossaryManagerView: View {
                             Spacer()
                         }
                     }
+                    .transition(
+                        AppMotion.transition(
+                            .appBlurScale(radius: 3, scale: 0.98, yOffset: -3),
+                            reduceMotion: reduceMotion
+                        )
+                    )
                 }
 
                 TextEditor(text: $draftTerms)
@@ -345,6 +367,9 @@ struct GlossaryManagerView: View {
                     )
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(overBudget ? AppColors.danger : .secondary)
+                    .contentTransition(reduceMotion ? .identity : .numericText())
+                    .animation(AppMotion.resolved(AppMotion.snappy, reduceMotion: reduceMotion), value: count)
+                    .animation(AppMotion.resolved(AppMotion.snappy, reduceMotion: reduceMotion), value: combined)
 
                     if showSavedToast {
                         Label("已儲存", systemImage: "checkmark.circle.fill")
@@ -356,7 +381,12 @@ struct GlossaryManagerView: View {
                                 AppColors.success.opacity(AppColors.statusTintOpacity),
                                 in: Capsule()
                             )
-                            .transition(.opacity)
+                            .transition(
+                                AppMotion.transition(
+                                    .appBlurScale(radius: 3, scale: 0.97),
+                                    reduceMotion: reduceMotion
+                                )
+                            )
                     }
 
                     Spacer()
@@ -374,6 +404,8 @@ struct GlossaryManagerView: View {
                 }
             }
             .padding(AppSpacing.xl)
+            .animation(AppMotion.resolved(AppMotion.snappy, reduceMotion: reduceMotion), value: hasUnsavedChanges)
+            .animation(AppMotion.resolved(AppMotion.snappy, reduceMotion: reduceMotion), value: inlineErrorMessage)
         }
     }
 
@@ -449,22 +481,14 @@ struct GlossaryManagerView: View {
 
     private func presentSavedToast() {
         savedToastTask?.cancel()
-        if reduceMotion {
+        AppMotion.perform(AppMotion.snappy, reduceMotion: reduceMotion) {
             showSavedToast = true
-        } else {
-            withAnimation(.easeInOut(duration: 0.15)) {
-                showSavedToast = true
-            }
         }
         savedToastTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(1_500))
             guard !Task.isCancelled else { return }
-            if reduceMotion {
+            AppMotion.perform(AppMotion.snappy, reduceMotion: reduceMotion) {
                 showSavedToast = false
-            } else {
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    showSavedToast = false
-                }
             }
         }
     }
