@@ -155,10 +155,6 @@ struct SettingsView: View {
     // Output suffix draft
     @State private var outputSuffixDraft = ""
 
-    // Copy feedback states
-    @State private var copiedAppSupportPath = false
-    @State private var copiedBundlePath = false
-
     var body: some View {
         TabView {
             generalSettings
@@ -1006,15 +1002,9 @@ struct SettingsView: View {
                 }
 
                 HStack(spacing: AppSpacing.sm) {
-                    Button {
+                    AnimatedCopyButton(title: "複製路徑") {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(viewModel.applicationSupportURL.path, forType: .string)
-                        copiedAppSupportPath = true
-                    } label: {
-                        Label(
-                            copiedAppSupportPath ? "已複製路徑" : "複製路徑",
-                            systemImage: copiedAppSupportPath ? "checkmark" : "doc.on.doc"
-                        )
                     }
 
                     Button("在 Finder 顯示") {
@@ -1039,14 +1029,14 @@ struct SettingsView: View {
                             .truncationMode(.middle)
                             .textSelection(.enabled)
 
-                        Button {
+                        AnimatedCopyButton(
+                            title: "複製路徑",
+                            controlSize: .small,
+                            borderless: true
+                        ) {
                             NSPasteboard.general.clearContents()
                             NSPasteboard.general.setString(Bundle.main.bundlePath, forType: .string)
-                            copiedBundlePath = true
-                        } label: {
-                            Image(systemName: copiedBundlePath ? "checkmark" : "doc.on.doc")
                         }
-                        .buttonStyle(.borderless)
                         .help("複製執行路徑")
                     }
                 }

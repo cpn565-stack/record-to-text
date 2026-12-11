@@ -40,6 +40,14 @@ enum AppMotion {
         }
     }
 
+    /// Executes asynchronous disk/cache state writebacks with animations strictly disabled so
+    /// initial mounts, scroll remounts, and file-status updates never trigger value animations.
+    static func performWithoutAnimation(_ updates: () -> Void) {
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        withTransaction(transaction, updates)
+    }
+
     /// Returns the formal transition disposition used by `transition(_:reduceMotion:)`.
     static func transitionDisposition(reduceMotion: Bool) -> TransitionDisposition {
         reduceMotion ? .opacityOnly : .spatial

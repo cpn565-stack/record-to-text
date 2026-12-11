@@ -5,6 +5,7 @@ import SwiftUI
 struct SettingChipsBar: View {
     @ObservedObject var viewModel: AppViewModel
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isGlossaryPopoverPresented = false
     @State private var isTemporaryTermsPopoverPresented = false
     @State private var isRecordingContextPopoverPresented = false
@@ -15,15 +16,24 @@ struct SettingChipsBar: View {
     }
 
     var body: some View {
+        let showsRecordingContext = viewModel.settings.backendType != .localQwen
+
         FlowLayout(horizontalSpacing: AppSpacing.sm, verticalSpacing: AppSpacing.sm) {
             glossaryChip
             temporaryTermsChip
-            if viewModel.settings.backendType != .localQwen {
+            if showsRecordingContext {
                 recordingContextChip
+                    .transition(
+                        AppMotion.transition(
+                            .appBlurScale(radius: 4, scale: 0.95),
+                            reduceMotion: reduceMotion
+                        )
+                    )
             }
             outputLocationChip
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .animation(AppMotion.resolved(AppMotion.layout, reduceMotion: reduceMotion), value: showsRecordingContext)
     }
 
     // MARK: - 1. Glossary Chip
@@ -83,6 +93,11 @@ struct SettingChipsBar: View {
             Text("共用詞彙 \(viewModel.glossaryCollection.commonTerms.count) 個 · 目前合計 \(viewModel.promptTermCount) 個詞彙")
                 .font(AppTypography.numericCaption)
                 .foregroundStyle(.secondary)
+                .contentTransition(reduceMotion ? .identity : .numericText())
+                .animation(
+                    AppMotion.resolved(AppMotion.snappy, reduceMotion: reduceMotion),
+                    value: viewModel.promptTermCount
+                )
 
             Divider()
 
@@ -128,9 +143,12 @@ struct SettingChipsBar: View {
         ) {
             HStack(spacing: 5) {
                 Image(systemName: hasError ? "exclamationmark.triangle.fill" : "plus.bubble")
+                    .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
                 Text(chipText)
                     .monospacedDigit()
                     .lineLimit(1)
+                    .contentTransition(reduceMotion ? .identity : .numericText())
+                    .animation(AppMotion.resolved(AppMotion.snappy, reduceMotion: reduceMotion), value: count)
             }
         }
         .help(viewModel.promptErrorMessage ?? "設定本次批次補充的專有名詞（加入檔案時鎖定）")
@@ -153,6 +171,11 @@ struct SettingChipsBar: View {
                 Text("\(temporaryTermCount) 個詞彙")
                     .font(AppTypography.numericCaption)
                     .foregroundStyle(viewModel.promptErrorMessage == nil ? Color.secondary : AppColors.danger)
+                    .contentTransition(reduceMotion ? .identity : .numericText())
+                    .animation(
+                        AppMotion.resolved(AppMotion.snappy, reduceMotion: reduceMotion),
+                        value: temporaryTermCount
+                    )
                 if !viewModel.settings.lastTemporaryTerms.isEmpty {
                     Button("清空") {
                         viewModel.setTemporaryTerms("")
@@ -222,9 +245,12 @@ struct SettingChipsBar: View {
         ) {
             HStack(spacing: 5) {
                 Image(systemName: hasError ? "exclamationmark.triangle.fill" : "text.quote")
+                    .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
                 Text(labelText)
                     .monospacedDigit()
                     .lineLimit(1)
+                    .contentTransition(reduceMotion ? .identity : .numericText())
+                    .animation(AppMotion.resolved(AppMotion.snappy, reduceMotion: reduceMotion), value: count)
             }
         }
         .help(viewModel.recordingContextErrorMessage ?? "補充錄音主題或情境（最多 500 字，加入檔案時固定並隨音訊送至雲端）")
@@ -248,6 +274,11 @@ struct SettingChipsBar: View {
                     .font(AppTypography.numericCaption)
                     .foregroundStyle(
                         viewModel.recordingContextErrorMessage == nil ? Color.secondary : AppColors.danger
+                    )
+                    .contentTransition(reduceMotion ? .identity : .numericText())
+                    .animation(
+                        AppMotion.resolved(AppMotion.snappy, reduceMotion: reduceMotion),
+                        value: viewModel.recordingContextCount
                     )
                 if !viewModel.cloudRecordingContextDraft.isEmpty {
                     Button("清空") {

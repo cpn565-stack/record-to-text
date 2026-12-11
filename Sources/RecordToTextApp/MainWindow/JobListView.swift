@@ -201,17 +201,60 @@ struct JobListView: View {
                     }
 
                     if !olderSlice.isEmpty {
-                        DisclosureGroup(isExpanded: $isOlderHistoryExpanded) {
-                            LazyVStack(spacing: AppSpacing.sm) {
-                                ForEach(olderSlice) { item in
-                                    finishedRow(for: item, primaryCompletedID: primaryCompletedID)
+                        VStack(alignment: .leading, spacing: 0) {
+                            Button {
+                                AppMotion.perform(AppMotion.layout, reduceMotion: reduceMotion) {
+                                    isOlderHistoryExpanded.toggle()
+                                }
+                            } label: {
+                                HStack(spacing: AppSpacing.xs) {
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                        .rotationEffect(.degrees(isOlderHistoryExpanded ? 90 : 0))
+                                    Text("較早紀錄（\(olderSlice.count)）")
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                        .contentTransition(reduceMotion ? .identity : .numericText())
+                                        .animation(
+                                            AppMotion.resolved(AppMotion.snappy, reduceMotion: reduceMotion),
+                                            value: olderSlice.count
+                                        )
+                                }
+                                .padding(.vertical, 2)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .help(isOlderHistoryExpanded ? "收合較早的已結束紀錄" : "展開查看較早的已結束紀錄")
+                            .accessibilityLabel(
+                                isOlderHistoryExpanded
+                                    ? "收合較早紀錄，共 \(olderSlice.count) 筆"
+                                    : "展開較早紀錄，共 \(olderSlice.count) 筆"
+                            )
+                            .accessibilityValue(isOlderHistoryExpanded ? "已展開" : "已收合")
+
+                            VStack(alignment: .leading, spacing: 0) {
+                                if isOlderHistoryExpanded {
+                                    LazyVStack(spacing: AppSpacing.sm) {
+                                        ForEach(olderSlice) { item in
+                                            finishedRow(for: item, primaryCompletedID: primaryCompletedID)
+                                        }
+                                    }
+                                    .padding(.top, AppSpacing.sm)
+                                    .padding(.horizontal, 6)
+                                    .padding(.bottom, 6)
+                                    .transition(
+                                        AppMotion.transition(
+                                            .appBlurScale(radius: 4, scale: 0.99, yOffset: -6),
+                                            reduceMotion: reduceMotion
+                                        )
+                                    )
                                 }
                             }
-                            .padding(.top, AppSpacing.sm)
-                        } label: {
-                            Text("較早紀錄（\(olderSlice.count)）")
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .clipped()
+                            .padding(.horizontal, -6)
+                            .padding(.bottom, isOlderHistoryExpanded ? -6 : 0)
                         }
                         .padding(.top, AppSpacing.xs)
                     }
@@ -392,21 +435,15 @@ struct JobListView: View {
         }
 
         highlightClearTask?.cancel()
-        if reduceMotion {
+        AppMotion.perform(AppMotion.celebrate, reduceMotion: reduceMotion) {
             recentlyCompletedHighlightID = completedID
-        } else {
-            withAnimation(.easeOut(duration: 0.2)) {
-                recentlyCompletedHighlightID = completedID
-            }
         }
 
         highlightClearTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(1500))
+            try? await Task.sleep(for: .milliseconds(1400))
             guard !Task.isCancelled else { return }
-            if reduceMotion {
-                recentlyCompletedHighlightID = nil
-            } else {
-                withAnimation(.easeOut(duration: 0.45)) {
+            AppMotion.perform(AppMotion.highlightSettle, reduceMotion: reduceMotion) {
+                if recentlyCompletedHighlightID == completedID {
                     recentlyCompletedHighlightID = nil
                 }
             }

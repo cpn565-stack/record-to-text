@@ -4,6 +4,7 @@ import SwiftUI
 /// Grouped provider/model selector for the unified macOS toolbar.
 struct ToolbarModelMenu: View {
     @ObservedObject var viewModel: AppViewModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private static let aiStudioChoices: [QuickTranscriptionChoice] = [
         .aiStudioGemini4Neon,
@@ -68,6 +69,7 @@ struct ToolbarModelMenu: View {
             HStack(spacing: 6) {
                 Image(systemName: JobModelDisplayHelper.backendIcon(viewModel.settings.backendType))
                     .foregroundStyle(AppColors.accent)
+                    .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
                 Text(JobModelDisplayHelper.currentEngineSummary(viewModel.settings))
                     .lineLimit(1)
             }
@@ -136,6 +138,7 @@ struct ToolbarModelMenu: View {
 /// the user switch) the active Gemini thinking level before starting jobs.
 struct ToolbarThinkingMenu: View {
     @ObservedObject var viewModel: AppViewModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var supportedLevels: [GeminiThinkingLevel] {
         JobModelDisplayHelper.supportedThinkingLevels(viewModel.settings)
@@ -180,6 +183,7 @@ struct ToolbarThinkingMenu: View {
                     // slot, so keep exactly one meaningful leading symbol per level.
                     Image(systemName: Self.leadingSymbolName(for: activeLevel))
                         .foregroundStyle(isXHigh ? AppColors.warning : .secondary)
+                        .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
                     Text(badgeText)
                         .lineLimit(1)
                 }

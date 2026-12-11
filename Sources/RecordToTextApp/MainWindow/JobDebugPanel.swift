@@ -33,7 +33,6 @@ struct ExpandableDebugTextPanel: View {
     var developerBadges: [String] = []
 
     @Environment(\.colorSchemeContrast) private var contrast
-    @State private var copiedUUID = false
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -45,18 +44,15 @@ struct ExpandableDebugTextPanel: View {
                             .foregroundStyle(.secondary)
 
                         if let developerJobID {
-                            Button {
+                            AnimatedCopyButton(
+                                title: String(developerJobID.uuidString.prefix(8)),
+                                controlSize: .mini,
+                                borderless: true,
+                                labelFont: AppTypography.monoDetail
+                            ) {
                                 NSPasteboard.general.clearContents()
                                 NSPasteboard.general.setString(developerJobID.uuidString, forType: .string)
-                                copiedUUID = true
-                            } label: {
-                                HStack(spacing: 3) {
-                                    Image(systemName: copiedUUID ? "checkmark" : "doc.on.doc")
-                                    Text(copiedUUID ? "已複製 UUID" : String(developerJobID.uuidString.prefix(8)))
-                                        .font(AppTypography.monoDetail)
-                                }
                             }
-                            .buttonStyle(.borderless)
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                             .help("複製工作 UUID：\(developerJobID.uuidString)")

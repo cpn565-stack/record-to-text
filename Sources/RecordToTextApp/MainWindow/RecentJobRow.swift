@@ -109,6 +109,7 @@ struct RecentJobRow: View {
             Image(systemName: statusSymbol)
                 .font(.system(size: 17, weight: .semibold))
                 .foregroundStyle(statusColor)
+                .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
                 .frame(width: 22, height: 22)
 
             VStack(alignment: .leading, spacing: 4) {
@@ -275,6 +276,10 @@ struct RecentJobRow: View {
 
     @ViewBuilder
     private var diagnosticsSection: some View {
+        let panelTransition = AppMotion.transition(
+            .appBlurScale(radius: 4, scale: 0.985, yOffset: -4),
+            reduceMotion: reduceMotion
+        )
         if summary.cloudDiagnostics != nil {
             if summary.stage != .completed || isDiagnosticsExpanded {
                 VStack(alignment: .leading, spacing: 6) {
@@ -282,10 +287,12 @@ struct RecentJobRow: View {
                         toggleDiagnostics()
                     } label: {
                         HStack(spacing: AppSpacing.xs) {
-                            Image(systemName: isDiagnosticsExpanded ? "chevron.down" : "chevron.right")
+                            Image(systemName: "chevron.right")
                                 .font(.caption2.weight(.semibold))
+                                .rotationEffect(.degrees(isDiagnosticsExpanded ? 90 : 0))
                             Text(JobDebugClipboard.recentDiagnosticsToggleTitle(isExpanded: isDiagnosticsExpanded))
                         }
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .font(.caption)
@@ -303,19 +310,18 @@ struct RecentJobRow: View {
                             developerJobID: isDev ? summary.id : nil,
                             developerBadges: isDev ? JobDebugClipboard.developerBadges(for: summary) : []
                         )
+                        .transition(panelTransition)
                     }
                 }
+                .transition(panelTransition)
+                .clipped()
             }
         }
     }
 
     private func toggleDiagnostics() {
-        if reduceMotion {
+        AppMotion.perform(AppMotion.layout, reduceMotion: reduceMotion) {
             isDiagnosticsExpanded.toggle()
-        } else {
-            withAnimation(.easeInOut(duration: 0.15)) {
-                isDiagnosticsExpanded.toggle()
-            }
         }
     }
 
@@ -359,8 +365,9 @@ struct RecentJobRow: View {
                     }
                 }
                 .opacity(revealed ? 1 : 0)
+                .scaleEffect(revealed || reduceMotion ? 1.0 : 0.96, anchor: .trailing)
                 .allowsHitTesting(revealed)
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: revealed)
+                .animation(AppMotion.resolved(AppMotion.snappy, reduceMotion: reduceMotion), value: revealed)
             }
         } else if sourceIsAvailable {
             Button {
@@ -455,11 +462,13 @@ struct RecentJobRow: View {
             }.value
 
             guard !Task.isCancelled else { return }
-            fileStatus = computed.status
-            sourceIsAvailable = computed.sourceExists
-            outputIsAvailable = computed.outputExists
-            if snapshotSummary.stage == .completed {
-                onOutputAvailabilityResolved?(snapshotSummary.id, computed.outputExists)
+            AppMotion.performWithoutAnimation {
+                fileStatus = computed.status
+                sourceIsAvailable = computed.sourceExists
+                outputIsAvailable = computed.outputExists
+                if snapshotSummary.stage == .completed {
+                    onOutputAvailabilityResolved?(snapshotSummary.id, computed.outputExists)
+                }
             }
         }
     }

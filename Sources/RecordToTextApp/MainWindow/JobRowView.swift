@@ -23,6 +23,7 @@ struct JobRowView: View {
     @State private var isDeleteJobPresented = false
     @State private var isPromptPresented = false
     @State private var isHovered = false
+    @State private var completionBounceTrigger = 0
 
     // Cached disk/checkpoint checks — never query FileManager inside `body`.
     @State private var fileStatus: RecentJobFileStatus = .available
@@ -67,15 +68,32 @@ struct JobRowView: View {
                 borderWidth: isCompletionHighlighted ? 1.5 : 1
             )
             .overlay(alignment: .leading) {
-                if isRunningJob {
-                    Capsule()
-                        .fill(AppColors.accent)
-                        .frame(width: 3)
-                        .padding(.vertical, 10)
-                        .padding(.leading, 2)
-                        .allowsHitTesting(false)
+                ZStack(alignment: .leading) {
+                    if isRunningJob {
+                        Capsule()
+                            .fill(AppColors.accent)
+                            .frame(width: 3)
+                            .padding(.vertical, 10)
+                            .padding(.leading, 2)
+                            .transition(
+                                AppMotion.transition(
+                                    .scale(scale: 0.35, anchor: .leading).combined(with: .opacity),
+                                    reduceMotion: reduceMotion
+                                )
+                            )
+                    }
                 }
+                .frame(maxHeight: .infinity, alignment: .leading)
+                .allowsHitTesting(false)
             }
+            .animation(AppMotion.resolved(AppMotion.layout, reduceMotion: reduceMotion), value: isRunningJob)
+            .animation(
+                AppMotion.resolved(
+                    isCompletionHighlighted ? AppMotion.celebrate : AppMotion.highlightSettle,
+                    reduceMotion: reduceMotion
+                ),
+                value: isCompletionHighlighted
+            )
             .onHover { isHovered = $0 }
             .contextMenu {
                 contextMenuItems
@@ -152,17 +170,31 @@ struct JobRowView: View {
         }
         .onAppear(perform: refreshCachedState)
         .onDisappear { diskCheckTask?.cancel() }
-        .onChange(of: job.stage) { _, _ in refreshCachedState() }
+        .onChange(of: job.stage) { oldStage, newStage in
+            if oldStage != .completed,
+               newStage == .completed,
+               job.resolvedOutputCompleteness != .hasGaps,
+               !isOutputUnavailable,
+               !reduceMotion
+            {
+                completionBounceTrigger += 1
+            }
+            refreshCachedState()
+        }
         .onChange(of: job.outputPath) { _, _ in refreshCachedState() }
         .onChange(of: job.failure) { _, _ in refreshCachedState() }
         .task(id: job.failure) {
             guard job.snapshot.backendType != .localQwen else {
-                cloudResumeIsAvailable = false
+                AppMotion.performWithoutAnimation {
+                    cloudResumeIsAvailable = false
+                }
                 return
             }
             let available = await viewModel.cloudResumeAvailability(job)
             guard !Task.isCancelled else { return }
-            cloudResumeIsAvailable = available
+            AppMotion.performWithoutAnimation {
+                cloudResumeIsAvailable = available
+            }
         }
     }
 
@@ -200,6 +232,8 @@ struct JobRowView: View {
         let base = Image(systemName: statusSymbol)
             .font(.system(size: 17, weight: .semibold))
             .foregroundStyle(statusColor)
+            .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+            .symbolEffect(.bounce, value: completionBounceTrigger)
 
         if isRunningJob && statusSymbol == "waveform.circle.fill" {
             base.symbolEffect(.variableColor.iterative, isActive: !reduceMotion)
@@ -448,6 +482,10 @@ struct JobRowView: View {
 
     @ViewBuilder
     private var logAndDiagnosticsSection: some View {
+        let panelTransition = AppMotion.transition(
+            .appBlurScale(radius: 4, scale: 0.985, yOffset: -4),
+            reduceMotion: reduceMotion
+        )
         if hasLogsOrDiagnostics {
             if job.stage == .completed {
                 // Completed rows omit noisy summary text unless explicitly expanded via `⋯`.
@@ -456,22 +494,40 @@ struct JobRowView: View {
                         logHeaderControls
                         expandedDebugPanel
                     }
+                    .transition(panelTransition)
+                    .clipped()
                 }
             } else if job.stage != .queued || isLogExpanded {
                 VStack(alignment: .leading, spacing: 6) {
                     if isRunningJob, let status = JobDebugClipboard.statusSummary(from: job.logLines) {
-                        Text(status)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(3)
+                        ZStack(alignment: .leading) {
+                            Text(status)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(3)
+                                .id(status)
+                                .transition(
+                                    AppMotion.transition(
+                                        .appBlurScale(radius: 3, scale: 0.99),
+                                        reduceMotion: reduceMotion
+                                    )
+                                )
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .animation(
+                            AppMotion.resolved(AppMotion.snappy, reduceMotion: reduceMotion),
+                            value: status
+                        )
                     }
 
                     logHeaderControls
 
                     if isLogExpanded {
                         expandedDebugPanel
+                            .transition(panelTransition)
                     }
                 }
+                .clipped()
             }
         }
     }
@@ -481,8 +537,9 @@ struct JobRowView: View {
             toggleLogExpansion()
         } label: {
             HStack(spacing: AppSpacing.xs) {
-                Image(systemName: isLogExpanded ? "chevron.down" : "chevron.right")
+                Image(systemName: "chevron.right")
                     .font(.caption2.weight(.semibold))
+                    .rotationEffect(.degrees(isLogExpanded ? 90 : 0))
                 Text(
                     JobDebugClipboard.logToggleTitle(
                         isExpanded: isLogExpanded,
@@ -490,7 +547,13 @@ struct JobRowView: View {
                         hasDiagnostics: job.cloudDiagnostics != nil
                     )
                 )
+                .contentTransition(reduceMotion ? .identity : .numericText())
+                .animation(
+                    AppMotion.resolved(AppMotion.snappy, reduceMotion: reduceMotion),
+                    value: job.logLines.count
+                )
             }
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .font(.caption)
@@ -511,12 +574,8 @@ struct JobRowView: View {
     }
 
     private func toggleLogExpansion() {
-        if reduceMotion {
+        AppMotion.perform(AppMotion.layout, reduceMotion: reduceMotion) {
             isLogExpanded.toggle()
-        } else {
-            withAnimation(.easeInOut(duration: 0.15)) {
-                isLogExpanded.toggle()
-            }
         }
     }
 
@@ -597,8 +656,9 @@ struct JobRowView: View {
                     }
                 }
                 .opacity(revealed ? 1 : 0)
+                .scaleEffect(revealed || reduceMotion ? 1.0 : 0.96, anchor: .trailing)
                 .allowsHitTesting(revealed)
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: revealed)
+                .animation(AppMotion.resolved(AppMotion.snappy, reduceMotion: reduceMotion), value: revealed)
 
                 if job.hasPendingGapRecovery && job.snapshot.backendType != .localQwen {
                     let resendStatus = viewModel.cloudResendStatus(job.id)
@@ -1022,12 +1082,14 @@ struct JobRowView: View {
             }.value
 
             guard !Task.isCancelled else { return }
-            sourceIsAvailable = computed.sourceExists
-            outputIsAvailable = computed.outExists
-            fileStatus = computed.status
-            localQwenResumeIsAvailable = computed.localResume
-            if stage == .completed {
-                onOutputAvailabilityResolved?(jobID, computed.outExists)
+            AppMotion.performWithoutAnimation {
+                sourceIsAvailable = computed.sourceExists
+                outputIsAvailable = computed.outExists
+                fileStatus = computed.status
+                localQwenResumeIsAvailable = computed.localResume
+                if stage == .completed {
+                    onOutputAvailabilityResolved?(jobID, computed.outExists)
+                }
             }
         }
     }

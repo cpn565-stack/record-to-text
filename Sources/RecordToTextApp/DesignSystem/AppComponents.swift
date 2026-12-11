@@ -384,3 +384,81 @@ struct FlowLayout: Layout {
         return rows
     }
 }
+
+/// Reusable copy action button that morphs `icon + label` into a green confirmation
+/// state with blur-scale width adaptation and automatically resets after `resetDelay`.
+struct AnimatedCopyButton: View {
+    let title: String
+    var copiedTitle: String = "已複製"
+    var systemImage: String = "doc.on.doc"
+    var controlSize: ControlSize = .regular
+    var borderless: Bool = false
+    var labelFont: Font? = nil
+    var resetDelay: Duration = .milliseconds(1600)
+    let action: () -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isCopied = false
+    @State private var resetTask: Task<Void, Never>?
+
+    var body: some View {
+        Group {
+            if borderless {
+                baseButton
+                    .buttonStyle(.borderless)
+            } else {
+                baseButton
+                    .buttonStyle(.bordered)
+            }
+        }
+        .controlSize(controlSize)
+        .fixedSize()
+        .onDisappear {
+            resetTask?.cancel()
+            resetTask = nil
+        }
+    }
+
+    private var baseButton: some View {
+        Button {
+            triggerCopy()
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: isCopied ? "checkmark" : systemImage)
+                    .foregroundStyle(isCopied ? AnyShapeStyle(AppColors.success) : AnyShapeStyle(.primary))
+                    .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+
+                ZStack(alignment: .leading) {
+                    Text(isCopied ? copiedTitle : title)
+                        .font(labelFont)
+                        .foregroundStyle(isCopied ? AnyShapeStyle(AppColors.success) : AnyShapeStyle(.primary))
+                        .lineLimit(1)
+                        .id(isCopied)
+                        .transition(
+                            AppMotion.transition(
+                                .appBlurScale(radius: 3, scale: 0.97),
+                                reduceMotion: reduceMotion
+                            )
+                        )
+                }
+            }
+        }
+        .accessibilityLabel(isCopied ? copiedTitle : title)
+    }
+
+    private func triggerCopy() {
+        action()
+        resetTask?.cancel()
+        AppMotion.perform(AppMotion.snappy, reduceMotion: reduceMotion) {
+            isCopied = true
+        }
+        let delay = resetDelay
+        resetTask = Task { @MainActor in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled else { return }
+            AppMotion.perform(AppMotion.snappy, reduceMotion: reduceMotion) {
+                isCopied = false
+            }
+        }
+    }
+}
