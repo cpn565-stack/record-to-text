@@ -198,6 +198,8 @@ struct SettingChip<LabelContent: View>: View {
     @ViewBuilder let label: LabelContent
 
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered = false
 
     init(
         isActive: Bool = false,
@@ -215,6 +217,10 @@ struct SettingChip<LabelContent: View>: View {
         self.label = label()
     }
 
+    private var effectiveHover: Bool {
+        isHovered && !isLocked
+    }
+
     var body: some View {
         Button {
             guard !isLocked else { return }
@@ -225,14 +231,27 @@ struct SettingChip<LabelContent: View>: View {
                 .foregroundStyle(chipForeground)
                 .padding(.horizontal, AppSpacing.md)
                 .padding(.vertical, 6)
-                .background(chipBackground, in: Capsule())
+                .background {
+                    Capsule()
+                        .fill(chipBackground)
+                        .overlay {
+                            Capsule()
+                                .fill(Color.primary.opacity(effectiveHover && !isActive && !isError ? 0.035 : 0))
+                        }
+                }
                 .overlay {
                     Capsule()
                         .stroke(chipBorder, lineWidth: 1)
                 }
         }
-        .buttonStyle(.plain)
+        .buttonStyle(TactileSurfaceButtonStyle(pressedScale: 0.97, isLocked: isLocked))
         .opacity(isLocked ? 0.68 : 1)
+        .onHover { hovering in
+            isHovered = hovering
+        }
+        .animation(AppMotion.resolved(AppMotion.snappy, reduceMotion: reduceMotion), value: isHovered)
+        .animation(AppMotion.resolved(AppMotion.snappy, reduceMotion: reduceMotion), value: isActive)
+        .animation(AppMotion.resolved(AppMotion.snappy, reduceMotion: reduceMotion), value: isError)
     }
 
     private var chipForeground: Color {
@@ -247,10 +266,10 @@ struct SettingChip<LabelContent: View>: View {
 
     private var chipBackground: Color {
         if isError {
-            return AppColors.danger.opacity(AppColors.statusTintOpacity)
+            return AppColors.danger.opacity(effectiveHover ? 0.14 : AppColors.statusTintOpacity)
         }
         if isActive {
-            return AppColors.accent.opacity(0.06)
+            return AppColors.accent.opacity(effectiveHover ? 0.10 : 0.06)
         }
         return AppColors.cardBackground
     }
@@ -260,7 +279,10 @@ struct SettingChip<LabelContent: View>: View {
             return AppColors.danger
         }
         if isActive {
-            return AppColors.accent.opacity(0.28)
+            return AppColors.accent.opacity(effectiveHover ? 0.42 : 0.28)
+        }
+        if effectiveHover {
+            return Color(nsColor: .separatorColor).opacity(contrast == .increased ? 0.95 : 0.75)
         }
         return AppColors.hairlineBorder(colorSchemeContrast: contrast)
     }
