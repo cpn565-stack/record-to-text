@@ -9,6 +9,8 @@ Uses only Python's standard library. See docs/performance-measurement.md.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+import difflib
 import hashlib
 import json
 import math
@@ -16,19 +18,115 @@ import os
 from pathlib import Path
 import platform
 import signal
+import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 
 
 HARNESS = Path("Tests/RecordToTextCoreTests/WorkspacePerformanceTests.swift")
+HARNESS_VERSION = "workspace-presentation-v2"
+SOURCE_FIXTURE = "initially-expanded-v2"
+UI_SOURCE = Path("Sources/RecordToTextApp/MainWindow/JobListView.swift")
+UI_NEEDLE = "    @State private var isOlderHistoryExpanded = false\n"
+UI_REPLACEMENT = "    @State private var isOlderHistoryExpanded = true\n"
+PACKAGE_NEEDLE = ('        .testTarget(\n'
+                  '            name: "RecordToTextCoreTests",\n'
+                  '            dependencies: ["RecordToTextCore", "RecordToTextApp"],\n'
+                  '            path: "Tests/RecordToTextCoreTests",\n')
+PACKAGE_REPLACEMENT = PACKAGE_NEEDLE + '            sources: ["WorkspacePerformanceTests.swift"],\n'
 FILTER = "WorkspacePerformanceTests/testMeasureWorkspacePresentation"
 DEFAULT_BASELINE = "cc51ca8c53bfe756958e3938581600cc2459730f"
 COUNTS = (100, 500)
 ROUNDS = 5
 MAX_CV = 0.20
 MAX_RELATIVE_RANGE = 0.50
+
+
+def sha256(payload: bytes) -> str:
+    return hashlib.sha256(payload).hexdigest()
+
+
+def clean_revision(worktree: Path) -> str:
+    if Path(capture(["git", "rev-parse", "--show-toplevel"], worktree)).resolve() != worktree:
+        raise ValueError(f"Expected a repository/worktree root: {worktree}")
+    if capture(["git", "status", "--porcelain", "--untracked-files=all"], worktree):
+        raise ValueError(f"Input worktree must be clean; commit or isolate pending changes first: {worktree}")
+    return capture(["git", "rev-parse", "HEAD"], worktree)
+
+
+@contextmanager
+def isolated_worktrees(inputs: dict[str, Path], revisions: dict[str, str], state: dict[str, object]):
+    """Never instrument the caller's checkout; remove only worktrees we create."""
+    temporary_root = Path(tempfile.mkdtemp(prefix="record-to-text-performance-"))
+    created: dict[str, Path] = {}
+    try:
+        for label, source in inputs.items():
+            destination = temporary_root / label
+            capture(["git", "worktree", "add", "--detach", str(destination), revisions[label]], source)
+            created[label] = destination
+        yield created
+    finally:
+        errors = []
+        for label, path in reversed(list(created.items())):
+            try:
+                capture(["git", "worktree", "remove", "--force", str(path)], inputs[label])
+            except (OSError, subprocess.CalledProcessError) as error:
+                errors.append(f"Could not remove owned temporary {label} worktree: {error}")
+        state["cleanup_complete"] = not errors
+        state["cleanup_errors"] = errors
+        if not errors:
+            shutil.rmtree(temporary_root)
+        if errors:
+            raise RuntimeError("; ".join(errors))
+
+
+def prepare_instrumentation(worktree: Path, revision: str) -> list[dict[str, object]]:
+    """Prepare exact edits without mutating; both revisions validate first."""
+    plans = []
+    for relative, needle, replacement, recipe in (
+        (UI_SOURCE, UI_NEEDLE, UI_REPLACEMENT, "seed-existing-older-history-state-true"),
+        (Path("Package.swift"), PACKAGE_NEEDLE, PACKAGE_REPLACEMENT, "restrict-existing-test-target-to-identical-harness"),
+    ):
+        original = (worktree / relative).read_bytes()
+        text = original.decode("utf-8")
+        if text.count(needle) != 1:
+            raise ValueError(f"Expected exactly one instrumentation needle in {relative} at {revision}")
+        if relative == Path("Package.swift") and text.count(".testTarget(") != 1:
+            raise ValueError("Expected exactly one existing test target; refusing ambiguous instrumentation")
+        patched = text.replace(needle, replacement, 1).encode("utf-8")
+        diff = "".join(difflib.unified_diff(text.splitlines(keepends=True),
+                       patched.decode("utf-8").splitlines(keepends=True),
+                       fromfile=f"a/{relative}", tofile=f"b/{relative}"))
+        plans.append({"path": str(relative), "source_commit": revision, "recipe": recipe,
+                      "original_sha256": sha256(original), "patched_sha256": sha256(patched),
+                      "diff_sha256": sha256(diff.encode("utf-8")), "original": original,
+                      "patched": patched, "diff": diff})
+    return plans
+
+
+def apply_instrumentation(worktree: Path, label: str, plans: list[dict[str, object]],
+                          payload: bytes, output: Path) -> list[dict[str, object]]:
+    target = worktree / HARNESS
+    if target.exists() and target.read_bytes() != payload:
+        raise ValueError(f"{label} commit contains a different measurement harness")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(payload)
+    audit = []
+    for plan in plans:
+        path = worktree / plan["path"]
+        if path.read_bytes() != plan["original"]:
+            raise ValueError(f"Measurement source changed after validation: {path}")
+        path.write_bytes(plan["patched"])
+        diff_path = Path("instrumentation") / f"{label}-{path.name}.diff"
+        (output / diff_path).parent.mkdir(parents=True, exist_ok=True)
+        (output / diff_path).write_text(plan["diff"], encoding="utf-8")
+        record = {key: value for key, value in plan.items() if key not in ("original", "patched", "diff")}
+        record["diff"] = str(diff_path)
+        audit.append(record)
+    return audit
 
 
 def save_json(path: Path, value: object) -> None:
@@ -94,21 +192,42 @@ def finite_numbers(value: object, expected: int | None = None) -> list[float]:
     return [float(item) for item in value]
 
 
-def read_run(directory: Path, entry: dict[str, object]) -> tuple[dict[str, object] | None, str | None]:
+def read_run(directory: Path, entry: dict[str, object], version: str) -> tuple[dict[str, object] | None, str | None]:
     if entry.get("exit_code") != 0:
         return None, f"test process exit code {entry.get('exit_code')}"
     try:
         data = json.loads((directory / str(entry["result"])).read_text(encoding="utf-8"))
-        if data["schema_version"] != 1 or data["harness_version"] != "workspace-presentation-v1":
-            raise ValueError("Unsupported harness schema")
+        expected_schema = 2 if version == HARNESS_VERSION else 1
+        if data["schema_version"] != expected_schema or data["harness_version"] != version:
+            raise ValueError("Mixed or unsupported harness schema/version; v1 and v2 are not comparable")
         for key in ("variant", "history_count", "round"):
             if data[key] != entry[key]:
                 raise ValueError(f"Result identity mismatch: {key}")
+        for section in ("metrics", "configuration", "environment", "quality"):
+            if not isinstance(data.get(section), dict):
+                raise ValueError(f"Missing result object: {section}")
+        for key in ("os_version", "architecture", "hardware_model", "physical_memory_bytes"):
+            if key not in data["environment"]:
+                raise ValueError(f"Missing host metadata: {key}")
+        for key in ("startup_inventory_settled", "visible_window", "mount_readiness_verified", "history_expanded", "native_scroll_found"):
+            if type(data["quality"].get(key)) is not bool:
+                raise ValueError(f"Missing Boolean quality field: {key}")
         metrics = data["metrics"]
+        progress_count = 10 if version == HARNESS_VERSION else 50
         for key in ("active_progress_publish_ms", "active_progress_layout_ms", "active_update_to_layout_wall_proxy_ms"):
-            finite_numbers(metrics[key], 50)
+            finite_numbers(metrics[key], progress_count)
+        if data["configuration"]["progress_updates"] != progress_count:
+            raise ValueError("Progress sample configuration mismatch")
+        if data["configuration"].get("requested_scroll_samples") != 30:
+            raise ValueError("Scroll sample configuration mismatch")
         finite_numbers(metrics["scroll_layout_ms"])
-        for key in ("mount_first_render_proxy_ms", "peak_rss_process_bytes", "max_instrumented_sync_section_ms"):
+        extent_keys = ["scroll_range_points", "scroll_position_changes"]
+        if version == HARNESS_VERSION:
+            extent_keys += ["initial_scroll_range_points", "scroll_observed_span_points"]
+        for key in extent_keys:
+            finite_numbers([data["quality"][key]], 1)
+        mount_key = "initially_expanded_render_proxy_ms" if version == HARNESS_VERSION else "mount_first_render_proxy_ms"
+        for key in (mount_key, "peak_rss_process_bytes", "max_instrumented_sync_section_ms"):
             if not isinstance(metrics[key], (int, float)) or not math.isfinite(metrics[key]) or metrics[key] <= 0:
                 raise ValueError(f"Invalid scalar metric: {key}")
         return data, None
@@ -126,6 +245,8 @@ def metric_values(runs: list[dict[str, object]], key: str) -> list[float]:
             value = max(metrics["active_progress_layout_ms"])
         elif key == "active_progress_publish_max_ms":
             value = max(metrics["active_progress_publish_ms"])
+        elif key == "active_update_to_layout_wall_proxy_median_ms":
+            value = statistics.median(metrics["active_update_to_layout_wall_proxy_ms"])
         elif key == "scroll_layout_median_ms":
             if not metrics["scroll_layout_ms"]:
                 continue
@@ -138,11 +259,15 @@ def metric_values(runs: list[dict[str, object]], key: str) -> list[float]:
 
 def summarize(directory: Path) -> dict[str, object]:
     manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+    version = manifest.get("harness_version", "workspace-presentation-v1")
+    if version not in ("workspace-presentation-v1", HARNESS_VERSION):
+        raise ValueError("Unsupported manifest harness version")
+    is_v2 = version == HARNESS_VERSION
     grouped: dict[tuple[str, int], list[dict[str, object]]] = {}
     failures = []
     all_runs = []
     for entry in manifest.get("runs", []):
-        data, error = read_run(directory, entry)
+        data, error = read_run(directory, entry, version)
         if error:
             failures.append({"variant": entry["variant"], "history_count": entry["history_count"],
                              "round": entry["round"], "reason": error, "log": entry["log"]})
@@ -160,6 +285,8 @@ def summarize(directory: Path) -> dict[str, object]:
     global_reasons = []
     if not host_verified:
         global_reasons.append("missing or mismatched Apple Silicon host metadata")
+    if any("Mixed or unsupported harness" in failure["reason"] for failure in failures):
+        global_reasons.append("mixed harness versions are not comparable")
     reduce_motion_values = [run.get("configuration", {}).get("reduce_motion") for run in all_runs]
     if (not reduce_motion_values
             or any(type(value) is not bool for value in reduce_motion_values)
@@ -170,10 +297,47 @@ def summarize(directory: Path) -> dict[str, object]:
         global_reasons.append("release build commands were not verified by this runner")
     if manifest.get("build_failures"):
         global_reasons.append("a worktree failed to build")
+    if is_v2:
+        audit = manifest.get("instrumentation", {})
+        audit_verified = manifest.get("source_fixture") == SOURCE_FIXTURE and all_runs
+        expected_hashes = {}
+        for label in ("baseline", "candidate"):
+            records = audit.get(label, [])
+            expected_hashes[label] = {record.get("path"): record.get("patched_sha256") for record in records}
+            if len(records) != 2 or set(expected_hashes[label]) != {str(UI_SOURCE), "Package.swift"}:
+                audit_verified = False
+            for record in records:
+                try:
+                    if (record.get("source_commit") != manifest[f"{label}_revision"]
+                            or any(not isinstance(record.get(key), str) or len(record[key]) != 64
+                                   or any(char not in "0123456789abcdef" for char in record[key])
+                                   for key in ("original_sha256", "patched_sha256", "diff_sha256"))
+                            or sha256((directory / record["diff"]).read_bytes()) != record["diff_sha256"]):
+                        audit_verified = False
+                except (KeyError, OSError, TypeError):
+                    audit_verified = False
+        for run in all_runs:
+            config = run["configuration"]
+            hashes = expected_hashes.get(run["variant"], {})
+            if (config.get("source_fixture") != SOURCE_FIXTURE
+                    or config.get("ui_patch_sha256") != hashes.get(str(UI_SOURCE))
+                    or config.get("package_patch_sha256") != hashes.get("Package.swift")):
+                audit_verified = False
+        if not audit_verified:
+            global_reasons.append("initially-expanded source fixture or test-target audit was not verified")
+        window_keys = ("window_key_at_mount", "application_active_at_mount", "window_key_at_end", "application_active_at_end")
+        if (any(type(run["quality"].get(key)) is not bool for run in all_runs for key in window_keys)
+                or len({tuple(run["quality"].get(key) for key in window_keys) for run in all_runs}) != 1
+                or any(run["quality"].get("window_key_at_mount") != run["quality"].get("window_key_at_end")
+                       or run["quality"].get("application_active_at_mount") != run["quality"].get("application_active_at_end")
+                       for run in all_runs)):
+            global_reasons.append("missing, mismatched or changed native key-window/application-active state")
 
     cases = []
     metric_names = (
-        "mount_first_render_proxy_ms", "active_progress_layout_median_ms", "active_progress_layout_max_ms",
+        "initially_expanded_render_proxy_ms" if is_v2 else "mount_first_render_proxy_ms",
+        "active_progress_layout_median_ms", "active_progress_layout_max_ms",
+        "active_update_to_layout_wall_proxy_median_ms",
         "active_progress_publish_max_ms", "scroll_layout_median_ms", "peak_rss_process_bytes",
     )
     for count in COUNTS:
@@ -190,6 +354,17 @@ def summarize(directory: Path) -> dict[str, object]:
         if any(run["environment"].get("thermal_state", 0) >= 2 for run in baseline + candidate):
             quality_reasons.append("serious or critical thermal state observed")
         expanded = all(run["quality"]["history_expanded"] for run in baseline + candidate)
+        if is_v2:
+            expanded = bool(baseline and candidate) and expanded and all(
+                run["configuration"].get("minimum_scroll_range_points") == count * 20
+                and run["quality"].get("initial_scroll_range_points", 0) >= count * 20
+                and run["quality"].get("scroll_range_points", 0) >= count * 20
+                and run["quality"].get("scroll_observed_span_points", 0) >= count * 10
+                and run["quality"].get("scroll_position_changes", 0) >= 20
+                for run in baseline + candidate
+            )
+            if not expanded:
+                quality_reasons.append("initially-expanded native extent and position changes were not verified in every round")
         scroll_verified = bool(baseline and candidate) and expanded and all(
             run["quality"]["native_scroll_found"] and run["quality"]["scroll_range_points"] > 0
             and run["quality"]["scroll_position_changes"] > 0 and len(run["metrics"]["scroll_layout_ms"]) == 30
@@ -233,7 +408,10 @@ def summarize(directory: Path) -> dict[str, object]:
                                                      "assessment": stall_assessment}})
 
     summary = {
-        "schema_version": 1, "overall_status": "partial_evidence_not_full_UXR18_acceptance",
+        "schema_version": 2 if is_v2 else 1, "harness_version": version,
+        "scene": "initially-expanded workspace" if is_v2 else "legacy v1 workspace; expansion attempted via AX",
+        "progress_updates_per_process": 10 if is_v2 else 50,
+        "overall_status": "partial_evidence_not_full_UXR18_acceptance",
         "manifest": "manifest.json", "cases": cases, "failed_runs": failures,
         "distribution_policy": {"rounds_per_variant_and_count": ROUNDS, "unstable_if_population_cv_above": MAX_CV,
                                 "or_range_over_median_above": MAX_RELATIVE_RANGE,
@@ -244,6 +422,9 @@ def summarize(directory: Path) -> dict[str, object]:
                         "Do not compare runs collected on different runners as same-machine evidence.",
                         "OS/file caches are not flushed; order alternates between variants.",
                         "Process RSS includes the XCTest process and synthetic fixture objects.",
+                        "Publication-to-layout wall proxy includes Task.yield scheduling and deferred work, not continuous main-thread blocking.",
+                        "A visible background window does not establish foreground interaction or contrast behavior.",
+                        "Do not compare v1 and v2, or candidate measurements on different runners, as paired before/after evidence.",
                         "10% assessments apply only to named proxies; they do not pass the complete specification."],
     }
     save_json(directory / "summary.json", summary)
@@ -254,8 +435,11 @@ def summarize(directory: Path) -> dict[str, object]:
 def write_markdown(path: Path, summary: dict[str, object]) -> None:
     lines = ["# Native workspace presentation measurements", "",
              "Status: **partial evidence; full UXR-18 acceptance is not determined**.", "",
+             f"Harness: `{summary['harness_version']}`. Scene: **{summary['scene']}**.", "",
              "Values are medians across five independent test processes per revision and fixture size. "
-             "Each raw JSON retains all 50 progress and 30 scroll samples. A 10% result applies only to the named proxy.", ""]
+             f"Each raw JSON retains all {summary['progress_updates_per_process']} progress and 30 scroll samples. "
+             "A 10% result applies only to the named proxy. The wall proxy includes Task.yield scheduling; "
+             "synchronous layout alone excludes deferred work.", ""]
     for case in summary["cases"]:
         lines += [f"## {case['history_count']} completed history rows + one synthetic active job", "",
                   "| Metric | Baseline median | Candidate median | Change | Assessment |",
@@ -282,76 +466,95 @@ def write_markdown(path: Path, summary: dict[str, object]) -> None:
 def run_comparison(args: argparse.Namespace) -> int:
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         raise ValueError("Run measurements on one Apple Silicon macOS host; --summarize works elsewhere")
-    baseline, candidate = args.baseline.resolve(), args.candidate.resolve()
-    if baseline == candidate:
-        raise ValueError("Use separate baseline and candidate worktrees")
+    inputs = {"baseline": args.baseline.resolve(), "candidate": args.candidate.resolve()}
+    if inputs["baseline"] == inputs["candidate"]:
+        raise ValueError("Use separate baseline and candidate input worktrees")
     output = args.output.resolve()
     if (output / "manifest.json").exists():
         raise ValueError("Output already contains a run; choose a new directory to preserve evidence")
-    expected = capture(["git", "rev-parse", args.baseline_revision], baseline)
-    baseline_revision = capture(["git", "rev-parse", "HEAD"], baseline)
-    if baseline_revision != expected:
+    revisions = {label: clean_revision(path) for label, path in inputs.items()}
+    expected = capture(["git", "rev-parse", args.baseline_revision], inputs["baseline"])
+    if revisions["baseline"] != expected:
         raise ValueError("Baseline worktree HEAD differs from --baseline-revision")
-    baseline_status = capture(["git", "status", "--porcelain", "--untracked-files=all"], baseline)
-    if any(line[3:] != str(HARNESS) for line in baseline_status.splitlines()):
-        raise ValueError("Baseline worktree has changes beyond the identical measurement harness")
-    payload = (candidate / HARNESS).read_bytes()
-    target = baseline / HARNESS
-    if target.exists() and target.read_bytes() != payload:
-        raise ValueError("Baseline already has a different harness; resolve it explicitly before running")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(payload)
+    # Read the committed harness, never an uncommitted caller-side source file.
+    payload = subprocess.check_output(["git", "show", f"{revisions['candidate']}:{HARNESS}"], cwd=inputs["candidate"])
+    if HARNESS_VERSION.encode("utf-8") not in payload:
+        raise ValueError("Candidate commit does not contain the v2 harness")
     env = {key: value for key, value in os.environ.items() if not key.startswith("RECORD_TO_TEXT_PERF")}
     command = [args.swift, "test", "-c", "release", "-Xswiftc", "-DDEBUG", "--filter", FILTER]
+    created_at = time.time()
+    isolation = {"strategy": "temporary detached measurement worktrees; input worktrees are read-only",
+                 "cleanup_complete": False, "cleanup_errors": []}
     manifest = {
-        "schema_version": 1, "created_at_epoch": time.time(), "fixture_epoch": time.time(),
-        "baseline_revision": baseline_revision, "candidate_revision": capture(["git", "rev-parse", "HEAD"], candidate),
-        "harness_sha256": hashlib.sha256(payload).hexdigest(), "swift_version": capture([args.swift, "--version"]),
+        "schema_version": 2, "harness_version": HARNESS_VERSION, "source_fixture": SOURCE_FIXTURE,
+        "created_at_epoch": created_at, "fixture_epoch": created_at,
+        "baseline_revision": revisions["baseline"], "candidate_revision": revisions["candidate"],
+        "harness_sha256": sha256(payload), "swift_version": capture([args.swift, "--version"]),
         "host": {"system": platform.system(), "release": platform.release(), "machine": platform.machine(),
                  "node": platform.node()},
-        "build_command": command, "builds_verified": False, "build_failures": [],
+        "progress_updates_per_process": 10, "scroll_samples_per_process": 30,
+        "build_command": command, "builds_verified": False, "build_failures": [], "build_runs": [],
         "run_command": command + ["--skip-build"], "runs": [],
         "execution_order": "For each size, five rounds; odd rounds baseline/candidate, even rounds candidate/baseline.",
-        "worktree_status": {label: capture(["git", "status", "--short"], path)
-                            for label, path in (("baseline", baseline), ("candidate", candidate))},
+        "worktree_status": {label: "clean" for label in inputs},
+        "measurement_worktrees": isolation, "instrumentation": {},
     }
     save_json(output / "manifest.json", manifest)
-    if not args.skip_build:
-        for label, path in (("baseline", baseline), ("candidate", candidate)):
-            print(f"Building {label}: Release + existing DEBUG test seam", flush=True)
-            code, elapsed = run_logged(command, path, env, output / "logs" / f"build-{label}.log", args.build_timeout)
-            if code:
-                manifest["build_failures"].append({"variant": label, "exit_code": code, "elapsed_seconds": elapsed})
+    try:
+        with isolated_worktrees(inputs, revisions, isolation) as worktrees:
+            plans = {label: prepare_instrumentation(path, revisions[label]) for label, path in worktrees.items()}
+            for label, path in worktrees.items():
+                manifest["instrumentation"][label] = apply_instrumentation(path, label, plans[label], payload, output)
             save_json(output / "manifest.json", manifest)
-        if manifest["build_failures"]:
-            summarize(output)
-            return 2
-        manifest["builds_verified"] = True
-    save_json(output / "manifest.json", manifest)
-
-    worktrees = {"baseline": baseline, "candidate": candidate}
-    for count in COUNTS:
-        for round_number in range(1, ROUNDS + 1):
-            order = ("baseline", "candidate") if round_number % 2 else ("candidate", "baseline")
-            for label in order:
-                name = f"{label}-{count}-round-{round_number}"
-                relative_result = Path("raw") / f"{name}.json"
-                relative_log = Path("logs") / f"{name}.log"
-                measurement_env = dict(env, RECORD_TO_TEXT_PERF="1", RECORD_TO_TEXT_PERF_VARIANT=label,
-                    RECORD_TO_TEXT_PERF_HISTORY_COUNT=str(count), RECORD_TO_TEXT_PERF_ROUND=str(round_number),
-                    RECORD_TO_TEXT_PERF_FIXTURE_EPOCH=str(manifest["fixture_epoch"]),
-                    RECORD_TO_TEXT_PERF_RESULT=str(output / relative_result))
-                print(f"Measuring {name} in a new test process", flush=True)
-                code, elapsed = run_logged(command + ["--skip-build"], worktrees[label], measurement_env,
-                                           output / relative_log, args.run_timeout)
-                manifest["runs"].append({"variant": label, "history_count": count, "round": round_number,
-                    "result": str(relative_result), "log": str(relative_log), "exit_code": code,
-                    "swift_test_process_wall_seconds": elapsed})
+            for label, path in worktrees.items():
+                print(f"Building {label}: Release + DEBUG seam, isolated harness target, initially-expanded source fixture", flush=True)
+                code, elapsed = run_logged(command, path, env, output / "logs" / f"build-{label}.log", args.build_timeout)
+                build = {"variant": label, "exit_code": code, "elapsed_seconds": elapsed}
+                manifest["build_runs"].append(build)
+                if code:
+                    manifest["build_failures"].append(build)
                 save_json(output / "manifest.json", manifest)
+            manifest["builds_verified"] = not manifest["build_failures"]
+            save_json(output / "manifest.json", manifest)
+            if manifest["builds_verified"]:
+                for count in COUNTS:
+                    for round_number in range(1, ROUNDS + 1):
+                        order = ("baseline", "candidate") if round_number % 2 else ("candidate", "baseline")
+                        for label in order:
+                            hashes = {record["path"]: record["patched_sha256"] for record in manifest["instrumentation"][label]}
+                            for relative, expected_hash in hashes.items():
+                                if sha256((worktrees[label] / relative).read_bytes()) != expected_hash:
+                                    raise ValueError(f"Instrumented source changed before measurement: {label}/{relative}")
+                            if sha256((worktrees[label] / HARNESS).read_bytes()) != manifest["harness_sha256"]:
+                                raise ValueError("Identical measurement harness changed after build")
+                            name = f"{label}-{count}-round-{round_number}"
+                            relative_result = Path("raw") / f"{name}.json"
+                            relative_log = Path("logs") / f"{name}.log"
+                            measurement_env = dict(env, RECORD_TO_TEXT_PERF="1", RECORD_TO_TEXT_PERF_VARIANT=label,
+                                RECORD_TO_TEXT_PERF_HISTORY_COUNT=str(count), RECORD_TO_TEXT_PERF_ROUND=str(round_number),
+                                RECORD_TO_TEXT_PERF_FIXTURE_EPOCH=str(manifest["fixture_epoch"]),
+                                RECORD_TO_TEXT_PERF_SOURCE_FIXTURE=SOURCE_FIXTURE,
+                                RECORD_TO_TEXT_PERF_UI_PATCH_SHA256=hashes[str(UI_SOURCE)],
+                                RECORD_TO_TEXT_PERF_PACKAGE_PATCH_SHA256=hashes["Package.swift"],
+                                RECORD_TO_TEXT_PERF_RESULT=str(output / relative_result))
+                            print(f"Measuring {name} in a new test process", flush=True)
+                            code, elapsed = run_logged(command + ["--skip-build"], worktrees[label], measurement_env,
+                                                       output / relative_log, args.run_timeout)
+                            manifest["runs"].append({"variant": label, "history_count": count, "round": round_number,
+                                "result": str(relative_result), "log": str(relative_log), "exit_code": code,
+                                "swift_test_process_wall_seconds": elapsed})
+                            save_json(output / "manifest.json", manifest)
+    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
+        manifest["runner_error"] = str(error)
+        raise
+    finally:
+        # The context manager removes only the temporary worktrees it created.
+        # No source edits, builds or cleanup writes target the caller's checkout.
+        save_json(output / "manifest.json", manifest)
     summary = summarize(output)
     print(f"Evidence: {output / 'summary.md'}", flush=True)
-    print("These presentation proxies do not determine full UXR-18 acceptance.", flush=True)
-    return 2 if summary["failed_runs"] else 0
+    print("Initially-expanded presentation proxies do not determine full UXR-18 acceptance.", flush=True)
+    return 2 if manifest["build_failures"] or summary["failed_runs"] else 0
 
 
 def main() -> int:
@@ -362,7 +565,6 @@ def main() -> int:
     parser.add_argument("--output", type=Path)
     parser.add_argument("--summarize", type=Path, metavar="RESULT_DIRECTORY", help="Recompute JSON/Markdown summary without running Swift")
     parser.add_argument("--swift", default="swift")
-    parser.add_argument("--skip-build", action="store_true", help="Use prebuilt test bundles; reports build provenance as unverified")
     parser.add_argument("--build-timeout", type=int, default=1800)
     parser.add_argument("--run-timeout", type=int, default=180)
     args = parser.parse_args()
@@ -373,7 +575,7 @@ def main() -> int:
         if not args.baseline or not args.output:
             parser.error("--baseline and --output are required for measurement")
         return run_comparison(args)
-    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
         print(f"Performance harness: {error}", file=sys.stderr)
         return 2
 

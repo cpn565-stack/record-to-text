@@ -15,8 +15,8 @@ private final class PerformanceMountProbe {
     var didAppear = false
 }
 
-/// Copy this identical file into both revisions. Deliberately uses only APIs
-/// present at cc51ca8; never calls an engine, a real credential store or sleep.
+/// The v2 runner copies this file into isolated measurement worktrees and seeds
+/// the common older-history State to true there. Product defaults stay intact.
 @MainActor
 final class WorkspacePerformanceTests: XCTestCase {
     func testMeasureWorkspacePresentation() async throws {
@@ -33,9 +33,16 @@ final class WorkspacePerformanceTests: XCTestCase {
             return
         }
         let resultPath = try XCTUnwrap(environment["RECORD_TO_TEXT_PERF_RESULT"])
+        let sourceFixture = try XCTUnwrap(environment["RECORD_TO_TEXT_PERF_SOURCE_FIXTURE"])
+        guard sourceFixture == "initially-expanded-v2" else {
+            XCTFail("Use the audited v2 runner's initially-expanded source fixture")
+            return
+        }
+        let uiPatchHash = try XCTUnwrap(environment["RECORD_TO_TEXT_PERF_UI_PATCH_SHA256"])
+        let packagePatchHash = try XCTUnwrap(environment["RECORD_TO_TEXT_PERF_PACKAGE_PATCH_SHA256"])
         let epoch = try XCTUnwrap(environment["RECORD_TO_TEXT_PERF_FIXTURE_EPOCH"].flatMap(Double.init))
         let anchor = Date(timeIntervalSince1970: epoch)
-        XCTAssertTrue(Thread.isMainThread)
+        XCTAssertEqual(pthread_main_np(), 1)
         _ = NSApplication.shared
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
 
@@ -96,6 +103,9 @@ final class WorkspacePerformanceTests: XCTestCase {
         XCTAssertFalse(model.manualDrainRequested)
 
         let peakBeforeMount = peakRSSBytes()
+        // A conservative 20 pt per completed row separates a real expanded
+        // document from the observed v1 collapsed range of only 0–25 pt.
+        let minimumScrollRange = Double(historyCount) * 20
         let mountStart = clock()
         let size = NSSize(width: 900, height: 780)
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
@@ -116,7 +126,7 @@ final class WorkspacePerformanceTests: XCTestCase {
         let constructMS = milliseconds(since: mountStart)
         defer { window.orderOut(nil); window.contentView = nil; window.close() }
         var mountLayoutMS: [Double] = []
-        let mountDeadline = ProcessInfo.processInfo.systemUptime + 3
+        let mountDeadline = ProcessInfo.processInfo.systemUptime + 10
         var mountReady = false
         repeat {
             // Give AppKit/SwiftUI a real scheduler turn. The wall-clock proxy
@@ -128,7 +138,7 @@ final class WorkspacePerformanceTests: XCTestCase {
             window.displayIfNeeded()
             mountLayoutMS.append(milliseconds(since: layoutStart))
             mountReady = window.isVisible && mountProbe.didAppear
-                && (largestScrollView(in: hosting)?.documentView?.bounds.height ?? 0) > 0
+                && nativeScrollRange(largestScrollView(in: hosting)) >= minimumScrollRange
             if mountReady { break }
         } while ProcessInfo.processInfo.systemUptime < mountDeadline
         let drawStart = clock()
@@ -136,22 +146,22 @@ final class WorkspacePerformanceTests: XCTestCase {
         mountLayoutMS.append(milliseconds(since: drawStart))
         let mountMS = milliseconds(since: mountStart)
         let peakAfterMount = peakRSSBytes()
+        let keyWindowAtMount = window.isKeyWindow
+        let applicationActiveAtMount = NSApplication.shared.isActive
 
         // Fixed unmeasured settling time, not part of the render-ready proxy.
         // It permits background file availability and initial SwiftUI work.
         try await Task.sleep(for: .milliseconds(250))
         hosting.layoutSubtreeIfNeeded()
-        let expansionStart = clock()
-        let historyExpanded = await expandOlderHistory(in: hosting)
-        let expansionMS = milliseconds(since: expansionStart)
         let scroll = largestScrollView(in: hosting)
+        let initialScrollRange = nativeScrollRange(scroll)
         if let scroll { moveScroll(scroll, fraction: 0); hosting.layoutSubtreeIfNeeded() }
         try await Task.sleep(for: .milliseconds(100))
 
         var publishMS: [Double] = []
         var layoutMS: [Double] = []
         var updateToLayoutMS: [Double] = []
-        for index in 1...50 {
+        for index in 1...10 {
             // The shared DEBUG seam publishes the array and same active ID.
             // This is a presentation update proxy, not the private engine sink.
             jobs[0].progressCurrent = Double(index + 1)
@@ -185,8 +195,7 @@ final class WorkspacePerformanceTests: XCTestCase {
                 hosting.displayIfNeeded()
                 scrollLayoutMS.append(milliseconds(since: start))
                 scrollPositions.append(Double(scroll.contentView.bounds.origin.y))
-                scrollRange = max(scrollRange, Double(max(0,
-                    (scroll.documentView?.bounds.height ?? 0) - scroll.contentView.bounds.height)))
+                scrollRange = max(scrollRange, nativeScrollRange(scroll))
                 try await Task.sleep(for: .milliseconds(10))
             }
         }
@@ -194,11 +203,15 @@ final class WorkspacePerformanceTests: XCTestCase {
         XCTAssertFalse(model.manualDrainRequested)
         XCTAssertEqual(model.activeJob?.stage, .transcribing)
         let positionChanges = zip(scrollPositions, scrollPositions.dropFirst()).filter { abs($0.0 - $0.1) > 0.5 }.count
+        let observedScrollSpan = (scrollPositions.max() ?? 0) - (scrollPositions.min() ?? 0)
+        let historyExpanded = initialScrollRange >= minimumScrollRange
+            && scrollRange >= minimumScrollRange && positionChanges >= 20
+            && observedScrollSpan >= minimumScrollRange * 0.5
         let maximumSyncMS = ([constructMS] + mountLayoutMS + publishMS + layoutMS + scrollLayoutMS).max() ?? constructMS
 
         let report: [String: Any] = [
-            "schema_version": 1,
-            "harness_version": "workspace-presentation-v1",
+            "schema_version": 2,
+            "harness_version": "workspace-presentation-v2",
             "variant": environment["RECORD_TO_TEXT_PERF_VARIANT"] ?? "unspecified",
             "round": Int(environment["RECORD_TO_TEXT_PERF_ROUND"] ?? "0") ?? 0,
             "history_count": historyCount,
@@ -215,16 +228,19 @@ final class WorkspacePerformanceTests: XCTestCase {
                 "build": "release-optimized-with-DEBUG-test-seam",
                 "width_points": 900, "height_points": 780,
                 "appearance": "aqua", "reduce_motion": reduceMotion,
-                "history_visibility": historyExpanded ? "expanded" : "expansion_unverified",
-                "progress_updates": 50, "requested_scroll_samples": 30,
+                "scene": "initially-expanded workspace",
+                "source_fixture": sourceFixture,
+                "ui_patch_sha256": uiPatchHash, "package_patch_sha256": packagePatchHash,
+                "history_visibility": historyExpanded ? "initially_expanded_verified" : "initially_expanded_unverified",
+                "progress_updates": 10, "requested_scroll_samples": 30,
+                "minimum_scroll_range_points": minimumScrollRange,
                 "fixture_epoch": epoch, "fixture_source": "live completed jobs plus one synthetic active job",
                 "initial_settle_ms": 250, "inter_sample_pacing_ms": 10, "mount_poll_ms": 1
             ] as [String: Any],
             "metrics": [
-                "mount_first_render_proxy_ms": mountMS,
+                "initially_expanded_render_proxy_ms": mountMS,
                 "mount_construct_sync_ms": constructMS,
                 "mount_layout_and_draw_sections_ms": mountLayoutMS,
-                "history_expand_wall_proxy_ms": expansionMS,
                 "active_progress_publish_ms": publishMS,
                 "active_progress_layout_ms": layoutMS,
                 "active_update_to_layout_wall_proxy_ms": updateToLayoutMS,
@@ -239,29 +255,36 @@ final class WorkspacePerformanceTests: XCTestCase {
                 "startup_inventory_settled": inventorySettled,
                 "visible_window": window.isVisible,
                 "mount_readiness_verified": mountReady,
-                "main_thread_confirmed": Thread.isMainThread,
+                "main_thread_confirmed": pthread_main_np() == 1,
+                "window_key_at_mount": keyWindowAtMount,
+                "application_active_at_mount": applicationActiveAtMount,
+                "window_key_at_end": window.isKeyWindow,
+                "application_active_at_end": NSApplication.shared.isActive,
                 "reduce_motion_preference_unchanged": reduceMotion == NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
                 "history_expanded": historyExpanded,
                 "native_scroll_found": scroll != nil,
+                "initial_scroll_range_points": initialScrollRange,
                 "scroll_range_points": scrollRange,
+                "scroll_observed_span_points": observedScrollSpan,
                 "scroll_position_changes": positionChanges,
                 "first_bitmap_bytes": bitmapBytes,
                 "manual_queue_start_requested": model.manualDrainRequested
             ] as [String: Any],
             "metric_definitions": [
-                "mount_first_render_proxy_ms": "Wall time from visible NSWindow/fixed-container/NSHostingView construction until onAppear plus native scroll-document layout, then bitmap cacheDisplay; includes 1 ms readiness polling, excludes app launch, fixture preparation and later async availability.",
-                "active_progress_publish_ms": "50 MainActor synchronous array/active-ID publications through the shared DEBUG fixture seam; engine execution is absent.",
-                "active_progress_layout_ms": "50 MainActor synchronous forced layoutSubtreeIfNeeded + displayIfNeeded sections after one Task.yield per update; deferred SwiftUI/CA work outside the section is excluded.",
+                "initially_expanded_render_proxy_ms": "Initially-expanded workspace wall time from visible NSWindow/fixed-container/NSHostingView construction until onAppear plus native scroll extent of at least 20 pt per history row, then bitmap cacheDisplay. The common audited source fixture seeds older history true; this is not the default collapsed workspace or launch-to-first-interaction. Includes 1 ms readiness polling, excludes fixture preparation and later async availability.",
+                "active_progress_publish_ms": "10 MainActor synchronous array/active-ID publications through the shared DEBUG fixture seam in the initially-expanded workspace; engine execution is absent.",
+                "active_progress_layout_ms": "10 MainActor synchronous forced layoutSubtreeIfNeeded + displayIfNeeded sections after one Task.yield per update; deferred SwiftUI/CA work outside the section is excluded.",
                 "active_update_to_layout_wall_proxy_ms": "Publication-to-layout wall time including Task.yield scheduling; not continuous main-thread blocking.",
                 "scroll_layout_ms": "Native clip-view position change + reflectScrolledClipView + forced synchronous layout/display; excludes human input, compositor frame pacing and inter-sample delay.",
-                "peak_rss_process_bytes": "Darwin getrusage(RUSAGE_SELF).ru_maxrss in bytes, measured before teardown; process lifetime includes XCTest, synthetic files, fixture objects, AppKit and accessibility setup. Not app-only footprint.",
+                "peak_rss_process_bytes": "Darwin getrusage(RUSAGE_SELF).ru_maxrss in bytes, measured before teardown; process lifetime includes the isolated harness XCTest target, synthetic files, fixture objects and AppKit. Not app-only footprint.",
                 "max_instrumented_sync_section_ms": "Maximum separately instrumented synchronous mount, publish, progress-layout or scroll-layout section. Does not cover every run-loop callback."
             ],
             "limitations": [
                 "Fresh XCTest process, not cold filesystem/page caches or a production app launch.",
                 "First render-ready proxy is not first user-interactive time.",
+                "Older history starts expanded only in the runner's temporary instrumented worktrees; the shipped product default is unchanged.",
                 "Visible native window content rendering does not measure first human interaction, WindowServer frame presentation, toolbar overflow, keyboard navigation or VoiceOver.",
-                "Accessibility press only prepares older history; its success is not accessibility acceptance evidence.",
+                "Actual key-window and application-active values are recorded; a visible background window is not foreground interaction evidence.",
                 "UI updates use the common fixture seam, not an engine callback; normal animation transactions may defer work beyond timed sections.",
                 "No full UXR-18 pass/fail may be inferred from these proxies."
             ]
@@ -318,38 +341,9 @@ final class WorkspacePerformanceTests: XCTestCase {
         scroll.reflectScrolledClipView(scroll.contentView)
     }
 
-    private func expandOlderHistory(in root: NSView) async -> Bool {
-        if let scroll = largestScrollView(in: root) {
-            moveScroll(scroll, fraction: 1)
-            root.layoutSubtreeIfNeeded()
-        }
-        await Task.yield()
-        guard let button = olderHistoryButton(in: root, expanded: false), button.accessibilityPerformPress() else { return false }
-        try? await Task.sleep(for: .milliseconds(250))
-        root.needsLayout = true
-        root.layoutSubtreeIfNeeded()
-        return olderHistoryButton(in: root, expanded: true) != nil
-    }
-
-    private func olderHistoryButton(in root: NSView, expanded: Bool) -> (any NSAccessibilityProtocol)? {
-        var pending: [Any] = [root]
-        var visited = Set<ObjectIdentifier>()
-        var cursor = 0
-        while cursor < pending.count && cursor < 10_000 {
-            let candidate = pending[cursor]
-            cursor += 1
-            guard let element = candidate as? any NSAccessibilityProtocol else { continue }
-            guard visited.insert(ObjectIdentifier(element as AnyObject)).inserted else { continue }
-            let label = (element.accessibilityLabel() ?? "") + (element.accessibilityTitle() ?? "")
-            let value = element.accessibilityValue() as? String
-            let matchesExpansion = expanded
-                ? (value == "已展開" || label.contains("收合較早紀錄"))
-                : (value == "已收合" || label.contains("展開較早紀錄") || label.contains("顯示較早紀錄"))
-            if element.accessibilityRole() == .button && label.contains("較早紀錄") && matchesExpansion { return element }
-            pending.append(contentsOf: element.accessibilityChildren() ?? [])
-            if let view = candidate as? NSView { pending.append(contentsOf: view.subviews) }
-        }
-        return nil
+    private func nativeScrollRange(_ scroll: NSScrollView?) -> Double {
+        guard let scroll, let document = scroll.documentView else { return 0 }
+        return Double(max(0, document.bounds.height - scroll.contentView.bounds.height))
     }
 
     private func peakRSSBytes() -> Int64 {
