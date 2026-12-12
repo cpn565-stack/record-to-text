@@ -2,9 +2,11 @@
 
 會議錄音 → 台灣繁體逐字稿。
 
-`record-to-text` 是原生 macOS App：把 M4A / MP3 / WAV / AAC / FLAC 拖進去，先整理專有名詞，再選擇 Google AI Studio、Vertex AI 或本機 Qwen3-ASR 轉錄，輸出 UTF-8 繁體 TXT。
+0.2.2（本機開發 build 33）支援 Apple Silicon。詳見 [第一次試用與交付範圍](docs/development-0.2.2-33.md)、[離線驗收對照](docs/acceptance-0.2.2-33.md) 及 [OpenAI 服務與費用](docs/openai-contracts-2026-12-12.md)。
 
-> **隱私邊界取決於你選的後端。** Google AI Studio 與 Vertex AI 會上傳經壓縮／分段的音訊、Prompt 與詞彙給 Google；只有「本機 Qwen」模式不會上傳音訊或轉錄內容。
+匯入 M4A、MP3、WAV、AAC 或 FLAC，確認引擎、詞彙、輸出位置後手動開始。輸出為 UTF-8 TXT。歷史列可用「閱讀逐字稿」搜尋、核對原音、編輯並另存校訂副本。原稿和原音保留。
+
+> **傳送對象由工作設定決定。** 本機 Qwen 轉錄及閱讀器的搜尋、回聽、校訂在本機完成。Google AI Studio 與 Vertex AI 會把分段音訊、提示、詞彙及選填的錄音背景傳給 Google。選用 OpenAI 整場轉錄時，確認清單後才會送出音訊、詞彙與背景。即使原稿來自本機 Qwen，Astra 覆聽也要另行確認，僅送選段、選文與勾選資料給 OpenAI。
 
 | | |
 | --- | --- |
@@ -18,13 +20,14 @@
 
 ## 使用前需要的環境（必讀）
 
-三種後端需要的環境不同：
+請依選用的服務準備執行環境。
 
+- **OpenAI** 使用獨立 API 金鑰。一般稿提供分段時間，Astra 深度轉錄需在進階設定開啟。兩者透過內附的音訊工具準備片段，整場轉錄需要本機 OpenCC。首次付費測試前請確認服務權限和費用上限。
 - **Google AI Studio**：在設定中儲存 Gemini API Key。`.app` 已內建 `ffmpeg`／`ffprobe`，但最終稿繁體字形統一仍需本機安裝 `opencc`（`brew install opencc`）。
 - **Vertex AI**：需可用的 `gcloud` 登入狀態、GCP 專案、有權限的 Vertex AI 區域，以及本機 `opencc`（`.app` 已內建 `ffmpeg`／`ffprobe`）。
 - **本機 Qwen**：目前需開啟 Developer Mode，並準備 Python／MLX-Audio、OpenCC 與 helper。App 管理的完整 Runtime installer 尚未完成。
 
-下方「Python 與 MLX-Audio」及「模型下載」小節適用於「本機 Qwen」；`opencc` 則為所有後端共通需求。
+下方的 Python、MLX-Audio 和模型下載只供本機 Qwen 使用。整場轉錄的字形轉換需要 `opencc`。本機閱讀與選段覆聽都不需要 `opencc`。
 
 ### 硬體與系統
 
@@ -36,22 +39,19 @@
 | 磁碟 | 模型約 **2.3 GB**（8-bit）或 **3.8 GB**（BF16），另留暫存空間 |
 | Intel Mac | **不支援正式使用**（僅 Experimental 骨架，未驗證） |
 
-### 本機必須安裝的工具
+### 整場轉錄需要的工具
 
-用 [Homebrew](https://brew.sh)（Apple Silicon 預設在 `/opt/homebrew`；所有模式皆需 `opencc`，打包版 `.app` 已內建 `ffmpeg`／`ffprobe`，裸跑 SwiftPM CLI 時亦會使用本機 `ffmpeg`）：
+開發版 App 內附 `ffmpeg` 和 `ffprobe`。要做整場轉錄，可用 [Homebrew](https://brew.sh) 安裝 OpenCC。
 
 ```bash
-brew install ffmpeg opencc
+brew install opencc
 ```
 
-確認路徑存在：
+直接從 SwiftPM 執行時，還需在本機安裝 FFmpeg，再確認三項工具的路徑。
 
 ```bash
-which ffmpeg ffprobe opencc
-# 預期類似：
-# /opt/homebrew/bin/ffmpeg
-# /opt/homebrew/bin/ffprobe
-# /opt/homebrew/bin/opencc
+brew install ffmpeg
+command -v ffmpeg ffprobe opencc
 ```
 
 ### Python 與 MLX-Audio（ASR）
@@ -68,7 +68,7 @@ App Developer Mode 預設使用：
 ~/mlx-audio-env/bin/python -c "import mlx_audio; print('ok')"
 ```
 
-也可用設定 → Runtime 指定自訂 Python／Helper 路徑。
+選擇本機 Qwen 後，可在「設定 → 進階 → 本機 Runtime 環境」指定 Python 與 Helper 路徑。
 
 ### 模型（首次轉錄會下載）
 
@@ -91,27 +91,24 @@ open /path/to/record-to-text.app
 
 從 Dock 雙擊開啟時，有時吃不到 shell 的 `HF_TOKEN`；可先 `huggingface-cli login` 或從已 export 的終端 `open` App。
 
-### 體積心理預期
+### 磁碟空間估算
 
 | 項目 | 約略大小 |
 | --- | --- |
-| 目前開發用 `.app` | 檔案內容約 136 MiB；APFS 壓縮後磁碟占用約 64 MiB（含完整 ffmpeg／ffprobe） |
+| 0.2.2（33）開發用 `.app` | 含 ffmpeg 與 ffprobe，檔案內容約 143 MiB，這次在 APFS 上實占約 66 MiB |
 | 本機 Python + mlx-audio 環境 | 約 **0.5 GB** |
 | ffmpeg + OpenCC（Homebrew） | 約 **數十 MB** |
 | 預設 8-bit 模型 | 約 **2.3 GB** |
-| **首次跑通合計** | 多半要準備 **約 3 GB+** 磁碟 |
+| **首次使用本機 Qwen 合計** | 多半要準備 **約 3 GB+** 磁碟 |
 
 ### 快速自檢清單
 
-在 App 內：**環境檢查**（右上角工具選單 → 環境檢查）只會檢查當前後端所需元件。雲端模式（AI Studio／Vertex AI）需 `ffmpeg`／`ffprobe`（`.app` 已內建）、本機 `opencc` 及對應雲端憑證；本機 Qwen 另需 Python（`mlx_audio`）與 helper。
+從右上角工具選單開啟「環境檢查」，依所選轉錄服務核對元件。請確認輸出資料夾可寫入。
 
-1. Apple Silicon + macOS 14+  
-2. `ffmpeg` / `ffprobe` / `opencc` 在 PATH（Homebrew）  
-3. `~/mlx-audio-env/bin/python` 可 `import mlx_audio`  
-4. 能連線 Hugging Face（或模型已在 App Models 目錄）  
-5. 輸出資料夾可寫入  
-
-若以上任一項沒有，**不要預期**「下載 Release 就能在同事電腦直接用」。正式「免環境 Runtime」尚未完成，見下方「目前未完成」。
+- **本機讀稿** 需要可讀的逐字稿。回聽另需對應原音，另存需能寫入原稿所在目錄。
+- **Astra 選段覆聽** 使用 App 內附的音訊工具。確認送出前要有 OpenAI 金鑰。
+- **雲端整場轉錄** 另需本機 OpenCC 和對應服務的憑證。Vertex AI 需可用的 `gcloud`。
+- **本機 Qwen** 在「設定 → 進階」開啟「使用這台 Mac 的開發 Runtime」，核對 OpenCC、Python、`mlx_audio` 與 helper。首次下載需能連線至 Hugging Face，已有模型時先核對 App 的 Models 目錄。
 
 ## 現在已經有什麼
 
@@ -122,13 +119,13 @@ open /path/to/record-to-text.app
 - 先加入錄音，再在「開始轉文字」旁選「切分再依序轉」：前半段先處理，後半段排隊，兩段各自輸出有順序的文字稿；App 不自動合併。
 - 可用「合併文字稿」選取多份 TXT，依分段編號排序產生新檔；原始 TXT 不會被覆寫。
 - 本機管線：`ffprobe → ffmpeg → Qwen ASR helper → OpenCC → 原子寫入 TXT`。
-- 雲端管線：`ffprobe → ffmpeg 壓縮／分段 → Gemini API → OpenCC → 原子寫入 TXT`。
-- 雲端模型選單提供 Gemini 4 系列：**Gemini 4 Neon**（`gemini-4-neon`，預設，思考強度預設高 `high`）、**Gemini 4 Hydrogen**（`gemini-4-hydrogen`，預設極高 `xhigh`）、**Gemini 4 Carbon**（`gemini-4-carbon`）與 **Gemini 4 Argon**（`gemini-4-argon`），AI Studio 與 Vertex AI 皆可選用，設定頁仍保留自訂模型 ID 輸入。Neon 與 Hydrogen 支援低／中／高／極高，Carbon 與 Argon 支援低／中／高；各模型分別記住強度並跨後端共用，重開 App 後保留。Neon 與 Hydrogen 的 Vertex Location 支援 `global`、`us`、`eu`。既有設定使用舊版 Gemini 3.x 預設時會自動遷移至 Neon。詳見 [Hydrogen 支援說明](docs/gemini-4-hydrogen-support-2026-11-13.md)。
-- 雲端模型超過 **20 分鐘**時切成編號片段逐段處理；全部通過 manifest gate 後才交付正式逐字稿。
-- 雲端分段工作失敗或取消時，若已有完成片段，`Temp-Recovery` 會只保留部分 TXT、manifest 與最小 metadata（不保留 MP3），供人工取回。這不是自動斷點續跑；重新加入原始錄音會從頭轉錄。若還沒有任何完成片段，就不會誤稱有部分稿可取回。
+- Google 管線使用 `ffprobe → ffmpeg 壓縮／分段 → Gemini API → OpenCC → 原子寫入 TXT`。
+- Google 模型選單提供 Gemini 4 系列：**Gemini 4 Neon**（`gemini-4-neon`，預設，思考強度預設高 `high`）、**Gemini 4 Hydrogen**（`gemini-4-hydrogen`，預設極高 `xhigh`）、**Gemini 4 Carbon**（`gemini-4-carbon`）與 **Gemini 4 Argon**（`gemini-4-argon`），AI Studio 與 Vertex AI 皆可選用，設定頁仍保留自訂模型 ID 輸入。Neon 與 Hydrogen 支援低／中／高／極高，Carbon 與 Argon 支援低／中／高；各模型分別記住強度並跨後端共用，重開 App 後保留。Neon 與 Hydrogen 的 Vertex Location 支援 `global`、`us`、`eu`。既有設定使用舊版 Gemini 3.x 預設時會自動遷移至 Neon。詳見 [Hydrogen 支援說明](docs/gemini-4-hydrogen-support-2026-11-13.md)。
+- Google 與 GPT-Transcribe 每段最多 20 分鐘，Astra 深度轉錄每段最多 15 分鐘。實際長度依切點調整。一般稿的時間來自切段，深度稿的講者代號只在該段有效。
+- 雲端中斷時，已完成的部分稿可在復原掃描取回。選擇重送時，只有通過原音、段落文字、工作關係與輸出格式核對的片段才會沿用。舊資料缺少證據時可取回部分稿或另建工作。重新加入原音會從頭轉錄，可能再次計費。
 - Apple Silicon：MLX-Audio helper；Prompt 走 `system_prompt`，不支援則 fail closed。
-- 設定／詞庫 JSON、本機失敗 WAV 與雲端部分稿 `Temp-Recovery`、來源檔不修改。
-- Job ledger：queued／active／interrupted 為 durable，不受「最近工作」上限裁切。
+- 設定與詞庫存為 JSON。中斷時，`Temp-Recovery` 可保留本機處理所需的復原資料或雲端部分稿。原音不會被修改。
+- 工作日誌保留等待、執行中及中斷的工作，不受「最近工作」上限裁切。
 - App 圖示（`Config/AppIcon.icns`）與 `scripts/build-app.sh` 開發用 `.app` 封裝。
 - XCTest（需完整 Xcode）、executable self-test、mock 管線（成功／失敗復原／取消／長音檔 fail-closed）。
 - 簽署、公證、DMG scripts；缺憑證時會停，不假裝正式發佈。
@@ -147,7 +144,8 @@ open /path/to/record-to-text.app
 - [Phase 0 技術 Spike](docs/technical-spike.md)
 - [產品與技術決策](docs/product-decisions.md)
 - [需求追蹤](docs/product-spec.md)
-- [下一次接續](docs/NEXT_STEPS.md)
+- [本版交班與驗收進度](docs/astra-handoff-2026-12-12.md)
+- [先前開發計畫](docs/NEXT_STEPS.md)
 - [Qwen 地端強化規格：身分與區間 → 靜音切點 → 續跑 → 補缺口](docs/qwen-local-roadmap-spec-2026-09-27.md)
 - [測試版交付與安裝](docs/development-delivery.md)
 - [0.2.1 build 26 最佳化規格](docs/optimization-spec-2026-12-08.md)
@@ -158,7 +156,7 @@ open /path/to/record-to-text.app
 ### Apple Silicon Developer Mode
 
 - macOS 14+
-- Swift 5.10+（目前以 Swift 6.1 compiler 的 Swift 5 language mode 驗證）
+- SwiftPM 工具版本 5.10，本版使用 Xcode 26.6 與 Swift 6.3.3 驗證
 - SwiftPM App bundle 可用 Command Line Tools 建置；完整 XCTest／Archive 仍需要 Xcode
 - Phase 0 可使用：
   - `~/mlx-audio-env/bin/python`
@@ -166,7 +164,7 @@ open /path/to/record-to-text.app
   - `/opt/homebrew/bin/ffprobe`
   - `/opt/homebrew/bin/opencc`
 
-Homebrew 與 `~/mlx-audio-env` **只允許 Developer Mode**。正式發佈版必須改用 App 管理、簽署、公證且鎖版的 Runtime。
+本機 Qwen 須開啟 Developer Mode 才會使用自行安裝的 Python 與 OpenCC。雲端整場轉錄可直接使用本機 OpenCC。正式發佈的 Qwen Runtime 須由 App 管理並完成簽署、公證及版本鎖定。
 
 ### 建置
 
@@ -232,16 +230,14 @@ swift test
 
 ## 執行
 
-請先完成上方 **「使用前需要的環境」**，再：
+**先保護現有資料。** 同一 macOS 帳號的開發版和日用版共用工作紀錄，首次啟動可能寫回資料。建議先用獨立測試帳號，保留舊版與備份，詳見[試用與回退](docs/development-0.2.2-33.md)。
 
-1. 開啟 App（開發建置：`scripts/build-app.sh` → `dist/record-to-text.app`；或 Release 上的 unsigned DMG）。
-2. **設定 → 一般**：確認版本；完成 onboarding（輸出資料夾等）。
-3. **設定 → Runtime**：開啟 **Developer Mode**，確認 Python／helper；用「環境檢查」全部打勾。
-4. 選模型（預設 1.7B 8-bit）、整理詞庫。
+1. 在測試帳號開啟已核對的開發版 `dist/record-to-text.app`。
+2. 在「設定 → 一般」確認版本，完成輸出資料夾等首次設定。
+3. 到「設定 → 轉錄服務」選引擎。只有使用本機 Qwen 才需在進階頁確認 Developer Mode 與 Python／helper。
+4. 整理詞庫、確認輸出位置並檢查環境。
 5. 拖入音檔 → 檔案會進佇列 → 按 **「開始轉文字」**（不會一丟就跑）。
-6. 首次使用會下載模型，時間依網路而定。
-
-正式 Runtime 尚未完成前，未開 Developer Mode 時會正確顯示環境未準備，而不是偷偷使用 Homebrew。
+6. 本機 Qwen 首次使用可能需下載模型。OpenAI 整場轉錄會另列錄音、詞彙、背景和估價，確認後才傳送。
 
 ## 資料位置
 
@@ -250,24 +246,28 @@ swift test
 ├── settings.json
 ├── glossaries.json
 ├── recent-jobs.json
+├── job-journal.json
+├── job-journal.previous.json
 ├── job-ledger.json
+├── Publication-Receipts/
+├── Before-Reader-v1/
 ├── Models/
 ├── Runtimes/
 ├── Logs/
 └── Temp-Recovery/
 ```
 
-本機 Qwen 模式不上傳音訊、Prompt、詞庫或轉錄內容。Google AI Studio／Vertex AI 模式會把轉錄所需的音訊、Prompt 與詞彙送到 Google；來源本機路徑不應寫入雲端請求或診斷日誌。
+本機 Qwen 在本機辨識。Google 和 OpenAI 的傳送範圍見 [隱私說明](SECURITY.md)。日用版與本機開發包共用資料根目錄。第一次讀取已有資料時，會先備份設定、工作紀錄與可辨認的復原文字。降版前請看 [回退程序](docs/development-0.2.2-33.md#rollback)。
 
-`recent-jobs.json` 只保存不含 Prompt、詞彙與日誌的摘要。可重試工作的完整 Snapshot 僅在 `job-ledger.json` 保存；queued／active／interrupted 工作不受 `recentJobLimit` 影響，只有 terminal history 會裁切，單筆日誌仍限制行數。
+工作以 `job-journal.json` 為準。`job-ledger.json` 和 `recent-jobs.json` 可由日誌重建，後者只保存摘要。工作日誌、上一版日誌、完整工作清單及遷移備份可能包含來源路徑、背景、詞彙或復原文字，請妥善保管。
 
 自 0.2.1 build 6 起，新完成的雲端工作另保存精簡分段診斷：音訊範圍、前處理與各類請求耗時、重試原因分類及時間標記處理結果；在最近工作按右鍵「複製除錯資訊」即可取得，重開後仍可用。診斷不含 Prompt、詞庫、逐字稿或原始錯誤內容。生成請求耗時包含傳輸及伺服器處理；沿用檢查點的耗時標為前次執行。舊工作無法事後補回未保存的診斷。
 
-雲端時間標記會依每段實際音訊起訖檢查。可確定的外側邊界誤差直接校正；缺少五分鐘區間、錯序或重疊時，該段保留轉錄文字，改顯示實際片段範圍及「段內時間待核對」，完成列也會提示。這不代表音訊缺口，也不會按字數猜測時間或額外呼叫模型。標記通過結構檢查仍不等同逐句聲音對齊。
+Google 時間標記會依每段實際音訊起訖檢查。可確定的外側邊界誤差直接校正；缺少五分鐘區間、錯序或重疊時，該段保留轉錄文字，改顯示實際片段範圍及「段內時間待核對」，完成列也會提示。這不代表音訊缺口，也不會按字數猜測時間或額外呼叫模型。標記通過結構檢查仍不等同逐句聲音對齊。
 
 ## 目前未完成
 
-完整分級清單見 **`docs/NEXT_STEPS.md`**。摘要：
+本版尚缺[六項完整情境與前景效能驗證](docs/acceptance-0.2.2-33.md)，三種 OpenAI 流程也尚未進行付費實測。其他開發計畫見 [NEXT_STEPS](docs/NEXT_STEPS.md)。
 
 - **免安裝 Homebrew／自架 Python 的 App 管理 Runtime**（乾淨 Mac 一鍵可用）。
 - 系統性 MLX soak（31／65／120 分鐘）與正式「任意長度會議」產品承諾。
