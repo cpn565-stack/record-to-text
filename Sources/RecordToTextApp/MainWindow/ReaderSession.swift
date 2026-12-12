@@ -28,10 +28,10 @@ import UniformTypeIdentifiers
     @Published var rate: Float = 1 { didSet { player?.rate = rate } }
     @Published var playing = false
     @Published var origin = "手動指定"
-    @Published var saving = false
+    @Published var saving = false { didSet { activityChanged() } }
     @Published var revision = UUID()
     @Published var editDraft = ""
-    @Published var editing = false
+    @Published var editing = false { didSet { activityChanged() } }
     @Published var reviewing = false { didSet { activityChanged() } }
     private var saved: String
     private var undoStack = [String]()
@@ -43,6 +43,7 @@ import UniformTypeIdentifiers
     private var searchTask: Task<Void, Never>?
     var activityChanged: () -> Void = {}
     var dirty: Bool { text != saved }
+    var blocksSleep: Bool { editing || saving || reviewing || dirty }
     var canUndo: Bool { !undoStack.isEmpty }
     var canRedo: Bool { !redoStack.isEmpty }
     var interval: AudioRange? {
@@ -216,15 +217,16 @@ import UniformTypeIdentifiers
         saving = true
         let copy = text, document = doc
         Task {
-            defer { saving = false }
             do {
                 let url = try await Task.detached { try document.saving(copy) }.value
                 saved = copy
                 message = "已另存至 " + url.path
-                activityChanged()
                 saving = false
                 if !dirty { then?() }
-            } catch { message = error.localizedDescription }
+            } catch {
+                message = error.localizedDescription
+                saving = false
+            }
         }
     }
 }

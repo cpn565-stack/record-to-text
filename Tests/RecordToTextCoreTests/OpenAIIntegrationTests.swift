@@ -94,7 +94,14 @@ final class OpenAIIntegrationTests: XCTestCase {
         try await TestSupport.eventually { model.reader != nil }
         let reader = try XCTUnwrap(model.reader)
         XCTAssertTrue(reader.text.contains("離線測試"))
+        XCTAssertNotNil(coordinator.countdownUntil)
+        reader.editing = true
+        XCTAssertNil(coordinator.countdownUntil, "Opening the editor must stop sleep before applying a change")
+        reader.saving = true
+        reader.editing = false
+        XCTAssertNil(coordinator.countdownUntil, "Never resume sleep while a copy is still being written")
         reader.reviewing = true
+        reader.saving = false
         XCTAssertNil(coordinator.countdownUntil)
         reader.change("只在記憶體中的草稿")
         reader.reviewing = false

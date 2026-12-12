@@ -34,7 +34,11 @@ public struct AstraReview: Sendable {
         self.usage = usage
         var changes: [Difference] = []
         let ns = text as NSString
-        let protected = try NSRegularExpression(pattern: #"(?m)^(?:\[[^\n]*\]|【[^\n]*】|[^\s：:\n]{1,30}[：:])|【[^】\n]+】|\[[^\]\n]+\]"#)
+        // Match the entire line prefix even when the user selected just one
+        // digit of a speaker label. Astra timestamps contain colons themselves.
+        let clock = #"\d{2,}:\d\d:\d\d\.\d{3}"#
+        let label = #"(?m)^\h*(?:\[[^\]\r\n]+\]\h*)?(?:約\h+\#(clock)\h+)?(?:片段\h+\#(clock)\h+·\h+)?[^\r\n：:【】\[\]]{1,40}[：:]"#
+        let protected = try NSRegularExpression(pattern: label + #"|【[^】\r\n]+】|\[[^\]\r\n]+\]"#)
             .matches(in: text, range: ns.lineRange(for: range)).map(\.range)
         for item in items {
             try Task.checkCancellation()

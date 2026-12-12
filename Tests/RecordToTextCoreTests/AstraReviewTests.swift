@@ -36,6 +36,29 @@ final class AstraReviewTests: XCTestCase {
         XCTAssertEqual(try r.applying([]),"私密🥳十五萬。")
         XCTAssertEqual(r.usage?.totalTokenCount,400)
     }
+    func testReviewProtectsSpacedSpeakerLabelsAndTurnTimesEvenForPartialSelections() throws {
+        for (label, target) in [
+            ("講者 1：", "1"),
+            ("  Speaker 12: ", "12"),
+            ("片段 00:15:00.000 · S1：", "S1"),
+            ("約 00:15:03.500　片段 00:15:00.000 · S1：", "500"),
+            ("約 00:15:03.500　講者不明：", "不明")
+        ] {
+            let text = "[15:00 - 20:00]\n" + label + "十五萬。"
+            func review(_ word: String) throws -> AstraReview {
+                let edit = AstraReview.Item(block_id: "b1", original: word, suggestion: "五十萬",
+                    kind: "number", note: "測試", start_ms: nil, end_ms: nil)
+                return try AstraReview(response: .init(result: "changes", items: [edit]),
+                    text: text, range: (text as NSString).range(of: word, options: .backwards),
+                    clip: AudioRange(900000, 901000)!, usage: nil)
+            }
+            let blocked = try review(target)
+            XCTAssertNil(blocked.differences[0].location, label)
+            XCTAssertThrowsError(try blocked.applying([0]), label)
+            XCTAssertEqual(try review("十五萬").applying([0]), "[15:00 - 20:00]\n" + label + "五十萬。")
+        }
+    }
+
     func testAmbiguousOverlappingAndOutOfBounds() async throws {
         for (input, text) in [(item,"十五萬十五萬"), (item+","+item,"十五萬"), (item.replacingOccurrences(of:"b1",with:"b2"),"十五萬")] {
             let (r,_) = try await load(input,text)

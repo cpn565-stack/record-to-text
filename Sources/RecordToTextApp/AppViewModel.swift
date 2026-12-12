@@ -2314,7 +2314,8 @@ final class AppViewModel: ObservableObject {
     }
 
     private var sleepIsBlocked: Bool {
-        confirmingAudio || keyBusy || reviewID != nil || reader?.reviewing == true || reader?.dirty == true || isTerminating || queueTask != nil || activeExecutionTask != nil || activeJobID != nil ||
+        confirmingAudio || keyBusy || reviewID != nil || reader?.blocksSleep == true ||
+        isTerminating || queueTask != nil || activeExecutionTask != nil || activeJobID != nil ||
         persistenceSubmission != nil || pendingPersistenceSubmission != nil ||
         durablePersistenceRevision < persistenceRevision ||
         queuePausedForRecovery || queuePausedForEnvironment || queuePausedForPromptConsent ||
