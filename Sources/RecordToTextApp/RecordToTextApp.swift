@@ -39,6 +39,7 @@ final class RecordToTextAppDelegate: NSObject, NSApplicationDelegate, UNUserNoti
         guard let viewModel else {
             return .terminateNow
         }
+        guard viewModel.mayLeaveReader() else { return .terminateCancel }
         if viewModel.hasActiveJob {
             let alert = NSAlert()
             alert.alertStyle = .warning

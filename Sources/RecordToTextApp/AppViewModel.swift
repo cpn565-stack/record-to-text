@@ -115,6 +115,63 @@ final class AppViewModel: ObservableObject {
     @Published var isDuplicateConfirmationPresented = false { didSet { refreshQueueSleep() } }
     @Published var isPromptConsentPresented = false { didSet { refreshQueueSleep() } }
     @Published var isRecoveryScanPresented = false
+    @Published var reader: ReaderSession?
+    private var readToken = UUID()
+    var readableJobs: [RecentJobSummary] {
+        var seen = Set<UUID>()
+        return (jobs.map(RecentJobSummary.init(job:)) + recentJobs)
+            .filter { $0.stage == .completed && $0.outputPath != nil && seen.insert($0.id).inserted }
+            .sorted { ($0.completedAt ?? .distantPast) > ($1.completedAt ?? .distantPast) }
+    }
+    func read(_ summary: RecentJobSummary) {
+        guard let path = summary.outputPath, mayLeaveReader() else { return }
+        reader?.close()
+        reader = nil
+        returningToRow = nil
+        let token = UUID()
+        readToken = token
+        Task {
+            do {
+                let doc = try await Task.detached(priority: .userInitiated) {
+                    guard HistoryOutputResolver.isRegularFile(path) else { throw CocoaError(.fileReadNoSuchFile) }
+                    return try ReadingDocument(file: URL(fileURLWithPath: path))
+                }.value
+                guard readToken == token, !isTerminating else { return }
+                let session = ReaderSession(job: summary, document: doc)
+                session.activityChanged = { [weak self] in self?.refreshQueueSleep() }
+                reader = session
+            } catch {
+                if readToken == token { alert = UserFacingAlert(title: "無法閱讀文字檔", message: error.localizedDescription) }
+            }
+        }
+    }
+
+    func mayLeaveReader() -> Bool {
+        guard let reader else { return true }
+        guard !reader.saving else { return false }
+        if reader.dirty {
+            let alert = NSAlert()
+            alert.messageText = "校訂尚未另存"
+            alert.addButton(withTitle: "另存副本")
+            alert.addButton(withTitle: "放棄修改")
+            alert.addButton(withTitle: "繼續編輯")
+            switch alert.runModal() {
+            case .alertFirstButtonReturn: reader.save { [weak self] in self?.leaveReader() }; return false
+            case .alertSecondButtonReturn: break
+            default: return false
+            }
+        }
+        return true
+    }
+    func leaveReader() {
+        guard mayLeaveReader() else { return }
+        readToken = UUID()
+        reader?.close()
+        returningToRow = reader?.job.id
+        reader = nil
+        refreshQueueSleep()
+    }
+
     @Published var focusPausedRequest = UUID()
     @Published var returningToRow: UUID?
     var recoveryMessage: String? {
@@ -2036,7 +2093,7 @@ final class AppViewModel: ObservableObject {
     func endFileImport() { fileOperations = max(0, fileOperations - 1) }
 
     private var sleepIsBlocked: Bool {
-        isTerminating || queueTask != nil || activeExecutionTask != nil || activeJobID != nil ||
+        reader?.dirty == true || isTerminating || queueTask != nil || activeExecutionTask != nil || activeJobID != nil ||
         persistenceSubmission != nil || pendingPersistenceSubmission != nil ||
         durablePersistenceRevision < persistenceRevision ||
         queuePausedForRecovery || queuePausedForEnvironment || queuePausedForPromptConsent ||

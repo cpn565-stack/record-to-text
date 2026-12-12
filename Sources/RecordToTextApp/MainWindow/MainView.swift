@@ -20,6 +20,7 @@ struct MainView: View {
     var body: some View {
         let showsQueueActionBar = QueueActionBar.shouldShow(for: viewModel)
 
+        ZStack {
         ScrollViewReader { proxy in
         ScrollView {
             VStack(alignment: .leading, spacing: AppSpacing.xl) {
@@ -70,7 +71,14 @@ struct MainView: View {
             if let id { proxy.scrollTo(id, anchor: .center) }
         }
         }
+        .opacity(viewModel.reader == nil ? 1 : 0)
+        .allowsHitTesting(viewModel.reader == nil)
+        .accessibilityHidden(viewModel.reader != nil)
+        .disabled(viewModel.reader != nil)
+        if let reader = viewModel.reader { TranscriptReader(viewModel: viewModel, session: reader).id(reader.id) }
+        }
         .background(AppColors.canvas)
+        .onDisappear { viewModel.reader?.stop() }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             ZStack(alignment: .bottom) {
                 if showsQueueActionBar {

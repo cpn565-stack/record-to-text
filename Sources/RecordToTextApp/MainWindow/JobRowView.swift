@@ -625,18 +625,18 @@ struct JobRowView: View {
 
                     if descriptor.usesProminentOpenButton {
                         Button {
-                            viewModel.openOutput(for: job)
+                            viewModel.read(RecentJobSummary(job: job))
                         } label: {
-                            Text("打開文字檔").frame(minHeight: AppControlMetrics.minimumHitTarget)
+                            Text("閱讀逐字稿").frame(minHeight: AppControlMetrics.minimumHitTarget)
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                         .focused($focusedSecondaryAction, equals: .openText)
                     } else {
                         Button {
-                            viewModel.openOutput(for: job)
+                            viewModel.read(RecentJobSummary(job: job))
                         } label: {
-                            Text("打開文字檔").frame(minHeight: AppControlMetrics.minimumHitTarget)
+                            Text("閱讀逐字稿").frame(minHeight: AppControlMetrics.minimumHitTarget)
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
@@ -729,6 +729,9 @@ struct JobRowView: View {
 
     @ViewBuilder
     private var completedMenuItems: some View {
+        if job.stage == .completed && outputIsAvailable {
+            Button("閱讀逐字稿") { viewModel.read(RecentJobSummary(job: job)) }
+        }
         TranscriptOutputMenuItems(
             isAvailable: outputIsAvailable,
             onQuickLook: { if let path = job.outputPath { requestQuickLook(URL(fileURLWithPath: path)) } },

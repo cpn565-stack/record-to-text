@@ -336,7 +336,7 @@ struct JobListView: View {
                     .help(item.presentation.title)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            Button("打開文字檔") { openOutput(item) }
+            Button("閱讀逐字稿") { openOutput(item) }
                 .modifier(AttentionActionStyle(isProminent: viewModel.workspacePresentation.allowsProminentCompletedOutput))
                 .controlSize(.small)
             Button("顯示紀錄") { isOlderHistoryExpanded = true }
@@ -349,8 +349,8 @@ struct JobListView: View {
 
     private func openOutput(_ item: FinishedJobItem) {
         switch item {
-        case let .live(job): viewModel.openOutput(for: job)
-        case let .archived(summary): viewModel.openOutput(for: summary)
+        case let .live(job): viewModel.read(RecentJobSummary(job: job))
+        case let .archived(summary): viewModel.read(summary)
         }
     }
 

@@ -1,0 +1,101 @@
+import Foundation
+import CryptoKit
+
+public struct AudioRange: Codable, Equatable, Hashable, Sendable {
+    public let start: Int
+    public let end: Int
+    public init?(_ start: Int, _ end: Int) {
+        guard start >= 0, end > start else { return nil }
+        self.start = start
+        self.end = end
+    }
+    public var duration: Int { end - start }
+    public func relative(_ a: Int?, _ b: Int?) -> Self? {
+        guard let a, let b, a >= 0, a < b, b <= duration else { return nil }
+        return Self(start + a, start + b)
+    }
+    public static func clock(_ ms: Int) -> String {
+        String(format: "%02d:%02d:%02d.%03d", ms / 3600000, ms / 60000 % 60, ms / 1000 % 60, ms % 1000)
+    }
+    public var label: String { Self.clock(start) + " – " + Self.clock(end) }
+}
+
+public struct ReadingDocument: Sendable {
+    public struct Anchor: Sendable {
+        public let offset: Int
+        public let range: AudioRange
+    }
+    public let file: URL
+    public let version: String
+    public let text: String
+    public let pages: [NSRange]
+    public let anchors: [Anchor]
+
+    public init(file: URL) throws {
+        let data = try Data(contentsOf: file)
+        guard let content = String(data: data, encoding: .utf8), !content.isEmpty else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        self.file = file
+        version = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        text = content
+        let ns = content as NSString
+        var start = 0, spans = [NSRange]()
+        while start < ns.length {
+            try Task.checkCancellation()
+            let length = min(24000, ns.length - start)
+            let range = ns.rangeOfComposedCharacterSequences(for: NSRange(location: start, length: length))
+            spans.append(range)
+            start = NSMaxRange(range)
+        }
+        pages = spans
+        let pattern = try NSRegularExpression(pattern: #"(?m)^\[(\d+(?::\d\d){1,2})\s*[-–]\s*(\d+(?::\d\d){1,2})\]"#)
+        anchors = pattern.matches(in: content, range: NSRange(location: 0, length: ns.length)).compactMap { match in
+            func ms(_ index: Int) -> Int? {
+                let parts = ns.substring(with: match.range(at: index)).split(separator: ":").compactMap { Int($0) }
+                guard parts.count >= 2, parts[0] < 100000, parts.dropFirst().allSatisfy({ $0 < 60 }) else { return nil }
+                return parts.reduce(0) { $0 * 60 + $1 } * 1000
+            }
+            guard let a = ms(1), let b = ms(2), let range = AudioRange(a,b) else { return nil }
+            return Anchor(offset: match.range.location, range: range)
+        }
+    }
+
+    public static func hits(_ query: String, in text: String, exact: Bool = false) throws -> [NSRange] {
+        guard !query.isEmpty else { return [] }
+        let ns = text as NSString
+        var ranges = [NSRange](), start = 0
+        while start < ns.length {
+            try Task.checkCancellation()
+            let r = ns.range(of: query, options: exact ? [.literal] : [.caseInsensitive],
+                             range: NSRange(location: start, length: ns.length - start))
+            guard r.location != NSNotFound, r.length > 0 else { break }
+            ranges.append(r)
+            start = exact ? r.location + 1 : NSMaxRange(r)
+        }
+        return ranges
+    }
+
+    public func verify() throws {
+        guard try FileIntegrity.sha256(of: file) == version else { throw ReaderError.changed }
+    }
+
+    public func saving(_ copy: String, suffix: String = "_校訂", standalone: Bool = false) throws -> URL {
+        if !standalone { try verify() }
+        guard !copy.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw ReaderError.invalid }
+        for _ in 0..<100 {
+            let url = OutputNameBuilder.availableOutputURL(sourceURL: file, directory: file.deletingLastPathComponent(), suffix: suffix)
+            try Task.checkCancellation()
+            do { try AtomicFileWriter.writeTextNew(copy, to: url); return url }
+            catch AtomicFileWriterError.destinationExists { continue }
+        }
+        throw CocoaError(.fileWriteFileExists)
+    }
+}
+
+public enum ReaderError: LocalizedError {
+    case changed, invalid
+    public var errorDescription: String? {
+        self == .changed ? "原稿已變更，請重新載入或另存獨立建議。" : "請先確認選段及內容。"
+    }
+}
