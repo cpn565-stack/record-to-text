@@ -14,8 +14,13 @@ public enum UpgradeGuard {
             guard try url.resourceValues(forKeys: [.isRegularFileKey,.isSymbolicLinkKey]).isSymbolicLink == false else { throw CocoaError(.fileReadNoPermission) }
             let bytes = try Data(contentsOf: url)
             guard let object = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any] else { continue }
-            if let version = object["schemaVersion"] as? Int, version > (url == paths.settings ? AppSettings.currentSchemaVersion : 1) {
-                throw CloudResumeCheckpointError.incompatibleRecovery("不支援的資料版本，已停止寫入。")
+            // Compatibility views are v2 even when the canonical journal is v1.
+            let maximum = url == paths.settings ? AppSettings.currentSchemaVersion
+                : [paths.jobLedger, paths.recentJobs].contains(url) ? 2 : 1
+            if let raw = object["schemaVersion"] {
+                guard let version = raw as? Int, (1...maximum).contains(version) else {
+                    throw CloudResumeCheckpointError.incompatibleRecovery("不支援 \(url.lastPathComponent) 資料版本，已停止寫入。")
+                }
             }
             let jobs = (object["jobs"] as? [[String: Any]] ?? []) + (object["recentJobs"] as? [[String: Any]] ?? [])
             for row in jobs + [object] {

@@ -94,6 +94,20 @@ final class OpenAIServiceTests: XCTestCase {
         await model.stopAllForTermination()
     }
 
+    func testUpgradeAcceptsVersionTwoViewsAndRejectsFutureJournal() throws {
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = ApplicationPaths(root: root)
+        let store = JobPersistenceStore(ledgerURL: paths.jobLedger, recentURL: paths.recentJobs)
+        try store.write(.init(revision: 3, jobs: [], recentJobs: [], recentHistoryLimit: 100))
+        try UpgradeGuard.prepare(paths)
+        XCTAssertEqual(try store.recover()?.revision, 3)
+        let unknown = Data(#"{"schemaVersion":2,"jobs":[]}"#.utf8)
+        try unknown.write(to: store.journalURL)
+        XCTAssertThrowsError(try UpgradeGuard.prepare(paths))
+        XCTAssertEqual(try Data(contentsOf: store.journalURL), unknown)
+    }
+
     func testUnknownBackendAndSafeBackup() throws {
         let root = try TestSupport.makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
