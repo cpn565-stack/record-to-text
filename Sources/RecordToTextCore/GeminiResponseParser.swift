@@ -39,6 +39,7 @@ enum GeminiResponseParser {
         httpStatusCode: Int,
         collapseBlankLines: Bool = false,
         recordingContextBlock: String = "",
+        summary: Bool = false,
         logger: ((_ level: String, _ message: String) -> Void)?
     ) throws -> String {
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -50,7 +51,7 @@ enum GeminiResponseParser {
             errors: errors,
             httpStatusCode: httpStatusCode,
             collapseBlankLines: collapseBlankLines,
-            recordingContextBlock: recordingContextBlock,
+            recordingContextBlock: recordingContextBlock, summary: summary,
             logger: logger
         )
     }
@@ -62,6 +63,7 @@ enum GeminiResponseParser {
         httpStatusCode: Int,
         collapseBlankLines: Bool = false,
         recordingContextBlock: String = "",
+        summary: Bool = false,
         logger: ((_ level: String, _ message: String) -> Void)?
     ) throws -> String {
         let block = GeminiPromptFeedbackParser.diagnosticsIfBlocked(from: json, httpStatusCode: httpStatusCode)
@@ -119,7 +121,7 @@ enum GeminiResponseParser {
             warn("MAX_TOKENS")
             throw CloudOutputTruncatedError(partialText: sanitized, finishMessage: finishMessage)
         }
-        guard TranscriptBody.containsSpeech(sanitized) else {
+        guard summary ? !sanitized.isEmpty : TranscriptBody.containsSpeech(sanitized) else {
             warn("empty_transcript_text")
             throw Failure.emptyTranscript(finishReason: reason)
         }

@@ -88,6 +88,7 @@ final class OptimizationSpec20261125Tests: XCTestCase {
         XCTAssertEqual(model.jobs.count, 1)
         XCTAssertTrue(model.isDuplicateConfirmationPresented)
 
+        model.routeDecision = { _ in .apply }
         // While the duplicate dialog is open, switch backend to Local Qwen and mutate drafts.
         model.selectQuickTranscriptionChoice(.qwen3ASR0_6B8bit)
         let otherGlossaryID = model.createGlossary(name: "醫療詞庫", terms: ["MRI"])

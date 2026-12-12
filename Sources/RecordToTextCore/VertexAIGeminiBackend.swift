@@ -1114,7 +1114,7 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
             text = try parseCandidateText(
                 from: data,
                 httpStatusCode: httpResponse.statusCode,
-                recordingContextBlock: try CloudRecordingContext.referenceBlock(recordingContext),
+                recordingContextBlock: try CloudRecordingContext.referenceBlock(recordingContext), summary: isSummary == true,
                 logger: logger
             )
         } catch let truncated as CloudOutputTruncatedError {
@@ -1428,9 +1428,10 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
         from data: Data,
         httpStatusCode: Int = 200,
         recordingContextBlock: String = "",
+        summary: Bool = false,
         logger: ((_ level: String, _ message: String) -> Void)? = nil
     ) throws -> String {
         try GeminiResponseParser.transcript(from: data, errors: VertexAIError.self,
-            httpStatusCode: httpStatusCode, collapseBlankLines: true, recordingContextBlock: recordingContextBlock, logger: logger)
+            httpStatusCode: httpStatusCode, collapseBlankLines: true, recordingContextBlock: recordingContextBlock, summary: summary, logger: logger)
     }
 }

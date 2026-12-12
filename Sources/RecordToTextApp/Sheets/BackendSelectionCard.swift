@@ -1,7 +1,7 @@
 import RecordToTextCore
 import SwiftUI
 
-/// Visual 3-card selector shared by `SettingsView` ("轉錄引擎" tab) and `OnboardingView` (Step 1).
+/// Adaptive service selector shared by `SettingsView` ("轉錄引擎" tab) and `OnboardingView` (Step 1).
 struct BackendSelectionRow: View {
     @ObservedObject var viewModel: AppViewModel
     var compact: Bool = false
@@ -10,7 +10,22 @@ struct BackendSelectionRow: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: compact ? 185 : 245))], spacing: 8) {
+        if compact {
+            HStack {
+                Picker("轉錄服務", selection: Binding(get: { viewModel.settings.backendType }, set: { backend in
+                    viewModel.setSetting(\.backendType, to: backend)
+                    if backend == .localQwen { viewModel.refreshSelectedModelCacheStatus() }
+                    viewModel.refreshEnvironment()
+                })) {
+                    ForEach(ASRBackendType.allCases, id: \.self) { backend in
+                        Text(backend.displayName).tag(backend)
+                    }
+                }.pickerStyle(.menu)
+                let status = statusBadge(for: viewModel.settings.backendType)
+                StatusBadge(text: status.text, color: status.color)
+            }
+        } else {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 245))], spacing: 8) {
             ForEach(ASRBackendType.allCases, id: \.self) { backend in
                 BackendSelectionCard(
                     backend: backend,
@@ -31,6 +46,7 @@ struct BackendSelectionRow: View {
             }
         }
         .fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     private func statusBadge(for backend: ASRBackendType) -> (text: String, color: Color) {

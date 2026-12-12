@@ -51,6 +51,7 @@ final class AppRecordingContextTests: XCTestCase {
         let (model, paths) = try fixture()
         await model.waitForCredentialLoading()
         let source = paths.root.appendingPathComponent("a.wav")
+        model.routeDecision = { _ in .apply }
         for invalid in [String(repeating: "x", count: 501), "a\0b"] {
             model.cloudRecordingContextDraft = invalid
             XCTAssertNotNil(model.recordingContextErrorMessage)

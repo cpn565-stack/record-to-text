@@ -208,13 +208,10 @@ public final class TranscriptionEngine {
 
         do {
             let generated = try await summarize(completeTranscript)
-            let validated = try OutputContractValidator.validate(
-                text: generated.text,
-                path: "Vertex AI 摘要"
-            )
-            var summaryBody = validated.trimmingCharacters(
-                in: .whitespacesAndNewlines
-            )
+            var summaryBody = generated.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard summaryBody.first != "\u{FEFF}", !summaryBody.contains("\0") else {
+                throw OutputContractValidationError.nulByte("Vertex AI 摘要")
+            }
             if summaryBody.hasPrefix("摘要：") {
                 summaryBody.removeFirst(3)
             } else if summaryBody.hasPrefix("摘要:") {
@@ -377,14 +374,19 @@ public final class TranscriptionEngine {
         )
         let currentStage = PipelineStageTracker(.validating)
         let fileManager = FileManager.default
+        var lease: PrivateJobLease?
         var cleanupWarningWasEmitted = false
         var shouldKeepWorkingDirectory = false
 
         sleepPrevention.begin()
         defer { sleepPrevention.end() }
         defer {
-            try? fileManager.removeItem(at: workingDirectory.appendingPathComponent(LocalSourceVerification.snapshotFileName))
-            try? fileManager.removeItem(at: requestURL)
+            if lease == nil { shouldKeepWorkingDirectory = true }
+            lease = nil
+            if !shouldKeepWorkingDirectory {
+                try? fileManager.removeItem(at: workingDirectory.appendingPathComponent(LocalSourceVerification.snapshotFileName))
+                try? fileManager.removeItem(at: requestURL)
+            }
             if !shouldKeepWorkingDirectory,
                fileManager.fileExists(atPath: workingDirectory.path) {
                 do {
@@ -410,6 +412,7 @@ public final class TranscriptionEngine {
                 withIntermediateDirectories: true,
                 attributes: [.posixPermissions: 0o700]
             )
+            lease = try PrivateJobLease.acquire(workingDirectory)
             try fileManager.setAttributes(
                 [.posixPermissions: 0o700],
                 ofItemAtPath: workingDirectory.path
@@ -2938,7 +2941,8 @@ public final class TranscriptionEngine {
                             code: "cloud_segment_split_max_tokens",
                             message: String(
                                 format:
-                                    "第 %d 段達音訊或輸出上限，已捨棄未完成稿並在 %.1f 秒處切成兩段重試；目前共 %d 段。",
+                                    openAI ? "第 %d 段達音訊或輸出上限，已捨棄未完成稿並在 %.1f 秒處切成兩段重試；目前共 %d 段。"
+                                        : "第 %d 段達輸出上限，已捨棄截斷稿並在 %.1f 秒處切成兩段重試；目前共 %d 段。",
                                 segmentIndex,
                                 boundary,
                                 segmentManifest.expectedSegmentCount
@@ -3081,7 +3085,8 @@ public final class TranscriptionEngine {
                 recordingContextBlock: validationContext
             )
         }
-        guard completedSegmentTexts.contains(where: TranscriptBody.containsSpeech) else { throw LocalMergeError.noSpeechContent }
+        guard mergeableSegments.contains(where: { $0.status == .completed || $0.status == .completedWithGaps }),
+              completedSegmentTexts.contains(where: TranscriptBody.containsSpeech) else { throw LocalMergeError.noSpeechContent }
         var segmentMetadata = mergeableSegments.compactMap(\.cloudMetadata)
         let mergedText: String
         if let finalizeTranscript {

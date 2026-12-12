@@ -107,16 +107,84 @@ final class WorkspaceNativeVisualTests: XCTestCase {
         model.installSnapshotFixture(jobs: [], activeJobID: nil, recentJobs: completed.map(RecentJobSummary.init(job:)))
         try await render(model, size: NSSize(width: 760, height: 680), appearance: .aqua,
             name: "archived-760x680-light", exportDirectory: exportDirectory)
+        if let exportDirectory {
+            let fixture = try await OpenAIFixture(root:root,seconds:36)
+            let sampleURL = root.appendingPathComponent("產品訪談-合成範例-逐字稿.txt")
+            let lines = """
+            [00:00 - 00:36]
+            講者 1：我們今天先確認下一季的預算和交付日期。
+            講者 2：這次上修到十五萬。
+            講者 1：六月底前，我們還需要安排兩次測試。
+            講者 2：好。我來準備一份中文和英文的說明。
+            """
+            try AtomicFileWriter.writeText(lines,to:sampleURL)
+            var readingJob = fixture.job
+            readingJob.stage = .completed
+            readingJob.outputPath = sampleURL.path
+            readingJob.outputCompleteness = .complete
+            readingJob.evidence = TranscriptEvidence(source:fixture.scope.identity,text:lines,job:readingJob,duration:36)
+            model.installSnapshotFixture(jobs:[readingJob] + completed,activeJobID:nil,recentJobs:[])
+            let reader = ReaderSession(job:RecentJobSummary(job:readingJob),document:try ReadingDocument(file:sampleURL))
+            model.reader = reader
+            reader.finding = true
+            reader.query = "十五萬"
+            try await TestSupport.eventually { reader.audio != nil && reader.hits.count == 1 }
+            reader.setRange(AudioRange(2000,34000),label:"手動指定")
+            reader.seek(12500)
+            for size in [NSSize(width:760,height:680),NSSize(width:900,height:780),NSSize(width:1200,height:900)] {
+                for (theme,appearance) in appearances {
+                    try await render(model,size:size,appearance:appearance,
+                        name:"reader-\(Int(size.width))x\(Int(size.height))-\(theme)",exportDirectory:exportDirectory)
+                }
+            }
+            await model.updateOpenAIKey("fixture",action:.session)
+            let item = AstraReview.Item(block_id:"b1",original:"十五萬",suggestion:"五十萬",kind:"number",note:"請重聽數字先後順序。",start_ms:11300,end_ms:13400)
+            let sample = try AstraReview(response:.init(result:"changes",items:[item]),text:lines,range:reader.selection,
+                                         clip:AudioRange(2000,34000)!,usage:nil)
+            let screens: [(String,AnyView)] = [
+                ("review-confirm",AnyView(AstraReviewSheet(model:model,session:reader))),
+                ("review-changes",AnyView(AstraReviewSheet(model:model,session:reader,initial:sample))),
+                ("review-budget",AnyView(AstraReviewSheet(model:model,session:reader,message:OpenAIError.budget.localizedDescription))),
+                ("review-cancel",AnyView(AstraReviewSheet(model:model,session:reader,message:"已取消。若服務已收到請求，仍可能計費。")))
+            ]
+            for (name,screen) in screens {
+                for (theme,appearance) in appearances {
+                    try await render(model,size:NSSize(width:760,height:680),appearance:appearance,
+                        name:name+"-"+theme,exportDirectory:exportDirectory,content:screen)
+                }
+            }
+            reader.close()
+            model.reader = nil
+            model.installSnapshotFixture(jobs:[fixture.job],activeJobID:nil,recentJobs:[])
+            model.openAITransport = FixtureOpenAI([])
+            model.startQueuedJobs()
+            try await TestSupport.eventually { model.batchPreview.count == 1 }
+            try await render(model,size:NSSize(width:760,height:680),appearance:.aqua,
+                name:"batch-confirm",exportDirectory:exportDirectory,content:AnyView(AudioBatchSheet(model:model)))
+            model.cancelAudioBatch()
+            var failed = queued
+            failed.stage = .failed
+            model.installSnapshotFixture(jobs:[failed],activeJobID:nil,recentJobs:[])
+            model.requestUnsuccessfulCleanup()
+            try await TestSupport.eventually { !model.isPreparingUnsuccessfulCleanup }
+            try await render(model,size:NSSize(width:760,height:680),appearance:.darkAqua,
+                name:"cleanup-confirm",exportDirectory:exportDirectory,content:AnyView(CleanupSheet(viewModel:model)))
+            model.discardCleanupPreview()
+            let legacy = ReaderSession(job:RecentJobSummary(job:completed[0]),document:try ReadingDocument(file:sampleURL))
+            model.reader = legacy
+            try await render(model,size:NSSize(width:760,height:680),appearance:.aqua,
+                name:"reader-legacy",exportDirectory:exportDirectory,content:AnyView(TranscriptReader(viewModel:model,session:legacy)))
+        }
         await model.stopAllForTermination()
     }
 
     private func render(_ model: AppViewModel, size: NSSize, appearance: NSAppearance.Name,
-                        name: String, exportDirectory: URL?) async throws {
+                        name: String, exportDirectory: URL?, content: AnyView? = nil) async throws {
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
             styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.appearance = NSAppearance(named: appearance)
-        let hosting = NSHostingView(rootView: MainView(viewModel: model)
+        let hosting = NSHostingView(rootView: (content ?? AnyView(MainView(viewModel: model)))
             .tint(AppColors.accent).frame(width: size.width, height: size.height))
         hosting.frame = NSRect(origin: .zero, size: size)
         let container = NSView(frame: hosting.frame)

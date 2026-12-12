@@ -170,7 +170,12 @@ final class OptimizationSpec20261208Build28Tests: XCTestCase {
             }
         }
 
-        let manifest = AudioSegmentManifest(
+        let snapshot = makeCloudSnapshot(backendType:backendType, modelID:modelID,outputDirectory:paths.root.path)
+        let owner = TranscriptionJob(sourcePath:sourcePath,snapshot:snapshot)
+        for i in segmentRecords.indices where segmentRecords[i].status == .completed {
+            segmentRecords[i].transcriptHash = try FileIntegrity.sha256(of:URL(fileURLWithPath:segmentRecords[i].outputPath))
+        }
+        var manifest = AudioSegmentManifest(
             schemaVersion: 3,
             jobID: jobID,
             sourceDurationSeconds: Double(totalSegments * 1_200),
@@ -178,6 +183,7 @@ final class OptimizationSpec20261208Build28Tests: XCTestCase {
             expectedSegmentCount: totalSegments,
             segments: segmentRecords
         )
+        manifest.origin = CheckpointOrigin(job:owner,source:try RecordingID(checking: owner.sourceURL))
         try JSONEncoder().encode(manifest).write(
             to: directory.appendingPathComponent(RecoveryScanner.segmentManifestFileName)
         )
@@ -499,6 +505,8 @@ final class OptimizationSpec20261208Build28Tests: XCTestCase {
             stage: .queued,
             resumeFromRecoveryDirectory: cloudParentCP.directory.path
         )
+        cloudChild.continuationParentJobID = cloudParentID
+        cloudChild.checkpointOwnerID = cloudParentID
         cloudChild.cloudDiagnostics = CloudJobDiagnostics.load(
             manifestURL: cloudParentCP.directory.appendingPathComponent(RecoveryScanner.segmentManifestFileName)
         )

@@ -119,6 +119,7 @@ public enum RecoveryScanner {
 
     /// Files the pipeline may leave in a system-temp job directory.
     public static let knownTempJobFileNames: Set<String> = [
+        PrivateJobLease.name,
         "normalized.wav",
         "raw.txt",
         "traditional.txt",

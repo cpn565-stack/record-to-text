@@ -902,12 +902,17 @@ extension LocalV2IntegrationTests {
         for context in ["", String(repeating: "PRIVATE_CONTEXT", count: 50) + "\0"] {
             let job = makeJob(modelID: modelID, revision: revision, source: source, context: context)
             var logs: [String] = []
-            _ = try await engine.run(job: job, offline: true, allowMissingPrompt: true, persistCompletion: { _ in false }) {
-                if case let .log(_, text) = $0 { logs.append(text) }
-            }
             let work = FileManager.default.temporaryDirectory.appendingPathComponent("record-to-text/\(job.id.uuidString)")
             defer { try? FileManager.default.removeItem(at: work) }
-            let requestData = try Data(contentsOf: work.appendingPathComponent("request.json"))
+            var captured: Data?
+            _ = try await engine.run(job: job, offline: true, allowMissingPrompt: true, persistCompletion: { _ in
+                captured = try? Data(contentsOf: work.appendingPathComponent("request.json"))
+                return false
+            }) {
+                if case let .log(_, text) = $0 { logs.append(text) }
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: work.appendingPathComponent("request.json").path))
+            let requestData = try XCTUnwrap(captured)
             XCTAssertFalse(String(decoding: requestData, as: UTF8.self).contains("PRIVATE_CONTEXT"))
             let request = try JSONDecoder().decode(ASRRequest.self, from: requestData)
             requests.append(request)

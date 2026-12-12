@@ -8,11 +8,13 @@ public enum UpgradeGuard {
         let fm = FileManager.default
         let backup = paths.root.appendingPathComponent(folder)
         let journal = paths.root.appendingPathComponent("job-journal.json")
+        let previous = paths.root.appendingPathComponent("job-journal.previous.json")
         let main = [paths.settings, paths.jobLedger, paths.recentJobs, paths.glossaries, journal]
         for url in main where fm.fileExists(atPath: url.path) {
+            guard try url.resourceValues(forKeys: [.isRegularFileKey,.isSymbolicLinkKey]).isSymbolicLink == false else { throw CocoaError(.fileReadNoPermission) }
             let bytes = try Data(contentsOf: url)
             guard let object = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any] else { continue }
-            if let version = object["schemaVersion"] as? Int, version > (url == journal ? 1 : 2), url != paths.settings, url != paths.glossaries {
+            if let version = object["schemaVersion"] as? Int, version > (url == paths.settings ? AppSettings.currentSchemaVersion : 1) {
                 throw CloudResumeCheckpointError.incompatibleRecovery("不支援的資料版本，已停止寫入。")
             }
             let jobs = (object["jobs"] as? [[String: Any]] ?? []) + (object["recentJobs"] as? [[String: Any]] ?? [])
@@ -23,7 +25,8 @@ public enum UpgradeGuard {
                     throw CloudResumeCheckpointError.incompatibleRecovery("不支援服務，保留原始資料並停用寫入。\(id)")
                 }
                 if let options = snap["openAI"] as? [String: Any] {
-                    guard let mode = options["mode"] as? String, OpenAIMode(rawValue: mode) != nil else {
+                    guard let bytes = try? JSONSerialization.data(withJSONObject: options),
+                          (try? JSONDecoder().decode(OpenAIOptions.self, from: bytes)) != nil else {
                         throw CloudResumeCheckpointError.incompatibleRecovery("不支援的模式，保留原始資料。\(id)")
                     }
                 } else if snap["backendType"] as? String == "openAI", row["snapshot"] != nil || url == paths.settings {
@@ -35,7 +38,7 @@ public enum UpgradeGuard {
         let staging = paths.root.appendingPathComponent(".upgrade-" + UUID().uuidString)
         try fm.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? fm.removeItem(at: staging) }
-        var entries = main
+        var entries = main + [previous]
         for root in [paths.tempRecovery, paths.root.appendingPathComponent("Publication-Receipts")] where fm.fileExists(atPath: root.path) {
             guard try root.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == false else { throw CocoaError(.fileReadNoPermission) }
             var failure: Error?

@@ -255,9 +255,13 @@ final class OptimizationSpec20261208Batch1Tests: XCTestCase {
             silenceAwareCloudSegmentation: false
         )
         let job = TranscriptionJob(sourcePath: fixture.source.path, snapshot: snapshot)
-        let result = try await engine.run(job: job, offline: false) { _ in }
+        do {
+            _ = try await engine.run(job: job, offline: false) { _ in }
+            XCTFail("An entirely blocked recording must not publish a transcript")
+        } catch let failure as PipelineExecutionError {
+            guard case LocalMergeError.noSpeechContent = failure.underlying else { return XCTFail("Unexpected failure " + failure.localizedDescription) }
+        }
         XCTAssertFalse(calledBackupVertex.value)
-        XCTAssertEqual(result.incompleteCloudSegmentIndices, [1])
     }
 
     func testAC01_And_AC09_CrossModelFailoverThinkingLevelAndBackupMetadataProvenance() async throws {

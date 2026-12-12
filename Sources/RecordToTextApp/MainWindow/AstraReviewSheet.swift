@@ -9,7 +9,6 @@ struct AstraReviewSheet: View {
     @State private var includeTerms = false
     @State private var includeContext = false
     @State private var operation: UUID?
-    @State private var task: Task<Void, Never>?
     @State private var review: AstraReview?
     @State private var accepted = Set<Int>()
     @State private var kept = Set<Int>()
@@ -17,6 +16,15 @@ struct AstraReviewSheet: View {
     @State private var writing = false
     @State private var revision = UUID()
     @State private var sent: AudioRange?
+
+    init(model: AppViewModel, session: ReaderSession, initial: AstraReview? = nil, message: String = "") {
+        self.model = model
+        self.session = session
+        _review = State(initialValue: initial)
+        _revision = State(initialValue: session.revision)
+        _sent = State(initialValue: session.interval)
+        _status = State(initialValue: message)
+    }
 
     private var keywords: [String] {
         includeTerms ? terms.split(separator: "、").map(String.init) : []
@@ -155,9 +163,9 @@ struct AstraReviewSheet: View {
     }
 
     private func cancel() {
-        task?.cancel()
+        session.reviewTask?.cancel()
         operation = nil
-        task = nil
+        session.reviewTask = nil
         status = "已取消。若服務已收到請求，仍可能計費。"
     }
     private func send() {
@@ -168,8 +176,9 @@ struct AstraReviewSheet: View {
         sent = session.interval
         session.stop()
         status = "準備選段並等待服務回應…"
-        task = Task {
-            defer { if operation == token { operation = nil; task = nil } }
+        session.reviewTask = Task {
+            guard !Task.isCancelled, operation == token, revision == session.revision, sent == session.interval else { return }
+            defer { if operation == token { operation = nil; session.reviewTask = nil } }
             do {
                 let value = try await model.review(session, id: token, keywords: selectedTerms, background: selectedContext)
                 guard operation == token, !Task.isCancelled else { return }

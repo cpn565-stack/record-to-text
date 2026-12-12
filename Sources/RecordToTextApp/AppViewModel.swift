@@ -452,6 +452,9 @@ final class AppViewModel: ObservableObject {
         let hasLegacyLedgerCredential = legacyLedgerAPIKey != nil
         loadedSettings.googleAIStudioAPIKey = legacySettingsAPIKey ?? legacyLedgerAPIKey
 
+        if !jobPersistenceLoadBlocked {
+            PrivateJobLease.sweep(root: systemTempRoot ?? RecoveryScanner.systemTempJobsRoot(), jobs: loadedLedger.jobs)
+        }
         let jobsBeforePublicationRecovery = loadedLedger.jobs
         var didRecoverPublishedJobs = false
         do {
@@ -930,12 +933,17 @@ final class AppViewModel: ObservableObject {
 
     /// Fresh queued jobs follow the visible selection; running and checkpoint jobs
     /// keep their execution contract so we never switch an in-flight upload.
+    private var approvedRoutes = Set<UUID>()
     private func synchronizeQueuedEngineSettings() {
+        defer { approvedRoutes.removeAll() }
         var changed = false
         for index in jobs.indices where jobs[index].canUpdateQueuedEngine(activeJobID: activeJobID)
             && jobs[index].keepQueuedEngine != true {
             let previous = jobs[index].snapshot
             let next = previous.withEngineSettings(settings)
+            if previous.backendType.recipient != next.backendType.recipient || previous.outputContract != next.outputContract {
+                guard approvedRoutes.contains(jobs[index].id) else { continue }
+            }
             if previous != next {
                 jobs[index].snapshot = next
                 changed = true
@@ -2263,7 +2271,8 @@ final class AppViewModel: ObservableObject {
             $0.snapshot.backendType.recipient != next.backendType.recipient ||
             ($0.snapshot.backendType == .openAI && $0.snapshot.openAI.mode != next.openAI.mode)
         }
-        guard !affected.isEmpty else { return true }
+        let duplicateNames = pendingDuplicateIntake == nil ? [] : pendingDuplicateURLs.map(\.lastPathComponent)
+        guard !affected.isEmpty || !duplicateNames.isEmpty else { return true }
         let ids = affected.map(\.id)
         let choice: RouteChoice
         if let routeDecision { choice = routeDecision(ids) }
@@ -2272,15 +2281,20 @@ final class AppViewModel: ObservableObject {
             let dialog = NSAlert()
             dialog.messageText = "切換至 " + JobModelDisplayHelper.currentEngineSummary(next)
             let rows = affected.map { $0.displayName + " · " + $0.snapshot.backendType.recipient }
-            dialog.informativeText = rows.joined(separator: "\n") +
-                "\n\n只影響上述 \(ids.count) 筆，排除執行中、續跑及保留設定的工作。雲端會傳送音訊、詞庫與背景，可能產生費用。"
+            let pending = duplicateNames.map { $0 + " · 待確認的重複項目" }
+            dialog.informativeText = (rows + pending).joined(separator: "\n") +
+                "\n\n只影響上述 \(ids.count + duplicateNames.count) 筆，排除執行中、續跑及保留設定的工作。雲端會傳送音訊、詞庫與背景，可能產生費用。"
             dialog.addButton(withTitle: "僅供新錄音")
-            dialog.addButton(withTitle: "一併套用到這 \(ids.count) 筆")
+            dialog.addButton(withTitle: "一併套用到這 \(ids.count + duplicateNames.count) 筆")
             dialog.addButton(withTitle: "取消")
             let result = dialog.runModal()
             choice = result == .alertFirstButtonReturn ? .future : result == .alertSecondButtonReturn ? .apply : .cancel
         }
         guard choice != .cancel else { return false }
+        if choice == .apply {
+            approvedRoutes = Set(ids)
+            pendingDuplicateIntake?.synchronizeEngineSettings(from: next)
+        }
         if choice == .future {
             for i in jobs.indices where ids.contains(jobs[i].id) { jobs[i].keepQueuedEngine = true }
             persistJobs()
@@ -2865,10 +2879,12 @@ final class AppViewModel: ObservableObject {
         setSleepAfterCompletion(false)
         cancelIdleEngineRelease()
         isTerminating = true
+        cancelAudioBatch()
+        reader?.close()
         refreshDockBadge()
         terminationGeneration += 1
         manualDrainRequested = false
-        let preserveNetworkQueue = queuePausedForRecovery || jobs.contains { $0.networkRecovery?.state == .waiting || $0.networkRecovery?.state == .retrying || $0.serviceRecovery != nil }
+        let preserveNetworkQueue = queuePausedForRecovery || jobs.contains { ($0.snapshot.backendType == .openAI && !$0.stage.isTerminal) || $0.networkRecovery?.state == .waiting || $0.networkRecovery?.state == .retrying || $0.serviceRecovery != nil }
         for index in jobs.indices where jobs[index].stage == .queued && !preserveNetworkQueue {
             jobs[index].stage = .cancelled
             jobs[index].completedAt = Date()
@@ -3190,6 +3206,8 @@ final class AppViewModel: ObservableObject {
                     "來源切片：\(sourceSlice.displayName)，將依佇列順序逐段處理。"
                 )
             }
+            if snapshot.backendType.recipient != settings.backendType.recipient ||
+                snapshot.outputContract != snapshot.withEngineSettings(settings).outputContract { job.keepQueuedEngine = true }
             jobs.append(job)
         }
 

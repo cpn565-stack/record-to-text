@@ -65,6 +65,7 @@ struct ReadingText: NSViewRepresentable {
 struct TranscriptReader: View {
     @ObservedObject var viewModel: AppViewModel
     @ObservedObject var session: ReaderSession
+    @State private var quickLook: URL?
     @FocusState private var focused: Bool
     @FocusState private var playerFocused: Bool
 
@@ -94,8 +95,9 @@ struct TranscriptReader: View {
                             Text(HistoryRowPresentation(summary: session.job).status).font(.callout).foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Button("搜尋", systemImage: "magnifyingglass") { session.finding = true; focused = true }.keyboardShortcut("f")
+                        Button("搜尋", systemImage: "magnifyingglass") { session.finding = true; Task { @MainActor in focused = true } }.keyboardShortcut("f")
                         Menu("更多") {
+                            Button("快速查看") { quickLook = session.doc.file }
                             Button("重新載入") { viewModel.read(session.job) }
                             Button("打開文字檔") { viewModel.openOutput(for: session.job) }
                             Button("在 Finder 顯示") { viewModel.revealOutput(for: session.job) }
@@ -132,6 +134,7 @@ struct TranscriptReader: View {
                 }.padding(18)
             }
         }
+        .transcriptQuickLookPreview($quickLook)
         .onExitCommand { if session.finding { session.finding = false } else { viewModel.leaveReader() } }
         .sheet(isPresented: $session.reviewing) {
             AstraReviewSheet(model: viewModel, session: session)

@@ -81,7 +81,7 @@ struct MainView: View {
         .sheet(isPresented: Binding(get: { viewModel.confirmingAudio }, set: { if !$0 { viewModel.cancelAudioBatch() } })) {
             AudioBatchSheet(model: viewModel)
         }
-        .onDisappear { viewModel.reader?.stop() }
+        .onDisappear { viewModel.reader?.stop(); viewModel.reader?.reviewTask?.cancel() }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             ZStack(alignment: .bottom) {
                 if showsQueueActionBar {

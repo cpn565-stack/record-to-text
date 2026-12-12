@@ -37,6 +37,7 @@ import UniformTypeIdentifiers
     private var undoStack = [String]()
     private var redoStack = [String]()
     private var player: AVAudioPlayer?
+    var reviewTask: Task<Void,Never>?
     private var timer: Task<Void, Never>?
     private var audioTask: Task<Void, Never>?
     private var searchTask: Task<Void, Never>?
@@ -145,7 +146,15 @@ import UniformTypeIdentifiers
         player?.currentTime = position / 1000
     }
     func stop() { timer?.cancel(); player?.pause(); playing = false }
-    func close() { stop(); searchTask?.cancel(); audioTask?.cancel(); player = nil }
+    func close() {
+        stop()
+        reviewTask?.cancel()
+        reviewTask = nil
+        reviewing = false
+        searchTask?.cancel()
+        audioTask?.cancel()
+        player = nil
+    }
     func play(clip: Bool = false) {
         if playing && !clip { stop(); return }
         guard let player, !clip || interval != nil else { return }
