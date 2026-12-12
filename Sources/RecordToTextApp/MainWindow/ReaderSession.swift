@@ -9,7 +9,8 @@ import UniformTypeIdentifiers
     let job: RecentJobSummary
     let doc: ReadingDocument
     let externalChange: Bool
-    @Published var text: String
+    @Published private(set) var text: String
+    private(set) var pages: [NSRange]
     @Published var query = "" { didSet { search() } }
     @Published var finding = false
     @Published var hits = [NSRange]()
@@ -42,7 +43,7 @@ import UniformTypeIdentifiers
     private var audioTask: Task<Void, Never>?
     private var searchTask: Task<Void, Never>?
     var activityChanged: () -> Void = {}
-    var dirty: Bool { text != saved }
+    var dirty: Bool { !text.utf8.elementsEqual(saved.utf8) }
     var blocksSleep: Bool { editing || saving || reviewing || dirty }
     var canUndo: Bool { !undoStack.isEmpty }
     var canRedo: Bool { !redoStack.isEmpty }
@@ -55,16 +56,15 @@ import UniformTypeIdentifiers
         return (text as NSString).substring(with: selection)
     }
     var displayRange: NSRange {
-        if text == doc.text, doc.pages.indices.contains(page) {
-            return NSUnionRange(doc.pages[page], selection)
-        }
-        return NSRange(location: 0, length: text.utf16.count)
+        guard pages.indices.contains(page) else { return NSRange(location: 0, length: 0) }
+        return NSUnionRange(pages[page], selection)
     }
 
     init(job: RecentJobSummary, document: ReadingDocument) {
         self.job = job
         doc = document
         text = document.text
+        pages = document.pages
         saved = document.text
         externalChange = job.evidence.map { $0.outputHash != document.version } ?? false
         if externalChange { message = "檔案曾變更，請手動選擇原音範圍。" }
@@ -128,9 +128,15 @@ import UniformTypeIdentifiers
         seek(Double(start))
     }
     func locate() {
-        guard !externalChange, text == doc.text, job.cloudDiagnostics?.timestampNotice == nil,
+        guard !externalChange, text.utf8.elementsEqual(doc.text.utf8), job.cloudDiagnostics?.timestampNotice == nil,
               let anchor = doc.anchors.last(where: { $0.offset <= selection.location }) else {
             origin = "請手動選擇範圍"; return
+        }
+        if job.backendType == .openAI, job.modelID == OpenAIMode.deep.rawValue,
+           let estimate = doc.estimatedTurnStart(at: selection.location),
+           estimate >= max(lower, anchor.range.start), estimate < min(upper, anchor.range.end) {
+            setRange(AudioRange(estimate, min(upper, anchor.range.end)), label: "約從發言起點到段末")
+            return
         }
         let actual = job.cloudDiagnostics?.segments.first {
             abs($0.startSeconds * 1000 - Double(anchor.range.start)) <= 500 &&
@@ -138,8 +144,10 @@ import UniformTypeIdentifiers
         }
         if let actual {
             setRange(AudioRange(Int((actual.startSeconds * 1000).rounded()), Int((actual.endSeconds * 1000).rounded())), label: "實際切段")
-        } else {
+        } else if anchor.range.start >= lower && anchor.range.end <= upper {
             setRange(anchor.range, label: "稿件標題 · 約")
+        } else {
+            origin = "請手動選擇範圍"
         }
     }
     func seek(_ ms: Double) {
@@ -181,21 +189,26 @@ import UniformTypeIdentifiers
         searchTask?.cancel()
         hits = []
         hit = 0
-        let q = query, content = text
+        let q = query, content = text, initialSelection = selection
         guard !q.isEmpty else { return }
         searchTask = Task { [weak self] in
             let worker = Task.detached { try ReadingDocument.hits(q, in: content) }
             let found = try? await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
             guard !Task.isCancelled, let self else { return }
             hits = found ?? []
-            jump(0)
+            if !editing && !reviewing && selection == initialSelection { jump(0) }
         }
     }
     func jump(_ step: Int) {
         guard !hits.isEmpty else { return }
         hit = (hit + step + hits.count) % hits.count
         selection = hits[hit]
-        page = doc.pages.lastIndex(where: { $0.location <= selection.location }) ?? 0
+        page = pages.lastIndex(where: { $0.location <= selection.location }) ?? 0
+    }
+    func choosePage(_ number: Int) {
+        guard pages.indices.contains(number) else { return }
+        selection = NSRange(location: pages[number].location, length: 0)
+        page = number
     }
     func edit(_ replacement: String) {
         guard let range = Range(selection, in: text) else { return }
@@ -203,10 +216,14 @@ import UniformTypeIdentifiers
     }
     func change(_ value: String, remember: Bool = true) {
         if remember { undoStack.append(text); redoStack.removeAll() }
+        let offset = min(selection.location, value.utf16.count)
+        pages = ReadingDocument.pageRanges(in: value)
         text = value
         revision = UUID()
-        page = 0
-        selection = .init(location: 0, length: 0)
+        page = pages.lastIndex(where: { $0.location <= offset }) ?? 0
+        let insertion = offset < value.utf16.count
+            ? (value as NSString).rangeOfComposedCharacterSequence(at: offset).location : offset
+        selection = .init(location: insertion, length: 0)
         activityChanged()
         search()
     }

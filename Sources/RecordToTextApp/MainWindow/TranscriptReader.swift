@@ -129,13 +129,10 @@ struct TranscriptReader: View {
                     if !session.message.isEmpty { Text(session.message).font(.callout).textSelection(.enabled).lineLimit(2).help(session.message) }
                     ReadingText(session: session).clipShape(RoundedRectangle(cornerRadius: 8))
                     HStack {
-                        if session.doc.pages.count > 1 && session.text == session.doc.text {
-                            Picker("頁", selection: $session.page) {
-                                ForEach(session.doc.pages.indices, id: \.self) { Text("\($0+1)").tag($0) }
-                            }.frame(width: 90).onChange(of: session.page) { _, page in
-                                let range = session.doc.pages[page]
-                                if !NSLocationInRange(session.selection.location, range) { session.selection = .init(location: range.location, length: 0) }
-                            }
+                        if session.pages.count > 1 {
+                            Picker("頁", selection: Binding(get: { session.page }, set: session.choosePage)) {
+                                ForEach(session.pages.indices, id: \.self) { Text("\($0+1)").tag($0) }
+                            }.frame(width: 90)
                         }
                         Button("校訂選文") { session.editDraft = session.selected; session.editing = true }
                         Button("復原") { session.undo() }.disabled(!session.canUndo)
@@ -195,7 +192,7 @@ struct TranscriptReader: View {
             }.labelStyle(.iconOnly)
             HStack {
                 Text(session.origin).font(.caption)
-                Button("依標題定位") { session.locate() }
+                Button("依時間定位") { session.locate() }
                 rangeField("起", $session.start)
                 rangeField("訖", $session.end)
                 Button("重播選段") { session.play(clip: true) }.disabled(session.interval == nil)
