@@ -117,6 +117,36 @@ final class CloudResumeCheckpointTests: XCTestCase {
         }
     }
 
+    func testRejectChangedSliceMissingSourceAndCrossContractResume() throws {
+        let f = try makeFixture()
+        let slice = TranscriptionSourceSlice(startSeconds: 0.1, durationSeconds: 2400, partIndex: 2, partCount: 2)
+        let moved = TranscriptionJob(id: f.job.id, sourcePath: f.job.sourcePath,
+                                     snapshot: f.job.snapshot, sourceSlice: slice)
+        XCTAssertThrowsError(try CloudJobContinuation.make(from: moved, paths: f.paths))
+        var service = AppSettings.defaultValue()
+        service.backendType = .openAI
+        service.openAI.enableDeep = true
+        for mode in OpenAIMode.allCases {
+            service.openAI.mode = mode
+            XCTAssertThrowsError(try CloudJobContinuation.make(from: f.job, paths: f.paths, preferredCloudSettings: service)) {
+                XCTAssertTrue($0.localizedDescription.contains("從頭轉錄"))
+            }
+            var openAIJob = f.job
+            openAIJob.snapshot = f.job.snapshot.withEngineSettings(service)
+            var other = service
+            other.openAI.mode = mode == .standard ? .deep : .standard
+            XCTAssertThrowsError(try CloudJobContinuation.make(from: openAIJob, paths: f.paths, preferredCloudSettings: other)) {
+                XCTAssertTrue($0.localizedDescription.contains("從頭轉錄"))
+            }
+        }
+        XCTAssertNotNil(try CloudJobContinuation.make(from: f.job, paths: f.paths).resumeFromRecoveryDirectory)
+        try FileManager.default.removeItem(at: f.job.sourceURL)
+        XCTAssertThrowsError(try CloudJobContinuation.make(from: f.job, paths: f.paths)) {
+            XCTAssertTrue($0.localizedDescription.contains("找不到原始錄音"))
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: f.recoveryDirectory.path))
+    }
+
     func testBlankCompletedSegmentIsNotReusable() throws {
         let fixture = try makeFixture(firstTranscript: "   \n")
         XCTAssertThrowsError(

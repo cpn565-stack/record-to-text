@@ -101,6 +101,19 @@ final class WorkspaceNativeVisualTests: XCTestCase {
                     name: "active-\(Int(size.width))x\(Int(size.height))-\(theme)", exportDirectory: exportDirectory)
             }
         }
+        // Keep a real queue bar pinned while exercising a tall document. The
+        // final result row has actions, so a clipped bottom is visible in PNGs.
+        let waiting = (0..<12).map { _ in TranscriptionJob(sourcePath: source.path, snapshot: snapshot) }
+        model.installSnapshotFixture(jobs: [active] + waiting + Array(completed.prefix(5)), activeJobID: active.id, recentJobs: [])
+        for size in [NSSize(width: 760, height: 680), NSSize(width: 900, height: 780), NSSize(width: 1200, height: 900)] {
+            for (theme, appearance) in appearances {
+                for (position, fraction) in [("middle", CGFloat(0.5)), ("bottom", CGFloat(1))] {
+                    try await render(model, size: size, appearance: appearance,
+                        name: "scroll-\(position)-\(Int(size.width))x\(Int(size.height))-\(theme)",
+                        exportDirectory: exportDirectory, scrollFraction: fraction)
+                }
+            }
+        }
         model.installSnapshotFixture(jobs: [warning], activeJobID: nil, recentJobs: [])
         try await render(model, size: NSSize(width: 760, height: 680), appearance: .accessibilityHighContrastDarkAqua,
             name: "warning-760x680-high-contrast-appearance-attempt", exportDirectory: exportDirectory)
@@ -179,7 +192,7 @@ final class WorkspaceNativeVisualTests: XCTestCase {
     }
 
     private func render(_ model: AppViewModel, size: NSSize, appearance: NSAppearance.Name,
-                        name: String, exportDirectory: URL?, content: AnyView? = nil) async throws {
+                        name: String, exportDirectory: URL?, content: AnyView? = nil, scrollFraction: CGFloat? = nil) async throws {
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
             styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -199,6 +212,36 @@ final class WorkspaceNativeVisualTests: XCTestCase {
         // Let background availability and the native layout settle; no engine is running.
         try await Task.sleep(for: .milliseconds(450))
         hosting.layoutSubtreeIfNeeded()
+        if let scrollFraction {
+            var candidates: [NSScrollView] = []
+            func collect(_ view: NSView) {
+                if let scroll = view as? NSScrollView { candidates.append(scroll) }
+                view.subviews.forEach(collect)
+            }
+            collect(hosting)
+            let scroll = try XCTUnwrap(candidates.max { $0.contentSize.height < $1.contentSize.height })
+            let document = try XCTUnwrap(scroll.documentView)
+            let fraction = document.isFlipped ? scrollFraction : 1 - scrollFraction
+            // A SwiftUI safe-area inset can extend the clip's native range
+            // beyond documentHeight - viewportHeight. Ask AppKit for both ends.
+            func target() -> CGFloat {
+                let clip = scroll.contentView
+                var proposal = clip.bounds
+                proposal.origin.y = -document.bounds.height
+                let low = clip.constrainBoundsRect(proposal).minY
+                proposal.origin.y = document.bounds.height
+                let high = clip.constrainBoundsRect(proposal).minY
+                XCTAssertGreaterThan(high - low, 100, name)
+                return low + (high - low) * fraction
+            }
+            for _ in 0..<2 {
+                scroll.contentView.scroll(to: NSPoint(x: 0, y: target()))
+                scroll.reflectScrolledClipView(scroll.contentView)
+                try await Task.sleep(for: .milliseconds(100))
+                hosting.layoutSubtreeIfNeeded()
+            }
+            XCTAssertEqual(scroll.contentView.bounds.minY, target(), accuracy: 2, name)
+        }
         let bitmap = try XCTUnwrap(hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds))
         hosting.cacheDisplay(in: hosting.bounds, to: bitmap)
         let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))

@@ -24,6 +24,10 @@ final class OpenAIIntegrationTests: XCTestCase {
         await model.waitForCredentialLoading()
         model.setSetting(\.backendType, to: .localQwen)
         model.addFiles([root.appendingPathComponent("keep.wav")])
+        model.routeDecision = { _ in .cancel }
+        model.selectQuickTranscriptionChoice(.openAIText)
+        XCTAssertEqual(model.settings.backendType, .localQwen)
+        XCTAssertEqual(model.jobs.first?.snapshot.backendType, .localQwen)
         model.routeDecision = { _ in .future }
         model.selectQuickTranscriptionChoice(.openAIText)
         model.addFiles([root.appendingPathComponent("change.wav")])

@@ -206,6 +206,32 @@ final class WorkspacePresentationTests: XCTestCase {
     }
 
     func testR3FrozenPreview() async throws { try await checkCleanup(fail: false) }
+    func testStartupCountsDuplicateRecoveryOnceAndOnlyManualScanOpensSheet() async throws {
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = ApplicationPaths(root: root.appendingPathComponent("State"))
+        let temp = root.appendingPathComponent("Temp")
+        try paths.createDirectories()
+        let name = UUID().uuidString
+        for base in [paths.tempRecovery, temp] {
+            try FileManager.default.createDirectory(at: base.appendingPathComponent(name), withIntermediateDirectories: true)
+        }
+        let model = AppViewModel(paths: paths, systemTempRoot: temp, credentialStore: WorkspaceTestCredentialStore())
+        await model.waitForCredentialLoading()
+        model.setSetting(\.showNotificationWhenCompleted, to: false)
+        try await TestSupport.eventually { model.recoveryScanReport != nil && !model.isRecoveryScanRunning }
+        XCTAssertEqual(model.recoveryScanReport?.items.count, 2)
+        XCTAssertEqual(model.recoveryMessage, "1 個暫存目錄")
+        XCTAssertFalse(model.isRecoveryScanPresented)
+        model.completeOnboarding()
+        XCTAssertFalse(model.isRecoveryScanPresented)
+        model.refreshRecoveryScan()
+        try await TestSupport.eventually { !model.isRecoveryScanRunning }
+        XCTAssertTrue(model.isRecoveryScanPresented)
+        XCTAssertEqual(model.recoveryMessage, "1 個暫存目錄")
+        model.dismissRecoveryScan()
+        await model.stopAllForTermination()
+    }
     func testR4RequiresCommittedJournal() async throws { try await checkCleanup(fail: true) }
     func testRecoverySheetFreezesAndConsumesItsOwnPreview() async throws {
         try await checkCleanup(fail: false, recoverySheet: true)

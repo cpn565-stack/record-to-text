@@ -2247,9 +2247,15 @@ final class AppViewModel: ObservableObject {
         }
         var local = settings
         local.backendType = .openAI
-        let runtime = try RuntimeEnvironment.resolve(paths: paths, settings: local, bundledHelperURL: bundledHelperURL,
-            bundledFFmpegURL: bundledFFmpegURL, bundledFFprobeURL: bundledFFprobeURL, includeSystemAudioTools: includeSystemAudioTools)
-        let data = try await OpenAIAudio.prepareReview(source: source, identity: identity, clip: clip, runtime: runtime, paths: paths)
+        // Clip review never performs the full transcript's OpenCC conversion.
+        func tool(_ component: RuntimeComponent) throws -> URL {
+            try RuntimeEnvironment.resolveComponent(component, paths: paths, settings: local,
+                bundledHelperURL: bundledHelperURL, bundledFFmpegURL: bundledFFmpegURL,
+                bundledFFprobeURL: bundledFFprobeURL, includeSystemAudioTools: includeSystemAudioTools,
+                fileManager: fileManager)
+        }
+        let data = try await OpenAIAudio.prepareReview(source: source, identity: identity, clip: clip,
+            ffmpeg: tool(.ffmpeg), ffprobe: tool(.ffprobe), paths: paths)
         try await Task.detached { try doc.verify() }.value
         try check()
         let client = OpenAIClient(key: key, transport: openAITransport, allowance: .init(options.budgetUSD))

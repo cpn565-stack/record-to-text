@@ -67,7 +67,8 @@ public struct OpenAIExecution: Sendable {
         else { throw OpenAIError.authorization }
         let snapshot = scope.snapshot
         do {
-            let data = try await OpenAIAudio.validated(url, ms: range.duration, runtime: runtime, mode: snapshot.openAI.mode)
+            let data = try await OpenAIAudio.validated(url, ms: range.duration, ffmpeg: runtime.ffmpeg,
+                                                       ffprobe: runtime.ffprobe, mode: snapshot.openAI.mode)
             switch snapshot.openAI.mode {
             case .standard: return try await client.standard(data, snapshot: snapshot, range: range, budget: budget)
             case .deep: return try await client.deep(data, snapshot: snapshot, range: range, budget: budget)
