@@ -18,6 +18,9 @@ public enum CloudJobContinuation {
         preferredCloudSettings: AppSettings? = nil,
         preservedSnapshot: JobSnapshot? = nil
     ) throws -> TranscriptionJob {
+        guard original.unverifiedCheckpoint != true else {
+            throw CloudResumeCheckpointError.incompatibleRecovery("先從復原掃描取回部分稿。檢查點無法核對，如需從頭轉錄請另建工作。")
+        }
         guard FileManager.default.fileExists(atPath: original.sourcePath) else {
             throw CloudResumeCheckpointError.incompatibleRecovery("找不到原始錄音")
         }

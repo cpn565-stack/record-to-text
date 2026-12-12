@@ -108,6 +108,61 @@ final class OpenAIServiceTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: store.journalURL), unknown)
     }
 
+    func testAtomicRollbackPreservesNewerFilesAndRejectsTampering() async throws {
+        let sandbox = try TestSupport.makeTemporaryDirectory()
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: sandbox) }
+        let paths = ApplicationPaths(root: sandbox.appendingPathComponent("Support"))
+        try paths.createDirectories()
+        let store = JobPersistenceStore(ledgerURL: paths.jobLedger, recentURL: paths.recentJobs)
+        try store.write(.init(revision: 52, jobs: [], recentJobs: [], recentHistoryLimit: 10))
+        try AtomicFileWriter.writeText(#"{"backendType":"vertexAI","googleAIStudioAPIKey":"fixture"}"#, to: paths.settings)
+        try AtomicFileWriter.writeText("old", to: paths.tempRecovery.appendingPathComponent("part.txt"))
+        try AtomicFileWriter.writeText("excluded", to: paths.tempRecovery.appendingPathComponent("test.wav"))
+        try UpgradeGuard.prepare(paths)
+        try store.write(.init(revision: 53, jobs: [], recentJobs: [], recentHistoryLimit: 10))
+        try AtomicFileWriter.writeText(#"{"backendType":"openAI"}"#, to: paths.settings)
+        try AtomicFileWriter.writeText("newer", to: paths.root.appendingPathComponent("new.txt"))
+        let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("scripts/restore-reader-backup.py")
+        func run(_ restore: Bool) async throws -> Int32 {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+            process.arguments = [script.path, "--root", paths.root.path] + (restore ? ["--restore"] : [])
+            process.standardOutput = FileHandle.nullDevice
+            let errors = Pipe()
+            process.standardError = errors
+            try process.run()
+            while process.isRunning { try await Task.sleep(for: .milliseconds(20)) }
+            if process.terminationStatus != 0 {
+                print(String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self))
+            }
+            return process.terminationStatus
+        }
+        let manifestURL = paths.root.appendingPathComponent(UpgradeGuard.folder).appendingPathComponent("backup-index.json")
+        let index = try JSONSerialization.jsonObject(with: Data(contentsOf: manifestURL)) as? [String: Any]
+        let files = try XCTUnwrap(index?["files"] as? [String: String])
+        XCTAssertEqual(Set(files.keys), ["Temp-Recovery/part.txt", "settings.json", "job-ledger.json", "recent-jobs.json", "job-journal.json"])
+        let dry = try await run(false)
+        XCTAssertEqual(dry, 0)
+        XCTAssertEqual(try store.recover(repairOutputs: false)?.revision, 53)
+        let backup = paths.root.appendingPathComponent(UpgradeGuard.folder)
+        let piece = backup.appendingPathComponent("Temp-Recovery/part.txt")
+        try AtomicFileWriter.writeText("altered", to: piece)
+        let invalid = try await run(false)
+        XCTAssertNotEqual(invalid, 0)
+        try AtomicFileWriter.writeText("old", to: piece)
+        let restored = try await run(true)
+        XCTAssertEqual(restored, 0)
+        XCTAssertEqual(try store.recover(repairOutputs: false)?.revision, 52)
+        XCTAssertEqual(try String(contentsOf: paths.settings), #"{"backendType":"vertexAI"}"#)
+        XCTAssertFalse(fm.fileExists(atPath: paths.tempRecovery.appendingPathComponent("test.wav").path))
+        let newer = try XCTUnwrap(fm.contentsOfDirectory(at: sandbox, includingPropertiesForKeys: nil)
+            .first { $0.lastPathComponent.hasPrefix("Support.after-reader-") })
+        XCTAssertEqual(try String(contentsOf: newer.appendingPathComponent("new.txt")), "newer")
+        XCTAssertTrue(fm.fileExists(atPath: newer.appendingPathComponent("Temp-Recovery/test.wav").path))
+    }
+
     func testUnknownBackendAndSafeBackup() throws {
         let root = try TestSupport.makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }

@@ -277,7 +277,7 @@ final class AppViewModel: ObservableObject {
     /// restart needs another explicit click, even if its journal was durable.
     private var authorizedContinuations = Set<UUID>()
     private var terminatingForNetwork = Set<UUID>()
-    private var isTerminating = false
+    private(set) var isTerminating = false
     private var terminationGeneration: UInt64 = 0
     var queuePausedForNetwork: Bool {
         jobs.contains { $0.stage == .interrupted && $0.networkRecovery != nil && $0.networkRecovery?.state != .resolved }
@@ -452,9 +452,6 @@ final class AppViewModel: ObservableObject {
         let hasLegacyLedgerCredential = legacyLedgerAPIKey != nil
         loadedSettings.googleAIStudioAPIKey = legacySettingsAPIKey ?? legacyLedgerAPIKey
 
-        if !jobPersistenceLoadBlocked {
-            PrivateJobLease.sweep(root: systemTempRoot ?? RecoveryScanner.systemTempJobsRoot(), jobs: loadedLedger.jobs)
-        }
         let jobsBeforePublicationRecovery = loadedLedger.jobs
         var didRecoverPublishedJobs = false
         do {
@@ -463,6 +460,9 @@ final class AppViewModel: ObservableObject {
         } catch {
             startupMessages.append("輸出發布紀錄核對失敗，已保留原檔：\(error.localizedDescription)")
         }
+        let unresolved = jobPersistenceLoadBlocked ? Set<UUID>() : PrivateJobLease.sweep(
+            root: systemTempRoot ?? RecoveryScanner.systemTempJobsRoot(), paths: paths, jobs: loadedLedger.jobs)
+        if !unresolved.isEmpty { startupMessages.append("有未能重建的檢查點，請從復原掃描取回部分稿。") }
         var summaries = loadedRecentJobs.jobs
         var didInterruptJobs = false
         for index in loadedLedger.jobs.indices where loadedLedger.jobs[index].stage.isTerminal {
@@ -503,7 +503,10 @@ final class AppViewModel: ObservableObject {
                     var recovery = interruptedJob.networkRecovery ?? .init(state: .paused,
                         waitedSeconds: 0, remainingWaitSeconds: 300, segmentIndex: 1, segmentCount: 1,
                         completedSegmentCount: 0, resultUnknown: true)
-                    recovery.state = .paused; recovery.stopReason = .appRestarted
+                    recovery.state = .paused
+                    recovery.stopReason = .appRestarted
+                    if interruptedJob.snapshot.backendType == .openAI { recovery.resultUnknown = true }
+                    if unresolved.contains(interruptedJob.id) { loadedLedger.jobs[index].unverifiedCheckpoint = true }
                     loadedLedger.jobs[index].networkRecovery = recovery
                 }
                 let resolvedDirectory = paths.resolveCloudRecoveryDirectory(
@@ -518,7 +521,8 @@ final class AppViewModel: ObservableObject {
                 }
                 loadedLedger.jobs[index].failure = JobFailure(
                     stage: .interrupted,
-                    userMessage: "上次雲端工作尚未完成，已保留工作；請手動重新嘗試或續跑。",
+                    userMessage: interruptedJob.snapshot.backendType == .openAI ? OpenAIError.unknown.localizedDescription
+                        : "上次雲端工作尚未完成，已保留工作；請手動重新嘗試或續跑。",
                     technicalDetails: "Cloud job interrupted by app restart.",
                     recoverable: true,
                     recoveryDirectory: resolvedDirectory?.path,
@@ -2555,14 +2559,36 @@ final class AppViewModel: ObservableObject {
             retryJob(id, usingCurrentSettings: true)
             return
         }
+        let paths = paths
+        let prepare: @Sendable () throws -> TranscriptionJob = {
+            try CloudJobContinuation.make(from: original, paths: paths,
+                preferredCloudSettings: preferredCloudSettings, preservedSnapshot: preservedSnapshot)
+        }
+        if paths.resolveCloudRecoveryDirectory(jobID: id, explicitRecoveryPath: original.failure?.recoveryDirectory,
+            inheritedRecoveryPath: original.resumeFromRecoveryDirectory, requireManifest: true) != nil {
+            // Reading checkpoints can require hashing hours of original audio.
+            let generation = terminationGeneration
+            continuationInFlight.insert(original.id)
+            Task { [weak self] in
+                let result = await Task.detached(priority: .userInitiated) { try prepare() }.result
+                guard let self else { return }
+                self.continuationInFlight.remove(original.id)
+                guard !self.isTerminating, generation == self.terminationGeneration,
+                      !self.isUnsuccessfulCleanupRunning else { return }
+                self.enqueueContinuation(result, from: original, permittingMissingPrompt: permittingMissingPrompt)
+            }
+        } else {
+            enqueueContinuation(Result { try prepare() }, from: original, permittingMissingPrompt: permittingMissingPrompt)
+        }
+    }
+
+    private func enqueueContinuation(_ result: Result<TranscriptionJob,Error>, from original: TranscriptionJob,
+                                     permittingMissingPrompt: Bool) {
+        let id = original.id
+        guard let index = jobs.firstIndex(of: original) else { return }
         let continuation: TranscriptionJob
         do {
-            let recomputed = try CloudJobContinuation.make(
-                from: original,
-                paths: paths,
-                preferredCloudSettings: preferredCloudSettings,
-                preservedSnapshot: preservedSnapshot
-            )
+            let recomputed = try result.get()
             if let existing = original.cloudContinuationID,
                let queuedIndex = jobs.firstIndex(where: { $0.id == existing && $0.stage == .queued })
             {

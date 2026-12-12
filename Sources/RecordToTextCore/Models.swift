@@ -1127,6 +1127,7 @@ public struct TranscriptionJob: Codable, Equatable, Identifiable, Sendable {
     public var verifiedRecording: RecordingID?
     public var keepQueuedEngine: Bool?
     public var checkpointOwnerID: UUID?
+    public var unverifiedCheckpoint: Bool?
     public var continuationParentJobID: UUID?
     public var continuationPending: Bool?
     /// A completed descendant may be pruned from history. Keep its receipt on

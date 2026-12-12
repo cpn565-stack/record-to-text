@@ -185,7 +185,8 @@ final class WorkspaceNativeVisualTests: XCTestCase {
         window.isReleasedWhenClosed = false
         window.appearance = NSAppearance(named: appearance)
         let hosting = NSHostingView(rootView: (content ?? AnyView(MainView(viewModel: model)))
-            .tint(AppColors.accent).frame(width: size.width, height: size.height))
+            .tint(AppColors.accent).frame(width: size.width, height: size.height)
+            .background(Color(nsColor: .windowBackgroundColor)))
         hosting.frame = NSRect(origin: .zero, size: size)
         let container = NSView(frame: hosting.frame)
         container.addSubview(hosting)

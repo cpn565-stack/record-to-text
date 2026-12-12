@@ -90,6 +90,7 @@ struct RecordToTextApp: App {
     @NSApplicationDelegateAdaptor(RecordToTextAppDelegate.self)
     private var appDelegate
 
+    @Environment(\.openWindow) private var openWindow
     @StateObject private var viewModel = AppViewModel(openAIStore: KeychainGoogleAIStudioCredentialStore(account: "openai-api-key"))
 
     var body: some Scene {
@@ -99,6 +100,20 @@ struct RecordToTextApp: App {
                 .frame(minWidth: 760, minHeight: 680)
                 .onAppear {
                     appDelegate.viewModel = viewModel
+                }
+                .onDisappear {
+                    guard !viewModel.isTerminating, let reader = viewModel.reader else { return }
+                    reader.stop()
+                    reader.reviewTask?.cancel()
+                    // Keep the single window and its editing session available after
+                    // cancelling a close or if an asynchronous save fails.
+                    viewModel.leaveReader()
+                    if viewModel.reader === reader {
+                        Task { @MainActor in
+                            await Task.yield()
+                            if viewModel.reader === reader { openWindow(id: "main") }
+                        }
+                    }
                 }
         }
         .defaultSize(width: 900, height: 780)
@@ -115,7 +130,7 @@ struct RecordToTextApp: App {
                     viewModel.startQueuedJobs()
                 }
                 .keyboardShortcut(.return, modifiers: .command)
-                .disabled(!viewModel.hasQueuedJobs || viewModel.isWaitingForStartup)
+                .disabled(!viewModel.hasQueuedJobs || viewModel.isWaitingForStartup || viewModel.reader != nil)
 
                 Button("取消目前工作") {
                     viewModel.cancelCurrentJob()

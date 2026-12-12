@@ -2,7 +2,7 @@ import XCTest
 @testable import RecordToTextCore
 @testable import RecordToTextApp
 
-private final class IsolatedKey: GoogleAIStudioCredentialStoring, @unchecked Sendable {
+final class IsolatedKey: GoogleAIStudioCredentialStoring, @unchecked Sendable {
     func loadAPIKey() throws -> String? { nil }
     func saveAPIKey(_ apiKey: String?) throws {}
 }
@@ -18,7 +18,7 @@ struct OpenAIFixture {
         try .init(scope: OpenAIScope(job: job ?? self.job, duration: Double(scope.range.duration)/1000, identity: scope.identity),
                   client:.init(key:"test-secret", transport:mock))
     }
-    init(root: URL, seconds: Int, mode: OpenAIMode = .standard, limit: Double = 1200) async throws {
+    init(root: URL, seconds: Int, mode: OpenAIMode = .standard, limit: Double = 1200, silent: Bool = false) async throws {
         self.root = root
         paths = ApplicationPaths(root:root.appendingPathComponent("Support"))
         try paths.createDirectories()
@@ -28,7 +28,7 @@ struct OpenAIFixture {
         }
         let url = root.appendingPathComponent("私人錄音.wav")
         _ = try await ProcessRunner().run(executableURL:runtime.ffmpeg, arguments:[
-            "-nostdin","-loglevel","error","-f","lavfi","-i","sine=frequency=440:sample_rate=16000","-t",String(seconds),url.path])
+            "-nostdin","-loglevel","error","-f","lavfi","-i",silent ? "anullsrc=r=16000:cl=mono" : "sine=frequency=440:sample_rate=16000","-t",String(seconds),url.path])
         var options = OpenAIOptions()
         options.mode = mode
         options.enableDeep = mode == .deep
@@ -58,6 +58,8 @@ final class OpenAIPipelineTests: XCTestCase {
         XCTAssertFalse(content.contains("未說的專名"))
         XCTAssertFalse(content.contains("講者"))
         XCTAssertEqual(result.evidence?.source,f.scope.identity)
+        XCTAssertEqual(result.cloudDiagnostics?.segments.first?.generationRequestCount, 1)
+        XCTAssertEqual(result.cloudDiagnostics?.segments.first?.attempts?.last?.httpStatus, 200)
         let requests = await mock.requests
         XCTAssertEqual(requests.count,1)
         let req = try XCTUnwrap(requests.first)

@@ -502,6 +502,14 @@ enum JobDebugClipboard {
             "模型：\(job.cloudModelSummary ?? job.snapshot.requestedModelID)",
             "狀態：\(job.stage == .completed ? job.resolvedOutputCompleteness.completionLabel : job.stage.displayName)"
         ]
+        if job.snapshot.backendType == .openAI {
+            // Restrict clipboard content to application-generated fields and counters.
+            for (index, segment) in (job.cloudDiagnostics?.segments ?? []).enumerated() {
+                let statuses = (segment.attempts ?? []).compactMap(\.httpStatus).map(String.init).joined(separator: ", ")
+                lines.append("分段 \(index + 1)　App 發送 \(segment.generationRequestCount ?? 0)　HTTP \(statuses)")
+            }
+            return lines.joined(separator: "\n")
+        }
         if let failure = job.failure {
             lines.append("失敗：\(redactPaths(in: failure.userMessage, job: job))")
             if !failure.technicalDetails.isEmpty {

@@ -222,6 +222,7 @@ import UniformTypeIdentifiers
                 saved = copy
                 message = "已另存至 " + url.path
                 activityChanged()
+                saving = false
                 if !dirty { then?() }
             } catch { message = error.localizedDescription }
         }

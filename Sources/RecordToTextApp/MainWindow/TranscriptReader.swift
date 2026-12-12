@@ -9,6 +9,7 @@ struct ReadingText: NSViewRepresentable {
         let session: ReaderSession
         var offset = 0
         var syncing = false
+        var highlight: NSRange?
         var visible: NSRange?
         var revision: UUID?
         init(_ session: ReaderSession) { self.session = session }
@@ -37,6 +38,7 @@ struct ReadingText: NSViewRepresentable {
         defer { context.coordinator.syncing = false }
         context.coordinator.offset = range.location
         if context.coordinator.visible != range || context.coordinator.revision != session.revision {
+            context.coordinator.highlight = nil
             context.coordinator.visible = range
             context.coordinator.revision = session.revision
             let chunk = (session.text as NSString).substring(with: range)
@@ -55,6 +57,18 @@ struct ReadingText: NSViewRepresentable {
             view.textStorage?.setAttributedString(attributed)
         }
         let local = NSRange(location: session.selection.location - range.location, length: session.selection.length)
+        let match = session.hits.indices.contains(session.hit) && session.hits[session.hit] == session.selection
+        let highlight = match ? local : nil
+        if highlight != context.coordinator.highlight {
+            if let previous = context.coordinator.highlight, NSMaxRange(previous) <= view.string.utf16.count {
+                view.layoutManager?.removeTemporaryAttribute(.backgroundColor, forCharacterRange: previous)
+            }
+            if let highlight {
+                view.layoutManager?.addTemporaryAttribute(.backgroundColor,
+                    value: NSColor.findHighlightColor.withAlphaComponent(0.45), forCharacterRange: highlight)
+            }
+            context.coordinator.highlight = highlight
+        }
         if view.selectedRange() != local {
             view.setSelectedRange(local)
             view.scrollRangeToVisible(local)

@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import CryptoKit
 
 /// A lock survives directory renames but is released on process death. A later
 /// launch can purge only known private inputs belonging to its journal.
@@ -25,13 +26,88 @@ public final class PrivateJobLease {
         try PrivateJobLease(directory: directory, create: true)
     }
 
-    public static func sweep(root: URL, jobs: [TranscriptionJob]) {
-        guard (try? root.resourceValues(forKeys:[.isSymbolicLinkKey]).isSymbolicLink) == false else { return }
+    public static func sweep(root: URL, paths: ApplicationPaths, jobs: [TranscriptionJob]) -> Set<UUID> {
+        var unresolved = Set<UUID>()
+        guard (try? root.resourceValues(forKeys:[.isSymbolicLinkKey]).isSymbolicLink) == false else { return [] }
         for job in jobs {
             let folder = root.appendingPathComponent(job.id.uuidString)
             guard let lock = try? PrivateJobLease(directory: folder, create: false) else { continue }
-            withExtendedLifetime(lock) { lock.scrub() }
+            withExtendedLifetime(lock) {
+                lock.scrub()
+                if !job.stage.isTerminal, job.stage != .queued, job.snapshot.backendType != .localQwen {
+                    do { try lock.salvage(job: job, paths: paths) }
+                    catch { unresolved.insert(job.id) }
+                }
+            }
         }
+        return unresolved
+    }
+
+    /// Rebuild only text and the manifest. A subsequent resume must verify
+    /// audio identity again. Never replace a pre-existing recovery directory.
+    private func salvage(job: TranscriptionJob, paths: ApplicationPaths) throws {
+        let fm = FileManager.default
+        let final = paths.tempRecovery.appendingPathComponent(job.id.uuidString)
+        let manifestName = RecoveryScanner.segmentManifestFileName
+        let manifestURL = directory.appendingPathComponent(manifestName)
+        guard fm.fileExists(atPath: manifestURL.path), !fm.fileExists(atPath: final.path) else { return }
+        func regular(_ url: URL) throws -> Data {
+            let values = try url.resourceValues(forKeys: [.isSymbolicLinkKey,.isRegularFileKey])
+            guard values.isSymbolicLink == false, values.isRegularFile == true else { throw CocoaError(.fileReadCorruptFile) }
+            return try Data(contentsOf:url)
+        }
+        var manifest = try JSONDecoder().decode(AudioSegmentManifest.self, from: regular(manifestURL))
+        let segments = directory.appendingPathComponent("segments")
+        guard manifest.jobID == job.id, manifest.origin?.backend == job.snapshot.backendType,
+              manifest.origin?.contract == job.snapshot.outputContract,
+              try segments.resourceValues(forKeys:[.isSymbolicLinkKey]).isSymbolicLink == false,
+              try paths.tempRecovery.resourceValues(forKeys:[.isSymbolicLinkKey]).isSymbolicLink == false
+        else { throw CocoaError(.fileReadCorruptFile) }
+        let staging = paths.tempRecovery.appendingPathComponent(".rescue-" + UUID().uuidString)
+        let target = staging.appendingPathComponent("segments")
+        try fm.createDirectory(at:staging,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
+        defer { try? fm.removeItem(at:staging) }
+        try fm.createDirectory(at:target,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
+        var parts = [String]()
+        for i in manifest.segments.indices {
+            let row = manifest.segments[i]
+            let filename = String(format:"segment-%04d.txt",i+1)
+            if row.status == .completed || row.status == .completedWithGaps {
+                let url = URL(fileURLWithPath:row.outputPath).standardizedFileURL
+                guard row.completedEventCount == 1,
+                      url.deletingLastPathComponent().resolvingSymlinksInPath().path == segments.resolvingSymlinksInPath().path,
+                      url.pathExtension == "txt" else { throw CocoaError(.fileReadCorruptFile) }
+                let data = try regular(url)
+                guard let text = String(data:data,encoding:.utf8),
+                      row.transcriptHash == SHA256.hash(data:data).map({ String(format:"%02x",$0) }).joined() else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+                try OutputContractValidator.validate(text:text,path:filename,canonicalPrompt:job.snapshot.prompt,
+                    terms:job.snapshot.terms,recordingContextBlock:CloudRecordingContext.referenceBlock(job.snapshot.cloudRecordingContext))
+                try AtomicFileWriter.writeNew(data,to:target.appendingPathComponent(filename))
+                parts.append(text)
+            }
+            var copy = AudioSegmentRecord(segmentIndex:row.segmentIndex,segmentCount:row.segmentCount,
+                startSeconds:row.startSeconds,endSeconds:row.endSeconds,audioPath:"",
+                outputPath:final.appendingPathComponent("segments").appendingPathComponent(filename).path,
+                status:row.status,completedEventCount:row.completedEventCount,cloudMetadata:row.cloudMetadata,
+                reusedFromCheckpoint:row.reusedFromCheckpoint,splitDepth:row.splitDepth,rootSegmentID:row.rootSegmentID,
+                deadlineReason:row.deadlineReason,diagnostic:row.diagnostic)
+            copy.transcriptHash = row.transcriptHash
+            manifest.segments[i] = copy
+        }
+        guard !parts.isEmpty else { return }
+        try AtomicFileWriter.writeNew(JSONEncoder().encode(manifest),to:staging.appendingPathComponent(manifestName))
+        try AtomicFileWriter.writeTextNew("【工作中斷，以下為已完成片段】\n\n" + parts.joined(separator:"\n\n"),
+            to:staging.appendingPathComponent(RecoveryScanner.partialTranscriptFileName))
+        let metadata = RecoveryScanner.RecoveryMetadata(schemaVersion:2,jobID:job.id,sourcePath:job.sourcePath,
+            sourceSlice:job.sourceSlice,failureStage:job.stage.rawValue,createdAt:Date(),technicalError:"appRestarted",
+            recoveryKind:"cloudCheckpoint",backendType:job.snapshot.backendType,checkpointFile:manifestName,
+            segmentsDirectory:"segments",partialTranscriptFile:RecoveryScanner.partialTranscriptFileName)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try AtomicFileWriter.writeNew(encoder.encode(metadata),to:staging.appendingPathComponent(RecoveryScanner.recoveryJSONFileName))
+        try fm.moveItem(at:staging,to:final)
     }
 
     private func scrub() {

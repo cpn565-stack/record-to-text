@@ -285,6 +285,35 @@ final class SettingsConnectionContextTests: XCTestCase {
         }
     }
 
+    @MainActor func testR5EntrypointsWriteOnlyExplicitSaveToCredentialStore() async throws {
+        final class Store: GoogleAIStudioCredentialStoring, @unchecked Sendable {
+            private let lock = NSLock()
+            private var writes = [String]()
+            func loadAPIKey() throws -> String? { "original-fixture" }
+            func saveAPIKey(_ value: String?) throws { lock.withLock { writes.append(value ?? "") } }
+            var saved: [String] { lock.withLock { writes } }
+        }
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = Store()
+        let model = AppViewModel(paths: ApplicationPaths(root: root.appendingPathComponent("State")),
+            systemTempRoot: root.appendingPathComponent("temp"), credentialStore: store)
+        await model.waitForCredentialLoading()
+        let context = studioContext()
+        for entry in GoogleAIStudioAPIKeyDraftPolicy.Entry.allCases {
+            var state = SettingsConnectionTestState()
+            let generation = state.begin(context: context)
+            _ = state.complete(generation: generation, currentContext: context, succeeded: false, message: "failed")
+            let save = GoogleAIStudioAPIKeyDraftPolicy.saveTask(entry, context: context, draft: "failed-fixture",
+                saved: "original-fixture", state: state, viewModel: model)
+            state.cancelForDisappear()
+            await save.value
+            XCTAssertEqual(store.saved, entry == .explicit ? ["failed-fixture"] : [])
+            XCTAssertEqual(model.settings.googleAIStudioAPIKey, entry == .explicit ? "failed-fixture" : "original-fixture")
+        }
+        await model.stopAllForTermination()
+    }
+
     private func studioContext(revision: UUID = UUID(), modelID: String = "gemini-test") -> ConnectionProbeContext {
         ConnectionProbeContext(backend: .googleAIStudio, credentialRevision: revision, modelID: modelID)
     }

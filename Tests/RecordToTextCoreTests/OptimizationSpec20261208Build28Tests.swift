@@ -418,6 +418,7 @@ final class OptimizationSpec20261208Build28Tests: XCTestCase {
         )
         await model.waitForCredentialLoading()
         model.resendCloudJob(parent.id, routeMode: .preserveOriginal)
+        try await TestSupport.eventually { model.jobs.contains { $0.continuationParentJobID == parent.id } }
         let activeChildID = try XCTUnwrap(model.jobs.first(where: { $0.continuationParentJobID == parent.id })?.id)
         try await TestSupport.eventually {
             model.activeJobID == activeChildID
@@ -708,6 +709,7 @@ final class OptimizationSpec20261208Build28Tests: XCTestCase {
         // Prevent auto-execution so we can inspect the queued continuation Job C cleanly
         model1.setSetting(\.customGCloudPath, to: root.appendingPathComponent("nonexistent-gcloud").path)
         model1.resendCloudJob(jobA.id, routeMode: .preserveOriginal)
+        try await TestSupport.eventually { model1.jobs.contains { $0.continuationParentJobID == jobB.id } }
 
         let jobCFromA = try XCTUnwrap(model1.jobs.first(where: { $0.continuationParentJobID == jobB.id }))
         XCTAssertEqual(jobCFromA.resumeFromRecoveryDirectory, cpB.directory.path, "Must keep Job B's newer 2/3 checkpoint")
@@ -727,6 +729,7 @@ final class OptimizationSpec20261208Build28Tests: XCTestCase {
         )
         await model2.waitForCredentialLoading()
         model2.resendCloudJob(jobB.id, routeMode: .preserveOriginal)
+        try await TestSupport.eventually { model2.jobs.contains { $0.continuationParentJobID == jobB.id } }
 
         let jobCFromB = try XCTUnwrap(model2.jobs.first(where: { $0.continuationParentJobID == jobB.id }))
         XCTAssertEqual(jobCFromB.resumeFromRecoveryDirectory, cpB.directory.path)

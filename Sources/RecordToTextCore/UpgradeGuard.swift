@@ -60,17 +60,28 @@ public enum UpgradeGuard {
             if let list = value as? [Any] { return list.map(stripped) }
             return value
         }
+        var checksums = [String: String]()
+        var incomplete = false
         for url in entries where fm.fileExists(atPath: url.path) {
-            guard try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else { throw CocoaError(.fileReadNoPermission) }
-            let relative = url.pathComponents.dropFirst(paths.root.pathComponents.count)
+            let attributes = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            guard attributes.isRegularFile == true, attributes.isSymbolicLink == false else { throw CocoaError(.fileReadNoPermission) }
+            let base = paths.root.standardizedFileURL.resolvingSymlinksInPath().pathComponents
+            let source = url.standardizedFileURL.resolvingSymlinksInPath().pathComponents
+            guard source.starts(with: base), source.count > base.count else { throw CocoaError(.fileReadNoPermission) }
+            let relative = source.dropFirst(base.count)
             let destination = relative.reduce(staging) { $0.appendingPathComponent($1) }
             let data = try Data(contentsOf: url)
             if url.pathExtension == "json" {
-                guard let json = try? JSONSerialization.jsonObject(with: data) else { continue }
+                guard let json = try? JSONSerialization.jsonObject(with: data) else { incomplete = true; continue }
                 let safe = try JSONSerialization.data(withJSONObject: stripped(json), options: [.sortedKeys])
                 try AtomicFileWriter.writeNew(safe, to: destination)
             } else { try AtomicFileWriter.writeNew(data, to: destination) }
+            checksums[relative.joined(separator: "/")] = try FileIntegrity.sha256(of: destination)
         }
+        let manifest = try JSONSerialization.data(withJSONObject: [
+            "version": 1, "files": checksums, "incomplete": incomplete
+        ], options: [.sortedKeys])
+        try AtomicFileWriter.writeNew(manifest, to: staging.appendingPathComponent("backup-index.json"))
         try fm.moveItem(at: staging, to: backup)
     }
 }

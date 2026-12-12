@@ -170,6 +170,10 @@ public struct OpenAIClient: Sendable {
             var req = source
             req.timeoutInterval = try budget.timeout(limit == 1 ? 180 : 900, stage: "OpenAI")
             if req.httpMethod == "POST" { try await allowance.reserve(root: budget.rootSegmentID, amount: amount, limit: limit) }
+            try Task.checkCancellation()
+            let diagnostics = CloudDiagnosticContext.current
+            let attemptID = diagnostics?.requestStarted(stage: .generation)
+            let began = ContinuousClock.now
             let response: OpenAIReply
             do {
                 let fixed = req
@@ -180,6 +184,8 @@ public struct OpenAIClient: Sendable {
                 throw OpenAIError.unknown
             }
             try Task.checkCancellation()
+            diagnostics?.updateCurrentAttempt(attemptID: attemptID, httpStatus: response.status,
+                completedSeconds: began.duration(to: .now).secondsValue, receivedByteCount: response.body.count)
             guard response.body.count <= 4_194_304 else { throw OpenAIError.invalid }
             if (200...299).contains(response.status) { return response.body }
             let json = try? JSONSerialization.jsonObject(with: response.body) as? [String: Any]

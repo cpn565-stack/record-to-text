@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 public struct ReusableCloudSegment: Equatable, Sendable {
     public let segmentIndex: Int
@@ -177,6 +178,7 @@ public enum CloudResumeCheckpointLoader {
         guard let origin = manifest.origin, origin.version == 1,
               origin.coordinate == "absolute-seconds", origin.contract == job.snapshot.outputContract,
               origin.backend == metadata.backendType,
+              origin.backend != .openAI || origin.model == job.snapshot.requestedModelID,
               UUID(uuidString: resolvedDirectory.lastPathComponent) == metadata.jobID,
               metadata.jobID == manifest.jobID,
               manifest.jobID == job.id || manifest.jobID == (job.checkpointOwnerID ?? job.continuationParentJobID),
@@ -270,17 +272,20 @@ public enum CloudResumeCheckpointLoader {
             guard recoverySegmentsDirectory.deletingLastPathComponent().path == resolvedDirectory.path,
                   transcriptURL.deletingLastPathComponent().path
                     == recoverySegmentsDirectory.path,
-                  fileManager.fileExists(atPath: transcriptURL.path),
-                  record.transcriptHash != nil, try FileIntegrity.sha256(of: transcriptURL) == record.transcriptHash,
-                  let transcript = try? TextFileValidator.readNonEmptyUTF8(
-                      at: transcriptURL
-                  )
+                  (try? transcriptURL.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+                  let data = try? Data(contentsOf: transcriptURL),
+                  record.transcriptHash == SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined(),
+                  let transcript = String(data: data, encoding: .utf8)
             else {
                 continue
             }
-            _ = try OutputContractValidator.validate(text: transcript, path: transcriptURL.path,
-                canonicalPrompt: job.snapshot.prompt, terms: job.snapshot.terms,
-                recordingContextBlock: CloudRecordingContext.referenceBlock(job.snapshot.cloudRecordingContext))
+            do {
+                _ = try OutputContractValidator.validate(text: transcript, path: transcriptURL.path,
+                    canonicalPrompt: job.snapshot.prompt, terms: job.snapshot.terms,
+                    recordingContextBlock: CloudRecordingContext.referenceBlock(job.snapshot.cloudRecordingContext))
+            } catch {
+                throw CloudResumeCheckpointError.noReusableSegments
+            }
             reusable[record.segmentIndex] = ReusableCloudSegment(
                 segmentIndex: record.segmentIndex,
                 transcript: transcript,

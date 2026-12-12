@@ -50,6 +50,20 @@ enum GoogleAIStudioAPIKeyDraftPolicy {
         write(value)
     }
 
+    @MainActor
+    static func saveTask(_ entry: Entry, context: ConnectionProbeContext, draft: String?, saved: String?,
+                         state: SettingsConnectionTestState, viewModel: AppViewModel) -> Task<Void, Never> {
+        // Freeze the decision before the disappearing view invalidates its probe.
+        var selected: String?
+        if !viewModel.isGoogleAIStudioCredentialLoading && !viewModel.isGoogleAIStudioCredentialSaving {
+            commit(entry, context: context, draft: draft, saved: saved,
+                   storage: viewModel.googleAIStudioCredentialStorageState, state: state) { selected = $0 }
+        }
+        return Task { @MainActor in
+            if let selected { await viewModel.setGoogleAIStudioAPIKey(selected) }
+        }
+    }
+
     static func pendingAutoSaveDraft(
         normalizedDraft: String?,
         normalizedInMemoryAPIKey: String?,
@@ -1268,15 +1282,11 @@ private struct SettingsContentView: View {
     }
 
     private func commitGoogle(_ entry: GoogleAIStudioAPIKeyDraftPolicy.Entry) {
-        var selected: String?
-        if !viewModel.isGoogleAIStudioCredentialLoading && !viewModel.isGoogleAIStudioCredentialSaving {
-            GoogleAIStudioAPIKeyDraftPolicy.commit(entry, context: apiKeyProbeContext,
-                draft: normalizedAPIKeyDraft, saved: normalizedInMemoryAPIKey,
-                storage: viewModel.googleAIStudioCredentialStorageState,
-                state: connectionController.apiKeyTestState) { selected = $0 }
-        }
+        let save = GoogleAIStudioAPIKeyDraftPolicy.saveTask(entry, context: apiKeyProbeContext,
+            draft: normalizedAPIKeyDraft, saved: normalizedInMemoryAPIKey,
+            state: connectionController.apiKeyTestState, viewModel: viewModel)
         Task { @MainActor in
-            if let selected { await viewModel.setGoogleAIStudioAPIKey(selected) }
+            await save.value
             if entry == .environment {
                 await viewModel.waitForPendingCredentialSaves()
                 viewModel.refreshEnvironment()

@@ -241,6 +241,43 @@ final class WorkspacePresentationTests: XCTestCase {
         await model.stopAllForTermination()
     }
 
+    func testReconcileAfterRemovalSkipsReplacedAndChangedDirectories() async throws {
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = ApplicationPaths(root: root.appendingPathComponent("Support"))
+        let temp = root.appendingPathComponent("temp")
+        try paths.createDirectories()
+        let fm = FileManager.default
+        func folder(_ id: UUID, _ text: String = "fixture") throws -> URL {
+            let dir = paths.tempRecovery.appendingPathComponent(id.uuidString)
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            try AtomicFileWriter.writeText(text, to: dir.appendingPathComponent(RecoveryScanner.partialTranscriptFileName))
+            return dir
+        }
+        let ids = (0..<4).map { _ in UUID() }
+        let dirs = try ids.map { try folder($0) }
+        let approved = RecoveryScanner.scan(paths: paths, fileManager: fm, systemTempRoot: temp)
+            .items.compactMap { CleanupDirectory($0, paths: paths, temp: temp) }
+        XCTAssertEqual(approved.count, 4)
+        var written = PersistenceSnapshot(revision: 3, jobs: [], recentJobs: [], recentHistoryLimit: 10)
+        written.pendingCleanup = CleanupIntent(revision: 3, records: Set(ids), remaining: approved)
+        try JobPersistenceStore(ledgerURL: paths.jobLedger, recentURL: paths.recentJobs).write(written)
+        try fm.removeItem(at: dirs[0])
+        try fm.moveItem(at: dirs[2], to: root.appendingPathComponent("parked"))
+        _ = try folder(ids[2])
+        _ = try folder(ids[3], "changed")
+        let later = try folder(UUID())
+        let model = AppViewModel(paths: paths, systemTempRoot: temp, credentialStore: WorkspaceTestCredentialStore())
+        await model.waitForCredentialLoading()
+        XCTAssertNotNil(model.pendingCleanup)
+        await model.reconcileCleanup()
+        XCTAssertNil(model.pendingCleanup)
+        for item in dirs.prefix(2) { XCTAssertFalse(fm.fileExists(atPath: item.path)) }
+        for item in [dirs[2], dirs[3], later] { XCTAssertTrue(fm.fileExists(atPath: item.path)) }
+        await model.stopAllForTermination()
+        try await model.flushJobPersistence()
+    }
+
     private func presentation(active: Bool = false, queued: Bool = false, paused: Bool = false,
                               startup: Bool = false, splitting: Bool = false,
                               savingContinuation: Bool = false, cancelling: Bool = false) -> WorkspacePresentation {
