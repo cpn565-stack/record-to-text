@@ -103,6 +103,7 @@ public enum CloudResumeCheckpointLoader {
         maximumSegmentDuration: TimeInterval,
         paths: ApplicationPaths,
         allowCrossCloudBackend: Bool = false,
+        verifiedSource: RecordingID? = nil,
         fileManager: FileManager = .default
     ) throws -> CloudResumeCheckpoint {
         let managedRoot = paths.tempRecovery
@@ -150,7 +151,9 @@ public enum CloudResumeCheckpointLoader {
         }
         let backendCompatible: Bool
         if allowCrossCloudBackend {
-            backendCompatible = metadata.backendType != .localQwen && job.snapshot.backendType != .localQwen
+            backendCompatible = metadata.backendType == job.snapshot.backendType && job.snapshot.backendType != .localQwen ||
+                ([.vertexAI, .googleAIStudio].contains(job.snapshot.backendType) &&
+                 [.vertexAI, .googleAIStudio].contains(metadata.backendType))
         } else {
             backendCompatible = metadata.backendType == job.snapshot.backendType && job.snapshot.backendType != .localQwen
         }
@@ -171,6 +174,16 @@ public enum CloudResumeCheckpointLoader {
         else {
             throw CloudResumeCheckpointError.missingManifest
         }
+        guard let origin = manifest.origin, origin.version == 1,
+              origin.coordinate == "absolute-seconds", origin.contract == job.snapshot.outputContract,
+              origin.backend == metadata.backendType,
+              UUID(uuidString: resolvedDirectory.lastPathComponent) == metadata.jobID,
+              metadata.jobID == manifest.jobID,
+              manifest.jobID == job.id || manifest.jobID == (job.checkpointOwnerID ?? job.continuationParentJobID),
+              !((try? recoveryDirectory.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) ?? true)
+        else { throw CloudResumeCheckpointError.incompatibleRecovery("來源或工作關係無法驗證，請取回部分稿或另建工作。") }
+        let actual = try verifiedSource ?? RecordingID(checking: job.sourceURL)
+        guard origin.source == actual else { throw RecordingID.changed }
         guard manifest.expectedSegmentCount > 0,
               manifest.segments.count == manifest.expectedSegmentCount
         else {
@@ -178,7 +191,7 @@ public enum CloudResumeCheckpointLoader {
                 "分段數量不一致"
             )
         }
-        guard abs(manifest.sourceDurationSeconds - sourceDuration) <= 0.75 else {
+        guard abs(manifest.sourceDurationSeconds - sourceDuration) <= 0.001 else {
             throw CloudResumeCheckpointError.incompatibleRecovery(
                 "來源長度已改變"
             )
@@ -186,7 +199,7 @@ public enum CloudResumeCheckpointLoader {
         guard abs(
             manifest.maximumSegmentDurationSeconds
                 - maximumSegmentDuration
-        ) <= 0.75 else {
+        ) <= 0.001 else {
             throw CloudResumeCheckpointError.incompatibleRecovery(
                 "分段上限已改變"
             )
@@ -214,7 +227,7 @@ public enum CloudResumeCheckpointLoader {
                   record.segmentCount == manifest.expectedSegmentCount,
                   record.startSeconds.isFinite,
                   record.endSeconds.isFinite,
-                  abs(record.startSeconds - expectedAbsoluteStart) <= 0.75,
+                  abs(record.startSeconds - expectedAbsoluteStart) <= 0.001,
                   record.endSeconds > record.startSeconds
             else {
                 throw CloudResumeCheckpointError.invalidManifest(
@@ -222,13 +235,13 @@ public enum CloudResumeCheckpointLoader {
                 )
             }
             let duration = record.endSeconds - record.startSeconds
-            guard duration <= maximumSegmentDuration + 0.75 else {
+            guard duration <= maximumSegmentDuration + 0.001 else {
                 throw CloudResumeCheckpointError.invalidManifest(
                     "第 \(record.segmentIndex) 段超過目前上限"
                 )
             }
             let relativeStart = record.startSeconds - sourceTimeOffset
-            guard relativeStart >= -0.75 else {
+            guard relativeStart >= -0.001 else {
                 throw CloudResumeCheckpointError.invalidManifest(
                     "第 \(record.segmentIndex) 段起點早於來源範圍"
                 )
@@ -254,7 +267,9 @@ public enum CloudResumeCheckpointLoader {
             let transcriptURL = URL(fileURLWithPath: record.outputPath)
                 .standardizedFileURL
                 .resolvingSymlinksInPath()
-            guard transcriptURL.deletingLastPathComponent().path
+            guard recoverySegmentsDirectory.deletingLastPathComponent().path == resolvedDirectory.path,
+                  record.transcriptHash != nil, try FileIntegrity.sha256(of: transcriptURL) == record.transcriptHash,
+                  transcriptURL.deletingLastPathComponent().path
                     == recoverySegmentsDirectory.path,
                   fileManager.fileExists(atPath: transcriptURL.path),
                   let transcript = try? TextFileValidator.readNonEmptyUTF8(
@@ -263,6 +278,9 @@ public enum CloudResumeCheckpointLoader {
             else {
                 continue
             }
+            _ = try OutputContractValidator.validate(text: transcript, path: transcriptURL.path,
+                canonicalPrompt: job.snapshot.prompt, terms: job.snapshot.terms,
+                recordingContextBlock: CloudRecordingContext.referenceBlock(job.snapshot.cloudRecordingContext))
             reusable[record.segmentIndex] = ReusableCloudSegment(
                 segmentIndex: record.segmentIndex,
                 transcript: transcript,
@@ -272,10 +290,13 @@ public enum CloudResumeCheckpointLoader {
             )
         }
 
+        guard reusable.count == ordered.filter({ $0.status == .completed || $0.status == .completedWithGaps }).count else {
+            throw CloudResumeCheckpointError.noReusableSegments
+        }
         guard abs(
             expectedAbsoluteStart
                 - (sourceTimeOffset + sourceDuration)
-        ) <= 0.75 else {
+        ) <= 0.001 else {
             throw CloudResumeCheckpointError.invalidManifest(
                 "最後一段沒有覆蓋到來源結尾"
             )
@@ -310,8 +331,8 @@ public enum CloudResumeCheckpointLoader {
             for diag in discardedDiagnostics where diag.outcome == .split {
                 guard let usage = diag.discardedUsage else { continue }
                 let covering = ordered.filter { record in
-                    record.startSeconds >= diag.startSeconds - 0.75
-                        && record.endSeconds <= diag.endSeconds + 0.75
+                    record.startSeconds >= diag.startSeconds - 0.001
+                        && record.endSeconds <= diag.endSeconds + 0.001
                 }
                 let rootIDs = Set(covering.compactMap(\.rootSegmentID))
                 guard rootIDs.count == 1, let rootID = rootIDs.first else { continue }

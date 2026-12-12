@@ -16,7 +16,7 @@ public enum RecoveryItemLocation: String, Codable, Equatable, Sendable {
     case tempRecovery
 }
 
-public struct RecoveryScanItem: Equatable, Identifiable, Sendable {
+public struct RecoveryScanItem: Codable, Equatable, Identifiable, Sendable {
     public var id: String { directoryPath }
     public let jobID: UUID?
     public let location: RecoveryItemLocation

@@ -72,8 +72,8 @@ public final class AudioProbeService {
         self.capacityProvider = capacityProvider
     }
 
-    public func probe(_ sourceURL: URL) async throws -> AudioMetadata {
-        let fileExtension = sourceURL.pathExtension.lowercased()
+    public func probe(_ sourceURL: URL, originalExtension: String? = nil) async throws -> AudioMetadata {
+        let fileExtension = (originalExtension ?? sourceURL.pathExtension).lowercased()
         guard Self.supportedExtensions.contains(fileExtension) else {
             throw AudioServiceError.unsupportedExtension(fileExtension)
         }
@@ -176,6 +176,14 @@ public final class AudioProbeService {
                 required: AudioProcessTimeouts.minimumOutputReserve,
                 available: outputAvailable
             )
+        }
+    }
+
+    func validateSnapshotSpace(_ source: URL, in directory: URL) throws {
+        let size = try source.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        let required = Int64(size) + AudioProcessTimeouts.minimumTemporaryReserve
+        if let available = try availableCapacity(at: directory), available < required {
+            throw AudioServiceError.insufficientDiskSpace(required: required, available: available)
         }
     }
 

@@ -1084,6 +1084,7 @@ public enum OutputCompleteness: String, Codable, Equatable, Sendable {
 }
 
 public struct TranscriptionJob: Codable, Equatable, Identifiable, Sendable {
+    public var evidence: TranscriptEvidence?
     public let id: UUID
     public let sourcePath: String
     public var snapshot: JobSnapshot
@@ -1104,6 +1105,8 @@ public struct TranscriptionJob: Codable, Equatable, Identifiable, Sendable {
     public var networkRecovery: CloudNetworkRecovery?
     public var serviceRecovery: CloudServiceRecovery?
     public var continuationJobID: UUID?
+    public var verifiedRecording: RecordingID?
+    public var checkpointOwnerID: UUID?
     public var continuationParentJobID: UUID?
     public var continuationPending: Bool?
     /// A completed descendant may be pruned from history. Keep its receipt on
@@ -1167,6 +1170,7 @@ public struct TranscriptionJob: Codable, Equatable, Identifiable, Sendable {
 }
 
 public struct RecentJobSummary: Codable, Equatable, Identifiable, Sendable {
+    public var evidence: TranscriptEvidence?
     public let id: UUID
     public let sourcePath: String
     public let sourceSlice: TranscriptionSourceSlice?
@@ -1277,6 +1281,7 @@ public struct RecentJobSummary: Codable, Equatable, Identifiable, Sendable {
             outputGapReason: completeness == .hasGaps ? job.failure?.userMessage : nil,
             cloudDiagnostics: job.cloudDiagnostics
         )
+        evidence = job.evidence
     }
 
     public var displayName: String {
@@ -1484,6 +1489,7 @@ public struct AudioMetadata: Codable, Equatable, Sendable {
 }
 
 public struct PipelineResult: Codable, Equatable, Sendable {
+    public var evidence: TranscriptEvidence?
     public let outputURL: URL
     public let rawOutputURL: URL?
     public let duration: TimeInterval
@@ -1501,8 +1507,10 @@ public struct PipelineResult: Codable, Equatable, Sendable {
         cloudSegmentMetadata: [CloudTranscriptionMetadata] = [],
         incompleteCloudSegmentIndices: [Int] = [],
         recoveryDirectory: URL? = nil,
-        cloudDiagnostics: CloudJobDiagnostics? = nil
+        cloudDiagnostics: CloudJobDiagnostics? = nil,
+        evidence: TranscriptEvidence? = nil
     ) {
+        self.evidence = evidence
         self.outputURL = outputURL
         self.rawOutputURL = rawOutputURL
         self.duration = duration

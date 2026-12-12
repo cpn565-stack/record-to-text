@@ -214,7 +214,7 @@ final class VertexFailoverAndContinuationTests: XCTestCase {
 
         let metadata = RecoveryScanner.RecoveryMetadata(
             schemaVersion: 2,
-            jobID: UUID(),
+            jobID: UUID(uuidString: recoveryDir.lastPathComponent)!,
             sourcePath: fixture.source.path,
             sourceSlice: nil,
             failureStage: TranscriptionStage.transcribing.rawValue,
@@ -230,7 +230,7 @@ final class VertexFailoverAndContinuationTests: XCTestCase {
         encoder.dateEncodingStrategy = .iso8601
         try encoder.encode(metadata).write(to: recoveryDir.appendingPathComponent(RecoveryScanner.recoveryJSONFileName))
 
-        let manifest = AudioSegmentManifest(
+        var manifest = AudioSegmentManifest(
             schemaVersion: 3,
             jobID: metadata.jobID,
             sourceDurationSeconds: 4,
@@ -260,7 +260,7 @@ final class VertexFailoverAndContinuationTests: XCTestCase {
                 )
             ]
         )
-        try JSONEncoder().encode(manifest).write(to: recoveryDir.appendingPathComponent(RecoveryScanner.segmentManifestFileName))
+
 
         let vertexSnapshot = JobSnapshot(
             modelID: "fixture",
@@ -276,7 +276,10 @@ final class VertexFailoverAndContinuationTests: XCTestCase {
             vertexAILocation: "global",
             vertexAIModelID: "gemini-4-neon"
         )
-        var pausedJob = TranscriptionJob(sourcePath: fixture.source.path, snapshot: vertexSnapshot)
+        var pausedJob = TranscriptionJob(id: metadata.jobID, sourcePath: fixture.source.path, snapshot: vertexSnapshot)
+        manifest.origin = CheckpointOrigin(job: pausedJob, source: try RecordingID(checking: fixture.source))
+        manifest.segments[0].transcriptHash = try FileIntegrity.sha256(of: seg1Txt)
+        try JSONEncoder().encode(manifest).write(to: recoveryDir.appendingPathComponent(RecoveryScanner.segmentManifestFileName))
         pausedJob.stage = .interrupted
         var recovery = CloudServiceRecovery()
         recovery.state = .paused

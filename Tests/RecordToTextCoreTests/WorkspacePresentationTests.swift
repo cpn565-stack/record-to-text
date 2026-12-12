@@ -132,6 +132,9 @@ final class WorkspacePresentationTests: XCTestCase {
         let expected = model.unsuccessfulCleanupPreview
         XCTAssertEqual(expected.recordCount, 1)
         XCTAssertEqual(expected.pausedCount, 1)
+        model.requestUnsuccessfulCleanup()
+        while model.isPreparingUnsuccessfulCleanup { try await Task.sleep(for: .milliseconds(10)) }
+        model.includePartialTranscripts = true
         let removed = await model.cleanUpUnsuccessfulJobsAndResidualFiles()
         XCTAssertEqual(removed.removedRecords, expected.recordCount)
         XCTAssertTrue(model.jobs.contains { $0.id == finished.id })
@@ -193,6 +196,9 @@ final class WorkspacePresentationTests: XCTestCase {
         let unsuccessful = model.unsuccessfulCleanupPreview
         XCTAssertEqual(unsuccessful.recordCount, 2, "The original cleanup also removes its unstarted continuation placeholder")
         XCTAssertEqual(unsuccessful.pausedCount, 1)
+        model.requestUnsuccessfulCleanup()
+        while model.isPreparingUnsuccessfulCleanup { try await Task.sleep(for: .milliseconds(10)) }
+        model.includePartialTranscripts = true
         let result = await model.cleanUpUnsuccessfulJobsAndResidualFiles()
         XCTAssertEqual(result.removedRecords, unsuccessful.recordCount)
         XCTAssertTrue(model.jobs.isEmpty)
@@ -224,7 +230,9 @@ final class WorkspacePresentationTests: XCTestCase {
         await model.waitForCredentialLoading()
         model.requestUnsuccessfulCleanup()
         while model.isPreparingUnsuccessfulCleanup { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(model.unsuccessfulCleanupPreview.recoveryDirectoryCount, 0)
         let later = try folder(UUID())
+        model.includePartialTranscripts = true
         let result = await model.cleanUpUnsuccessfulJobsAndResidualFiles()
         XCTAssertEqual(result.deletedDirectories, fail ? 0 : 1)
         XCTAssertTrue(FileManager.default.fileExists(atPath: later.path))

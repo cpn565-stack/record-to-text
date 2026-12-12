@@ -28,11 +28,11 @@ final class CloudResumeCheckpointTests: XCTestCase {
             segmentIndex: 1, segmentCount: 2, completedSegmentCount: 0, resultUnknown: false)
         failed.serviceRecovery = CloudServiceRecovery()
         failed.serviceRecovery?.completedSegmentCount = 1
-        // No recovery path at all, or an existing directory with missing manifest.
+        try FileManager.default.removeItem(at: fixture.recoveryDirectory.appendingPathComponent("segment-manifest.json"))
+        // An existing directory with missing manifest must also fail closed.
         XCTAssertThrowsError(try CloudJobContinuation.make(from: failed, paths: fixture.paths))
         failed.failure = .init(stage: .transcribing, userMessage: "fixture", technicalDetails: "fixture",
             recoverable: true, recoveryDirectory: fixture.recoveryDirectory.path)
-        try FileManager.default.removeItem(at: fixture.recoveryDirectory.appendingPathComponent("segment-manifest.json"))
         XCTAssertThrowsError(try CloudJobContinuation.make(from: failed, paths: fixture.paths))
     }
 
@@ -136,6 +136,25 @@ final class CloudResumeCheckpointTests: XCTestCase {
         }
     }
 
+    func testLegacyUnknownOwnerAndEditedCheckpointAreRetrievalOnly() throws {
+        let fixture = try makeFixture()
+        var job = fixture.job
+        job.stage = .failed
+        job.failure = .init(stage: .transcribing, userMessage: "fixture", technicalDetails: "fixture",
+            recoverable: true, recoveryDirectory: fixture.recoveryDirectory.path)
+        let manifestURL = fixture.recoveryDirectory.appendingPathComponent(RecoveryScanner.segmentManifestFileName)
+        let saved = try Data(contentsOf: manifestURL)
+        var manifest = try JSONDecoder().decode(AudioSegmentManifest.self, from: saved)
+        manifest.origin = nil
+        try JSONEncoder().encode(manifest).write(to: manifestURL)
+        XCTAssertThrowsError(try CloudJobContinuation.make(from: job, paths: fixture.paths))
+        try saved.write(to: manifestURL)
+        let txt = URL(fileURLWithPath: manifest.segments[0].outputPath)
+        try Data("另一段".utf8).write(to: txt)
+        XCTAssertThrowsError(try CloudJobContinuation.make(from: job, paths: fixture.paths))
+        XCTAssertEqual(try String(contentsOf: txt), "另一段")
+    }
+
     private struct Fixture {
         let root: URL
         let paths: ApplicationPaths
@@ -203,7 +222,7 @@ final class CloudResumeCheckpointTests: XCTestCase {
             effectiveModelID: "gemini-3.7-flash",
             modelVersion: "gemini-3.7-flash-test"
         )
-        let manifest = AudioSegmentManifest(
+        var manifest = AudioSegmentManifest(
             jobID: oldJobID,
             sourceDurationSeconds: 2_400,
             maximumSegmentDurationSeconds: 1_200,
@@ -241,12 +260,6 @@ final class CloudResumeCheckpointTests: XCTestCase {
                 ]
             )
         )
-        try JSONEncoder().encode(manifest).write(
-            to: recovery.appendingPathComponent(
-                RecoveryScanner.segmentManifestFileName
-            )
-        )
-
         let snapshot = JobSnapshot(
             modelID: "local-placeholder",
             glossaryID: nil,
@@ -259,14 +272,10 @@ final class CloudResumeCheckpointTests: XCTestCase {
             backendType: .googleAIStudio,
             googleAIStudioModelID: "gemini-3.7-flash"
         )
-        return Fixture(
-            root: root,
-            paths: paths,
-            recoveryDirectory: recovery,
-            job: TranscriptionJob(
-                sourcePath: sourcePath,
-                snapshot: snapshot
-            )
-        )
+        let job = TranscriptionJob(id: oldJobID, sourcePath: sourcePath, snapshot: snapshot)
+        manifest.origin = CheckpointOrigin(job: job, source: try RecordingID(checking: job.sourceURL))
+        manifest.segments[0].transcriptHash = try FileIntegrity.sha256(of: firstURL)
+        try JSONEncoder().encode(manifest).write(to: recovery.appendingPathComponent(RecoveryScanner.segmentManifestFileName))
+        return Fixture(root: root, paths: paths, recoveryDirectory: recovery, job: job)
     }
 }

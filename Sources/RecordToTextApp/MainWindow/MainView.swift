@@ -191,17 +191,8 @@ struct MainView: View {
         } message: {
             Text("只有明確選擇後，record-to-text 才會在不套用專有名詞的情況下重試。")
         }
-        .confirmationDialog(
-            "一鍵清除未成功項目與殘留檔？",
-            isPresented: $viewModel.isUnsuccessfulCleanupConfirmationPresented,
-            titleVisibility: .visible
-        ) {
-            Button("一鍵清除", role: .destructive) {
-                Task { await viewModel.cleanUpUnsuccessfulJobsAndResidualFiles() }
-            }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text(viewModel.unsuccessfulCleanupPreview.message)
+        .sheet(isPresented: $viewModel.isUnsuccessfulCleanupConfirmationPresented) {
+            CleanupSheet(viewModel: viewModel)
         }
         .tint(AppColors.accent)
     }

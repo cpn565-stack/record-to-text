@@ -307,7 +307,7 @@ struct JobListView: View {
             }
             if viewModel.hasUnsuccessfulItemsToClean && viewModel.hasClearableFinishedJobs { Divider() }
             if viewModel.hasClearableFinishedJobs {
-                Button(role: .destructive) { isClearFinishedJobsPresented = true } label: {
+                Button(role: .destructive) { viewModel.freezeFinished(); isClearFinishedJobsPresented = true } label: {
                     Label("刪除全部已結束…", systemImage: "trash")
                 }
             }

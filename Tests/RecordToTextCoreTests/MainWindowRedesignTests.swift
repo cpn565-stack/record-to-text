@@ -399,6 +399,9 @@ final class MainWindowRedesignTests: XCTestCase {
         XCTAssertEqual(model.cleanableRecoveryItemCount, 2)
         XCTAssertTrue(model.hasUnsuccessfulItemsToClean)
 
+        model.requestUnsuccessfulCleanup()
+        while model.isPreparingUnsuccessfulCleanup { try await Task.sleep(for: .milliseconds(10)) }
+        model.includePartialTranscripts = true
         let stats = await model.cleanUpUnsuccessfulJobsAndResidualFiles()
         XCTAssertEqual(stats.removedRecords, 4)
         XCTAssertEqual(stats.deletedDirectories, 2)

@@ -79,6 +79,7 @@ final class OutputCompletenessTests: XCTestCase {
         manifest.segments[1].status = .completed
         manifest.segments[1].completedEventCount = 1
         try Data("第二段".utf8).write(to: URL(fileURLWithPath: manifest.segments[1].outputPath))
+        manifest.segments[1].transcriptHash = try FileIntegrity.sha256(of: URL(fileURLWithPath: manifest.segments[1].outputPath))
         try JSONEncoder().encode(manifest).write(to: manifestURL)
         XCTAssertFalse(CloudResumeCheckpointLoader.containsUsableCheckpoint(for: job, paths: paths))
         try FileManager.default.removeItem(at: manifestURL)
@@ -130,13 +131,15 @@ final class OutputCompletenessTests: XCTestCase {
         try FileManager.default.createDirectory(at: segments, withIntermediateDirectories: true)
         let first = segments.appendingPathComponent("segment-0001.txt")
         try Data("第一段已完成".utf8).write(to: first)
-        let manifest = AudioSegmentManifest(jobID: job.id, sourceDurationSeconds: 2400,
+        var manifest = AudioSegmentManifest(jobID: job.id, sourceDurationSeconds: 2400,
             maximumSegmentDurationSeconds: 1200, expectedSegmentCount: 2, segments: [
                 AudioSegmentRecord(segmentIndex: 1, segmentCount: 2, startSeconds: 0, endSeconds: 1200,
                     audioPath: "", outputPath: first.path, status: .completed, completedEventCount: 1),
                 AudioSegmentRecord(segmentIndex: 2, segmentCount: 2, startSeconds: 1200, endSeconds: 2400,
                     audioPath: "", outputPath: segments.appendingPathComponent("segment-0002.txt").path, status: .blockedBySafety)
             ])
+        manifest.origin = CheckpointOrigin(job: job, source: try RecordingID(checking: job.sourceURL))
+        manifest.segments[0].transcriptHash = try FileIntegrity.sha256(of: URL(fileURLWithPath: manifest.segments[0].outputPath))
         try JSONEncoder().encode(manifest).write(to: directory.appendingPathComponent(RecoveryScanner.segmentManifestFileName))
         let metadata = RecoveryScanner.RecoveryMetadata(schemaVersion: 2, jobID: job.id, sourcePath: job.sourcePath,
             failureStage: "transcribing", createdAt: Date(), technicalError: "safety fixture",

@@ -1,6 +1,7 @@
 import Foundation
 
 public struct PersistenceSnapshot: Codable, Sendable {
+    public var pendingCleanup: CleanupIntent?
     public var schemaVersion = 1
     public let revision: UInt64
     public var jobs: [TranscriptionJob]

@@ -84,6 +84,7 @@ public enum CloudJobContinuation {
             snapshot: targetSnapshot, sourceSlice: original.sourceSlice,
             resumeFromRecoveryDirectory: recoveryPath)
         next.continuationParentJobID = original.id
+        next.checkpointOwnerID = recoveryPath.flatMap { UUID(uuidString: URL(fileURLWithPath: $0).lastPathComponent) }
         next.cloudDiagnostics = original.cloudDiagnostics
         if !switchedQuotaRoute, let notBefore = original.serviceRecovery?.serverNotBefore, notBefore > Date() {
             var waiting = original.serviceRecovery!

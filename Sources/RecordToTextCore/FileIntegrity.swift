@@ -8,6 +8,7 @@ public enum FileIntegrity {
 
         var hasher = SHA256()
         while true {
+            try Task.checkCancellation()
             let data = try handle.read(upToCount: 1_048_576) ?? Data()
             if data.isEmpty {
                 break

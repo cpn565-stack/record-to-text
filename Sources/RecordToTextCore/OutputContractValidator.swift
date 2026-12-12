@@ -102,6 +102,7 @@ public enum OutputContractValidator {
         guard !text.unicodeScalars.contains(where: { $0.value == 0 }) else {
             throw OutputContractValidationError.nulByte(path)
         }
+        guard TranscriptBody.containsSpeech(text) else { throw LocalMergeError.noSpeechContent }
         if let prompt, hasPromptEcho(text: text, prompt: prompt) {
             throw OutputContractValidationError.promptEcho(path)
         }

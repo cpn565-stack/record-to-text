@@ -978,6 +978,7 @@ struct JobRowView: View {
                     Label("在 Finder 顯示復原資料", systemImage: "folder")
                 }
                 Button(role: .destructive) {
+                    viewModel.freezeRecovery(job)
                     isDeleteRecoveryPresented = true
                 } label: {
                     Label("刪除保留資料…", systemImage: "trash.slash")

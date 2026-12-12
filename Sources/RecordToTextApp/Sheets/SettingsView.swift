@@ -37,11 +37,24 @@ enum GoogleAIStudioAPIKeyDraftPolicy {
         return testState.blocksAutoSave(credentialRevision: credentialRevision)
     }
 
+    enum Entry: CaseIterable { case submit, close, environment, explicit }
+
+    static func commit(_ entry: Entry, context: ConnectionProbeContext, draft: String?, saved: String?,
+                       storage: GoogleAIStudioCredentialStorageState, state: SettingsConnectionTestState,
+                       write: (String) -> Void) {
+        guard context.backend == .googleAIStudio, let draft, !draft.isEmpty else { return }
+        if entry == .explicit { write(draft); return }
+        guard !state.isTesting, storage != .unavailable,
+              let value = pendingAutoSaveDraft(normalizedDraft: draft, normalizedInMemoryAPIKey: saved,
+                    credentialRevision: context.credentialRevision, testState: state) else { return }
+        write(value)
+    }
+
     static func pendingAutoSaveDraft(
         normalizedDraft: String?,
         normalizedInMemoryAPIKey: String?,
-        credentialRevision: UUID? = nil,
-        testState: SettingsConnectionTestState = .init()
+        credentialRevision: UUID,
+        testState: SettingsConnectionTestState
     ) -> String? {
         guard let normalizedDraft,
               normalizedDraft != normalizedInMemoryAPIKey,
@@ -176,17 +189,7 @@ private struct SettingsContentView: View {
         .onAppear(perform: syncAllDraftsFromSettings)
         .onDisappear {
             commitPendingDrafts()
-            if let pendingAPIKey = GoogleAIStudioAPIKeyDraftPolicy.pendingAutoSaveDraft(
-                normalizedDraft: normalizedAPIKeyDraft,
-                normalizedInMemoryAPIKey: normalizedInMemoryAPIKey,
-                credentialRevision: apiKeyCredentialRevision,
-                testState: connectionController.apiKeyTestState
-            ) {
-                let targetViewModel = viewModel
-                Task { @MainActor in
-                    await targetViewModel.setGoogleAIStudioAPIKey(pendingAPIKey)
-                }
-            }
+            commitGoogle(.close)
             connectionController.apiKeyTestState.cancelForDisappear()
             apiKeyTestTask?.cancel()
             apiKeyTestTask = nil
@@ -195,7 +198,8 @@ private struct SettingsContentView: View {
             vertexAuthTestTask = nil
             environmentDebounceTask?.cancel()
         }
-        .onChange(of: viewModel.settings.googleAIStudioAPIKey) { _, newValue in
+        .onChange(of: viewModel.settings.googleAIStudioAPIKey) { old, newValue in
+            guard normalizedAPIKeyDraft == normalizedAPIKey(old ?? "") else { return }
             updateAPIKeyDraft(newValue ?? "")
         }
         .onChange(of: apiKeyProbeContext) { _, context in
@@ -296,17 +300,8 @@ private struct SettingsContentView: View {
         } message: {
             Text(viewModel.finishedCleanupPreview.message)
         }
-        .confirmationDialog(
-            "一鍵清除未成功項目與殘留檔？",
-            isPresented: $isLocalUnsuccessfulCleanupPresented,
-            titleVisibility: .visible
-        ) {
-            Button("一鍵清除", role: .destructive) {
-                Task { await viewModel.cleanUpUnsuccessfulJobsAndResidualFiles() }
-            }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text(viewModel.unsuccessfulCleanupPreview.message)
+        .sheet(isPresented: $isLocalUnsuccessfulCleanupPresented) {
+            CleanupSheet(viewModel: viewModel)
         }
     }
 
@@ -439,24 +434,7 @@ private struct SettingsContentView: View {
                         HStack {
                             Button("執行環境檢查…") {
                                 commitPendingDrafts()
-                                if let pendingAPIKey = GoogleAIStudioAPIKeyDraftPolicy.pendingAutoSaveDraft(
-                                    normalizedDraft: normalizedAPIKeyDraft,
-                                    normalizedInMemoryAPIKey: normalizedInMemoryAPIKey,
-                                    credentialRevision: apiKeyCredentialRevision,
-                                    testState: connectionController.apiKeyTestState
-                                ) {
-                                    Task { @MainActor in
-                                        await viewModel.setGoogleAIStudioAPIKey(pendingAPIKey)
-                                        viewModel.refreshEnvironment()
-                                        isLocalEnvironmentPresented = true
-                                    }
-                                } else {
-                                    Task { @MainActor in
-                                        await viewModel.waitForPendingCredentialSaves()
-                                        viewModel.refreshEnvironment()
-                                        isLocalEnvironmentPresented = true
-                                    }
-                                }
+                                commitGoogle(.environment)
                             }
                             Spacer()
                         }
@@ -579,17 +557,7 @@ private struct SettingsContentView: View {
                 trigger: connectionController.apiKeyFailureShakeTrigger,
                 reduceMotion: effectiveReduceMotion
             )
-            .onSubmit {
-                if let draft = GoogleAIStudioAPIKeyDraftPolicy.pendingAutoSaveDraft(
-                    normalizedDraft: normalizedAPIKeyDraft,
-                    normalizedInMemoryAPIKey: normalizedInMemoryAPIKey
-                ) {
-                    Task { @MainActor in
-                        await viewModel.setGoogleAIStudioAPIKey(draft)
-                    }
-                    connectionController.apiKeyTestState.clearResult()
-                }
-            }
+            .onSubmit { commitGoogle(.submit) }
 
             if let unsavedHint = currentUnsavedHint {
                 Text(unsavedHint)
@@ -600,8 +568,9 @@ private struct SettingsContentView: View {
             }
 
             HStack(spacing: AppSpacing.sm) {
-                Button("儲存到 Keychain") {
-                    Task { await viewModel.setGoogleAIStudioAPIKey(apiKeyDraft) }
+                Button(connectionController.apiKeyTestState.blocksAutoSave(credentialRevision: apiKeyCredentialRevision)
+                       ? "仍要儲存這把金鑰" : "儲存到 Keychain") {
+                    commitGoogle(.explicit)
                     connectionController.apiKeyTestState.clearResult()
                 }
                 .disabled(
@@ -1207,6 +1176,7 @@ private struct SettingsContentView: View {
 
                 HStack(spacing: AppSpacing.sm) {
                     Button("刪除全部已結束紀錄…") {
+                        viewModel.freezeFinished()
                         isLocalFinishedCleanupPresented = true
                     }
                     .disabled(!viewModel.hasClearableFinishedJobs)
@@ -1290,6 +1260,24 @@ private struct SettingsContentView: View {
             return "每個文字檔會放在原始錄音旁邊。"
         case .askEveryTime:
             return "每次加入一批錄音時選擇一次輸出資料夾。"
+        }
+    }
+
+    private func commitGoogle(_ entry: GoogleAIStudioAPIKeyDraftPolicy.Entry) {
+        var selected: String?
+        if !viewModel.isGoogleAIStudioCredentialLoading && !viewModel.isGoogleAIStudioCredentialSaving {
+            GoogleAIStudioAPIKeyDraftPolicy.commit(entry, context: apiKeyProbeContext,
+                draft: normalizedAPIKeyDraft, saved: normalizedInMemoryAPIKey,
+                storage: viewModel.googleAIStudioCredentialStorageState,
+                state: connectionController.apiKeyTestState) { selected = $0 }
+        }
+        Task { @MainActor in
+            if let selected { await viewModel.setGoogleAIStudioAPIKey(selected) }
+            if entry == .environment {
+                await viewModel.waitForPendingCredentialSaves()
+                viewModel.refreshEnvironment()
+                isLocalEnvironmentPresented = true
+            }
         }
     }
 

@@ -106,7 +106,7 @@ enum GeminiResponseParser {
         let text = (parts ?? []).compactMap { part -> String? in
             part["thought"] as? Bool == true ? nil : part["text"] as? String
         }.joined().trimmingCharacters(in: .whitespacesAndNewlines)
-        if !recordingContextBlock.isEmpty {
+        if !recordingContextBlock.isEmpty && TranscriptBody.containsSpeech(text) {
             // Markdown cleanup can alter JSON string values or remove a prefix
             // containing the envelope. Reject the original echo before cleanup.
             try OutputContractValidator.validate(
@@ -119,7 +119,7 @@ enum GeminiResponseParser {
             warn("MAX_TOKENS")
             throw CloudOutputTruncatedError(partialText: sanitized, finishMessage: finishMessage)
         }
-        guard !sanitized.isEmpty else {
+        guard TranscriptBody.containsSpeech(sanitized) else {
             warn("empty_transcript_text")
             throw Failure.emptyTranscript(finishReason: reason)
         }

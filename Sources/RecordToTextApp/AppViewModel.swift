@@ -124,6 +124,17 @@ final class AppViewModel: ObservableObject {
     @Published private(set) var splittingJobIDs: Set<UUID> = [] { didSet { refreshQueueSleep() } }
 
     @Published private(set) var jobPersistenceError: String? { didSet { refreshQueueSleep() } }
+    @Published var includePartialTranscripts = false
+    @Published private(set) var pendingCleanup: CleanupIntent?
+    private struct RemovalPlan {
+        let jobs: [TranscriptionJob]
+        let recent: [RecentJobSummary]
+        let targets: JobCleanupTargets
+        let directories: [CleanupDirectory]
+    }
+    private var removalPlan: RemovalPlan?
+    private var finishedPlan: RemovalPlan?
+    private var confirmedDirectories = [CleanupDirectory]()
     private var persistenceRevision: UInt64 = 0
     private var durablePersistenceRevision: UInt64 = 0
     private var jobPersistenceLoadBlocked = false
@@ -305,6 +316,7 @@ final class AppViewModel: ObservableObject {
         let recoveredJournal: PersistenceSnapshot?
         do {
             recoveredJournal = try JobPersistenceStore(ledgerURL: paths.jobLedger, recentURL: paths.recentJobs).recover(repairOutputs: false)
+            pendingCleanup = recoveredJournal?.pendingCleanup
             persistenceRevision = recoveredJournal?.revision ?? 0
             durablePersistenceRevision = persistenceRevision
         } catch {
@@ -1209,6 +1221,7 @@ final class AppViewModel: ObservableObject {
     /// from the live list and recent history. Does not delete source audio,
     /// output TXT, or Temp-Recovery folders.
     func removeFinishedJob(_ id: UUID) {
+        guard !isUnsuccessfulCleanupRunning else { return }
         guard !continuationInFlight.contains(id), !JobRetentionPolicy.continuationAncestorIDs(jobs).contains(id) else { return }
         if let job = jobs.first(where: { $0.id == id }) {
             guard job.stage.isTerminal else {
@@ -1224,9 +1237,22 @@ final class AppViewModel: ObservableObject {
 
     /// Clears every finished job from the queue and the recent-jobs list.
     /// Active and queued work are kept.
+    func freezeFinished() {
+        finishedPlan = RemovalPlan(jobs: jobs, recent: recentJobs, targets: finishedCleanupTargets, directories: [])
+    }
+
     func removeAllFinishedJobs() {
+        guard !isUnsuccessfulCleanupRunning else { return }
+        defer { finishedPlan = nil }
         if queuePausedForRecovery { manualDrainRequested = false }
         let targets = finishedCleanupTargets
+        if let plan = finishedPlan {
+            guard plan.jobs == jobs, plan.recent == recentJobs, targets.liveIDs == plan.targets.liveIDs,
+                  targets.recentIDs == plan.targets.recentIDs else {
+                alert = UserFacingAlert(title: "紀錄已變更", message: "請重新預覽。")
+                return
+            }
+        }
         for id in targets.liveIDs { queueSleep.cancelWork(id) }
         jobs.removeAll(where: { targets.liveIDs.contains($0.id) })
         recentJobs.removeAll(where: { targets.recentIDs.contains($0.id) })
@@ -1288,6 +1314,10 @@ final class AppViewModel: ObservableObject {
 
     var unsuccessfulCleanupPreview: JobCleanupPreview {
         let targets = unsuccessfulCleanupTargets
+        if let plan = removalPlan {
+            return JobCleanupPreview(kind: .unsuccessfulAndResidualFiles, recordCount: selection.ids.count,
+                pausedCount: plan.targets.pausedIDs.intersection(selection.ids).count, recoveryDirectoryCount: selection.dirs.count)
+        }
         return JobCleanupPreview(kind: .unsuccessfulAndResidualFiles, recordCount: targets.recordCount,
             pausedCount: targets.pausedIDs.count, recoveryDirectoryCount: cleanableRecoveryItemCount)
     }
@@ -1311,6 +1341,8 @@ final class AppViewModel: ObservableObject {
 
     func requestUnsuccessfulCleanup(onPrepared: (@MainActor () -> Void)?) {
         guard hasUnsuccessfulItemsToClean, !isUnsuccessfulCleanupRunning, !isPreparingUnsuccessfulCleanup else { return }
+        removalPlan = nil
+        includePartialTranscripts = false
         isPreparingUnsuccessfulCleanup = true
         let scanPaths = paths
         let scanSystemTemp = systemTempRoot
@@ -1323,6 +1355,10 @@ final class AppViewModel: ObservableObject {
                 RecoveryScanner.scan(paths: scanPaths, fileManager: FileManager(), systemTempRoot: scanSystemTemp)
             }.value
             guard let self, !Task.isCancelled, generation == self.recoveryScanGeneration else { return }
+            let directories = await Task.detached(priority: .utility) {
+                report.items.compactMap { CleanupDirectory($0, paths: scanPaths, temp: scanSystemTemp) }
+            }.value
+            self.removalPlan = self.plan(directories)
             self.isPreparingUnsuccessfulCleanup = false
             self.isRecoveryScanRunning = false
             guard !self.isTerminating else { return }
@@ -1332,84 +1368,147 @@ final class AppViewModel: ObservableObject {
         }
     }
 
-    /// One-click cleanup: removes failed / cancelled / interrupted / paused job records
-    /// and deletes all unprotected App-managed temp / Temp-Recovery directories.
-    /// Keeps completed jobs (including `.hasGaps`), output `.txt` files, and source audio untouched.
+    private func plan(_ directories: [CleanupDirectory]) -> RemovalPlan {
+        let protected = protectedJobIDsForUnsuccessfulCleanup()
+        let scope = protectedRecoveryScope(for: jobs.filter { protected.contains($0.id) })
+        let excluded = (jobs.flatMap { [$0.sourcePath, $0.outputPath, $0.rawOutputPath].compactMap { $0 } }
+            + recentJobs.flatMap { [$0.sourcePath, $0.outputPath].compactMap { $0 } })
+            .map { URL(fileURLWithPath: $0).standardizedFileURL.resolvingSymlinksInPath().path }
+        let allowed = directories.filter { entry in
+            let path = URL(fileURLWithPath: entry.path).resolvingSymlinksInPath().path
+            return !scope.jobIDs.contains(entry.jobID) && !scope.standardizedPaths.contains(path)
+                && !excluded.contains(where: { $0.hasPrefix(path + "/") })
+        }
+        return RemovalPlan(jobs: jobs, recent: recentJobs, targets: unsuccessfulCleanupTargets, directories: allowed)
+    }
+
+    private func linkedIDs(_ seeds: Set<UUID>) -> Set<UUID> {
+        var ids = seeds
+        var count = -1
+        while count != ids.count {
+            count = ids.count
+            for job in jobs {
+                let family = [job.id, job.continuationParentJobID, job.cloudContinuationID, job.checkpointOwnerID,
+                              job.failure?.recoveryDirectory.flatMap { UUID(uuidString: URL(fileURLWithPath: $0).lastPathComponent) }]
+                    .compactMap { $0 }
+                if !ids.isDisjoint(with: family) { ids.formUnion(family) }
+            }
+        }
+        return ids
+    }
+
+    private var selection: (ids: Set<UUID>, dirs: [CleanupDirectory]) {
+        guard let plan = removalPlan else { return ([], []) }
+        let keep = includePartialTranscripts ? Set<UUID>() : linkedIDs(Set(plan.directories.filter(\.partial).map(\.jobID)))
+        return (plan.targets.liveIDs.union(plan.targets.recentIDs).subtracting(keep),
+                plan.directories.filter { !keep.contains($0.jobID) })
+    }
+    var cleanupNames: [String] {
+        let ids = selection.ids
+        let names = jobs.filter { ids.contains($0.id) }.map(\.displayName)
+        return names + recentJobs.filter { id in ids.contains(id.id) && !jobs.contains { $0.id == id.id } }.map(\.displayName)
+            + selection.dirs.map { URL(fileURLWithPath: $0.path).lastPathComponent + ($0.partial ? " · 部分稿" : "") }
+    }
+    var partialCount: Int { removalPlan?.directories.filter(\.partial).count ?? 0 }
+    func discardCleanupPreview() { removalPlan = nil; includePartialTranscripts = false }
+
     @discardableResult
     func cleanUpUnsuccessfulJobsAndResidualFiles() async -> (removedRecords: Int, deletedDirectories: Int) {
+        guard let frozen = removalPlan else { return (0, 0) }
+        let chosen = selection
+        discardCleanupPreview()
         isUnsuccessfulCleanupConfirmationPresented = false
-        guard !isUnsuccessfulCleanupRunning else { return (0, 0) }
+        return await commitRemoval(frozen: frozen, ids: chosen.ids, directories: chosen.dirs)
+    }
+
+    func reconcileCleanup() async {
+        guard let pending = pendingCleanup else { return }
+        _ = await commitRemoval(frozen: plan(pending.remaining), ids: [], directories: pending.remaining)
+    }
+
+    private func commitRemoval(frozen: RemovalPlan, ids: Set<UUID>, directories: [CleanupDirectory])
+        async -> (removedRecords: Int, deletedDirectories: Int) {
+        guard !isUnsuccessfulCleanupRunning, !isTerminating, continuationInFlight.isEmpty,
+              activeJobID == nil, splittingJobIDs.isEmpty else {
+            alert = UserFacingAlert(title: "工作進行中", message: "請在工作結束後重新確認清理範圍。")
+            return (0, 0)
+        }
         isUnsuccessfulCleanupRunning = true
-        defer { isUnsuccessfulCleanupRunning = false }
-
-        let targets = unsuccessfulCleanupTargets
-        let removedLiveIDs = targets.liveIDs
-        let removedRecentIDs = targets.recentIDs
-        let allRemovedRecordIDs = removedLiveIDs.union(removedRecentIDs)
-
-        for job in jobs where removedLiveIDs.contains(job.id) {
-            queueSleep.cancelWork(job.id)
-            authorizedContinuations.remove(job.id)
-        }
-        jobs.removeAll(where: { removedLiveIDs.contains($0.id) })
-        recentJobs.removeAll(where: { removedRecentIDs.contains($0.id) })
-
-        if activeJobID == nil && queueTask == nil {
-            manualDrainRequested = false
-        }
-
-        if !allRemovedRecordIDs.isEmpty {
-            persistJobs()
-        }
-
-        let protectedScope = protectedRecoveryScope(for: jobs)
-        let scanPaths = paths
-        let scanSystemTemp = systemTempRoot
-
-        let deletionOutcome = await Task.detached(priority: .utility) { () -> Result<(deleted: Int, failedCount: Int), Error> in
-            let fm = FileManager()
-            let report = RecoveryScanner.scan(
-                paths: scanPaths,
-                fileManager: fm,
-                systemTempRoot: scanSystemTemp
-            )
-            let targets = report.items.filter {
-                !Self.isRecoveryItemProtected($0, scope: protectedScope)
-            }
-            guard !targets.isEmpty else {
-                return .success((0, 0))
-            }
-            do {
-                let result = try RecoveryScanner.deleteItems(
-                    targets,
-                    paths: scanPaths,
-                    fileManager: fm,
-                    systemTempRoot: scanSystemTemp
-                )
-                return .success((result.deleted, result.failures.count))
-            } catch {
-                return .failure(error)
-            }
+        defer { isUnsuccessfulCleanupRunning = false; runRecoveryScan(presentIfNonEmpty: false) }
+        let paths = paths, temp = systemTempRoot
+        let (items, current) = await Task.detached(priority: .utility) {
+            let report = RecoveryScanner.scan(paths: paths, fileManager: FileManager(), systemTempRoot: temp)
+            return (report.items, report.items.compactMap { CleanupDirectory($0, paths: paths, temp: temp) })
         }.value
-
-        runRecoveryScan(presentIfNonEmpty: false)
-
-        switch deletionOutcome {
-        case let .success(stats):
-            if stats.failedCount > 0 {
-                alert = UserFacingAlert(
-                    title: "部分暫存目錄未能刪除",
-                    message: "已清除 \(allRemovedRecordIDs.count) 筆未成功紀錄、刪除 \(stats.deleted) 個暫存目錄；另有 \(stats.failedCount) 個目錄無法刪除，請稍後再試。"
-                )
-            }
-            return (allRemovedRecordIDs.count, stats.deleted)
-        case let .failure(error):
-            alert = UserFacingAlert(
-                title: "無法完整清除暫存資料",
-                message: error.localizedDescription
-            )
-            return (allRemovedRecordIDs.count, 0)
+        let latest = plan(current)
+        let allowed = latest.targets.liveIDs.union(latest.targets.recentIDs)
+        var changed = Set(directories.filter { !latest.directories.contains($0) }.map(\.jobID))
+        for item in items where !directories.contains(where: { $0.path == item.directoryPath }) {
+            if let id = item.jobID { changed.insert(id) }
         }
+        for id in ids where !allowed.contains(id)
+            || frozen.jobs.first(where: { $0.id == id }) != jobs.first(where: { $0.id == id })
+            || frozen.recent.first(where: { $0.id == id }) != recentJobs.first(where: { $0.id == id }) {
+            changed.insert(id)
+        }
+        changed = linkedIDs(changed)
+        let remove = ids.subtracting(changed)
+        let targets = directories.filter { !changed.contains($0.jobID) && latest.directories.contains($0) }
+        let oldJobs = jobs, oldRecent = recentJobs, oldIntent = pendingCleanup
+        let intent = CleanupIntent(revision: persistenceRevision + 1, records: remove, remaining: targets)
+        pendingCleanup = intent
+        jobs.removeAll { remove.contains($0.id) }
+        recentJobs.removeAll { remove.contains($0.id) }
+        let store = JobPersistenceStore(ledgerURL: paths.jobLedger, recentURL: paths.recentJobs)
+        do {
+            guard persistJobs() else { throw CocoaError(.fileWriteUnknown) }
+            try await flushJobPersistence()
+            let saved = try await Task.detached { try store.recover(repairOutputs: false) }.value
+            guard saved?.pendingCleanup?.id == intent.id, !isTerminating, !Task.isCancelled else { throw CancellationError() }
+        } catch {
+            // A materialization failure can follow a successful journal rename.
+            let saved = try? store.recover()
+            if saved?.pendingCleanup?.id != intent.id {
+                jobs = oldJobs
+                recentJobs = oldRecent
+                pendingCleanup = oldIntent
+                persistJobs()
+            }
+            alert = UserFacingAlert(title: "已停止清理，保留復原資料", message: "請確認磁碟空間並重試儲存。")
+            return (0, 0)
+        }
+        for id in remove { queueSleep.cancelWork(id); authorizedContinuations.remove(id) }
+        var deleted = 0, failed = 0
+        for target in targets {
+            if isTerminating || Task.isCancelled { break }
+            guard let item = items.first(where: { $0.directoryPath == target.path }),
+                  plan([target]).directories.contains(target) else { continue }
+            let outcome = await Task.detached(priority: .utility) { () -> Int in
+                guard CleanupDirectory(item, paths: paths, temp: temp) == target else { return 0 }
+                do {
+                    try RecoveryScanner.deleteItem(item, paths: paths, fileManager: FileManager(), systemTempRoot: temp)
+                    return 1
+                } catch { return -1 }
+            }.value
+            if outcome == 1 {
+                deleted += 1
+                for index in jobs.indices where jobs[index].failure?.recoveryDirectory == target.path {
+                    if let f = jobs[index].failure {
+                        jobs[index].failure = JobFailure(stage: f.stage, userMessage: f.userMessage,
+                            technicalDetails: f.technicalDetails, recoverable: false, recoveryDirectory: nil)
+                    }
+                }
+            } else if outcome < 0 { failed += 1 }
+            pendingCleanup?.remaining.removeAll { $0 == target }
+        }
+        if pendingCleanup?.remaining.isEmpty == true { pendingCleanup = nil }
+        persistJobs()
+        do { try await flushJobPersistence() } catch {
+            alert = UserFacingAlert(title: "清理結果待核對", message: "請重試儲存，重新開啟後再核對剩餘目錄。")
+            return (remove.count, deleted)
+        }
+        alert = UserFacingAlert(title: "清理結果", message: "已移除 \(remove.count) 筆紀錄、清理 \(deleted) 個目錄。保留 \(items.count - deleted) 個目錄，跳過 \(directories.count - deleted - failed) 個，失敗 \(failed) 個。")
+        return (remove.count, deleted)
     }
 
     private struct ProtectedRecoveryScope: Sendable {
@@ -1698,6 +1797,7 @@ final class AppViewModel: ObservableObject {
     }
 
     func splitQueuedAudioFileInHalf(_ id: UUID, autoStart: Bool = true) {
+        guard !isUnsuccessfulCleanupRunning else { return }
         guard !splittingJobIDs.contains(id),
               let job = jobs.first(where: { $0.id == id }),
               job.stage == .queued,
@@ -1830,6 +1930,7 @@ final class AppViewModel: ObservableObject {
     }
 
     func addFiles(_ urls: [URL], allowingDuplicates: Bool = false) {
+        guard !isUnsuccessfulCleanupRunning else { return }
         guard !urls.isEmpty else {
             return
         }
@@ -1940,6 +2041,7 @@ final class AppViewModel: ObservableObject {
     }
 
     func startQueuedJobs() {
+        guard !isUnsuccessfulCleanupRunning else { return }
         guard continuationInFlight.isEmpty else {
             return
         }
@@ -2010,6 +2112,7 @@ final class AppViewModel: ObservableObject {
         usingCurrentSettings: Bool = false,
         permittingMissingPrompt: Bool = false
     ) {
+        guard !isUnsuccessfulCleanupRunning else { return }
         guard let index = jobs.firstIndex(where: { $0.id == id }) else {
             return
         }
@@ -2108,6 +2211,7 @@ final class AppViewModel: ObservableObject {
         routeMode: CloudResendRouteMode = .automatic,
         permittingMissingPrompt: Bool = false
     ) {
+        guard !isUnsuccessfulCleanupRunning else { return }
         guard !isTerminating, cloudResendStatus(requestedID) == nil else { return }
         let requestedJob = jobs.first(where: { $0.id == requestedID })
         var id = requestedID
@@ -2208,6 +2312,7 @@ final class AppViewModel: ObservableObject {
     }
 
     func cancelNetworkPausedJob(_ id: UUID) {
+        guard !isUnsuccessfulCleanupRunning else { return }
         queueSleep.cancelWork(id)
         guard !continuationInFlight.contains(id), let index = jobs.firstIndex(where: { $0.id == id }),
               jobs[index].isCloudRecoveryPaused else { return }
@@ -2268,6 +2373,7 @@ final class AppViewModel: ObservableObject {
     }
 
     func resumeLocalQwenJobFromCheckpoint(_ requestedID: UUID) {
+        guard !isUnsuccessfulCleanupRunning else { return }
         guard localResumeStatus(requestedID) == nil else {
             return
         }
@@ -2380,6 +2486,12 @@ final class AppViewModel: ObservableObject {
         ])
     }
 
+    func freezeRecovery(_ job: TranscriptionJob) {
+        let report = RecoveryScanner.scan(paths: paths, fileManager: fileManager, systemTempRoot: systemTempRoot)
+        confirmedDirectories = report.items.filter { $0.directoryPath == job.failure?.recoveryDirectory }
+            .compactMap { CleanupDirectory($0, paths: paths, temp: systemTempRoot) }
+    }
+
     func deleteRecovery(for job: TranscriptionJob) {
         guard let path = job.failure?.recoveryDirectory else {
             return
@@ -2411,28 +2523,7 @@ final class AppViewModel: ObservableObject {
             return
         }
 
-        do {
-            if fileManager.fileExists(atPath: target.path) {
-                try fileManager.removeItem(at: target)
-            }
-            if let index = jobs.firstIndex(where: { $0.id == job.id }),
-               let failure = jobs[index].failure {
-                jobs[index].failure = JobFailure(
-                    stage: failure.stage,
-                    userMessage: failure.userMessage,
-                    technicalDetails: failure.technicalDetails,
-                    recoverable: failure.recoverable,
-                    recoveryDirectory: nil
-                )
-                jobs[index].logLines.append("已刪除失敗時保留的復原資料。")
-                persistJobs()
-            }
-        } catch {
-            alert = UserFacingAlert(
-                title: "無法刪除復原資料",
-                message: error.localizedDescription
-            )
-        }
+        commitDirectorySelection()
     }
 
     func revealOutput(for summary: RecentJobSummary) {
@@ -2466,6 +2557,7 @@ final class AppViewModel: ObservableObject {
     }
 
     func retryRecentJob(_ summary: RecentJobSummary) {
+        guard !isUnsuccessfulCleanupRunning else { return }
         enqueueValidatedJobs([
             (
                 url: URL(fileURLWithPath: summary.sourcePath),
@@ -2577,6 +2669,7 @@ final class AppViewModel: ObservableObject {
     }
 
     func requestDeleteRecoveryScanItem(_ item: RecoveryScanItem) {
+        confirmedDirectories = [CleanupDirectory(item, paths: paths, temp: systemTempRoot)].compactMap { $0 }
         recoveryItemPendingDeletion = item
     }
 
@@ -2596,97 +2689,30 @@ final class AppViewModel: ObservableObject {
             )
             return
         }
-        do {
-            try RecoveryScanner.deleteItem(
-                item,
-                paths: paths,
-                fileManager: fileManager,
-                systemTempRoot: systemTempRoot
-            )
-            // Clear matching job failure recovery pointer if present.
-            if let jobID = item.jobID,
-               let index = jobs.firstIndex(where: { $0.id == jobID }),
-               let failure = jobs[index].failure,
-               failure.recoveryDirectory == item.directoryPath
-            {
-                jobs[index].failure = JobFailure(
-                    stage: failure.stage,
-                    userMessage: failure.userMessage,
-                    technicalDetails: failure.technicalDetails,
-                    recoverable: failure.recoverable,
-                    recoveryDirectory: nil
-                )
-                jobs[index].logLines.append("已從復原掃描刪除暫存／復原資料。")
-                persistJobs()
-            }
-            runRecoveryScan(presentIfNonEmpty: false)
-        } catch {
-            alert = UserFacingAlert(
-                title: "無法刪除",
-                message: error.localizedDescription
-            )
-        }
+        commitDirectorySelection()
     }
 
     func requestBulkCleanupNonRecoverable() {
-        let count = recoveryScanReport?.items.filter {
-            $0.kind == .orphaned || $0.kind == .damaged
-        }.count ?? 0
-        guard count > 0 else {
-            return
-        }
-        isBulkCleanupConfirmationPresented = true
+        confirmedDirectories = (recoveryScanReport?.items ?? []).filter { $0.kind != .recoverable }
+            .compactMap { CleanupDirectory($0, paths: paths, temp: systemTempRoot) }.filter { !$0.partial }
+        isBulkCleanupConfirmationPresented = !confirmedDirectories.isEmpty
     }
 
     func confirmBulkCleanupNonRecoverable() {
         isBulkCleanupConfirmationPresented = false
-        let candidates = recoveryScanReport?.items.filter {
-            $0.kind == .orphaned || $0.kind == .damaged
-        } ?? []
-        guard !candidates.isEmpty else {
-            return
-        }
-        let protectedScope = activeProtectedRecoveryScope()
-        let targets = candidates.filter { !Self.isRecoveryItemProtected($0, scope: protectedScope) }
-        let skippedProtectedCount = candidates.count - targets.count
-        guard !targets.isEmpty else {
-            alert = UserFacingAlert(
-                title: "復原資料使用中",
-                message: "所有選取目錄目前皆正由佇列中或進行中的工作引用，無法刪除。"
-            )
-            return
-        }
-        do {
-            let result = try RecoveryScanner.deleteItems(
-                targets,
-                paths: paths,
-                fileManager: fileManager,
-                systemTempRoot: systemTempRoot
-            )
-            runRecoveryScan(presentIfNonEmpty: false)
-            if !result.failures.isEmpty || skippedProtectedCount > 0 {
-                var detailParts = ["已刪除 \(result.deleted) 項"]
-                if skippedProtectedCount > 0 {
-                    detailParts.append("略過使用中 \(skippedProtectedCount) 項")
-                }
-                if !result.failures.isEmpty {
-                    detailParts.append("失敗 \(result.failures.count) 項")
-                }
-                alert = UserFacingAlert(
-                    title: "部分項目未能刪除",
-                    message: detailParts.joined(separator: "；") + "。"
-                )
-            }
-        } catch {
-            alert = UserFacingAlert(
-                title: "無法批次清理",
-                message: error.localizedDescription
-            )
-        }
+        commitDirectorySelection()
+    }
+
+    private func commitDirectorySelection() {
+        let frozen = plan(confirmedDirectories)
+        confirmedDirectories.removeAll()
+        guard !frozen.directories.isEmpty else { return }
+        Task { _ = await commitRemoval(frozen: frozen, ids: [], directories: frozen.directories) }
     }
 
     /// Re-enqueue the original source audio if it still exists on disk.
     func requeueRecoverableSource(_ item: RecoveryScanItem) {
+        guard !isUnsuccessfulCleanupRunning else { return }
         guard item.kind == .recoverable else {
             return
         }
@@ -2888,6 +2914,7 @@ final class AppViewModel: ObservableObject {
     }
 
     private func scheduleQueueIfNeeded() {
+        guard !isUnsuccessfulCleanupRunning else { return }
         guard !isTerminating, queueTask == nil, nextRunnableJobID != nil else {
             return
         }
@@ -2921,6 +2948,7 @@ final class AppViewModel: ObservableObject {
 
     private func drainQueue() async {
         while !Task.isCancelled,
+              !isUnsuccessfulCleanupRunning,
               !isTerminating,
               manualDrainRequested,
               !queuePausedForEnvironment,
@@ -3081,6 +3109,20 @@ final class AppViewModel: ObservableObject {
     }
 
     func acceptCompletedResult(_ result: PipelineResult, id: UUID) async -> Bool {
+        if let proof = result.evidence {
+            let valid = await Task.detached {
+                (try? FileIntegrity.sha256(of: result.outputURL)) == proof.outputHash &&
+                    (try? OutputContractValidator.readTranscript(at: result.outputURL)) != nil
+            }.value
+            guard valid else {
+                if let i = jobs.firstIndex(where: { $0.id == id }) {
+                    jobs[i].stage = .interrupted
+                    jobs[i].failure = JobFailure(stage: .writingOutput, userMessage: "輸出已變更或沒有正文，請核對檔案。", technicalDetails: "output_changed", recoverable: true)
+                    persistJobs()
+                }
+                return false
+            }
+        }
         let cancellationArrivedTooLate = cancellationRequested.contains(id)
             if let index = jobs.firstIndex(where: { $0.id == id }) {
                 jobs[index].stage = .completed
@@ -3089,6 +3131,7 @@ final class AppViewModel: ObservableObject {
                 jobs[index].progressTotal = nil
                 jobs[index].outputPath = result.outputURL.path
                 jobs[index].rawOutputPath = result.rawOutputURL?.path
+                jobs[index].evidence = result.evidence
                 jobs[index].cloudDiagnostics = result.cloudDiagnostics
                 jobs[index].cloudSegmentMetadata =
                     result.cloudSegmentMetadata.isEmpty
@@ -4143,8 +4186,9 @@ final class AppViewModel: ObservableObject {
             }
             syncedRecentJobsState = (jobsMutationRevision, recentJobsMutationRevision)
         }
-        let snapshot = PersistenceSnapshot(revision: persistenceRevision, jobs: jobs,
+        var snapshot = PersistenceSnapshot(revision: persistenceRevision, jobs: jobs,
             recentJobs: recentJobs, recentHistoryLimit: max(settings.recentJobLimit, 0))
+        snapshot.pendingCleanup = pendingCleanup
         let migrating = legacyLedgerCredentialMigrationPending
         let effectiveUrgency: JobPersistenceCoordinator.Urgency = pendingPersistenceSubmission?.1 == .critical ? .critical : urgency
         pendingPersistenceSubmission = (snapshot, effectiveUrgency)

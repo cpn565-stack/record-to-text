@@ -278,9 +278,11 @@ final class SettingsConnectionContextTests: XCTestCase {
         let token = state.begin(context: ctx)
         _ = state.complete(generation: token, currentContext: ctx, succeeded: false, message: "failed")
         var writes = [String]()
-        if let value = GoogleAIStudioAPIKeyDraftPolicy.pendingAutoSaveDraft(
-            normalizedDraft: "bad", normalizedInMemoryAPIKey: "old") { writes.append(value) }
-        XCTAssertTrue(writes.isEmpty)
+        for entry in GoogleAIStudioAPIKeyDraftPolicy.Entry.allCases {
+            GoogleAIStudioAPIKeyDraftPolicy.commit(entry, context: ctx, draft: "bad", saved: "old",
+                storage: .stored, state: state) { writes.append($0) }
+            XCTAssertEqual(writes, entry == .explicit ? ["bad"] : [])
+        }
     }
 
     private func studioContext(revision: UUID = UUID(), modelID: String = "gemini-test") -> ConnectionProbeContext {

@@ -382,6 +382,8 @@ public final class TranscriptionEngine {
         sleepPrevention.begin()
         defer { sleepPrevention.end() }
         defer {
+            try? fileManager.removeItem(at: workingDirectory.appendingPathComponent(LocalSourceVerification.snapshotFileName))
+            try? fileManager.removeItem(at: requestURL)
             if !shouldKeepWorkingDirectory,
                fileManager.fileExists(atPath: workingDirectory.path) {
                 do {
@@ -413,7 +415,16 @@ public final class TranscriptionEngine {
             )
 
             update(.stage(.validating))
-            let sourceMetadata = try await probeService.probe(sourceURL)
+            let snapshot = workingDirectory.appendingPathComponent(LocalSourceVerification.snapshotFileName)
+            let cloud = job.snapshot.backendType != .localQwen
+            var job = job
+            if cloud {
+                try probeService.validateSnapshotSpace(sourceURL, in: workingDirectory)
+                let facts = try await LocalSourceVerification.snapshotAndVerify(sourceURL: sourceURL, snapshotURL: snapshot)
+                job.verifiedRecording = RecordingID(facts)
+            }
+            let processingSource = cloud ? snapshot : sourceURL
+            let sourceMetadata = try await probeService.probe(processingSource, originalExtension: sourceURL.pathExtension)
             if let sourceSlice = job.sourceSlice {
                 try sourceSlice.validate(sourceDuration: sourceMetadata.duration)
                 update(
@@ -503,7 +514,7 @@ public final class TranscriptionEngine {
             }
 
             let silenceAnalysisCache = JobSilenceAnalysisCache(
-                sourceURL: sourceURL,
+                sourceURL: processingSource,
                 fileManager: fileManager
             )
 
@@ -516,7 +527,7 @@ public final class TranscriptionEngine {
                 let result = try await runGoogleAIStudioPipeline(
                     job: job,
                     startedAt: startedAt,
-                    sourceURL: sourceURL,
+                    sourceURL: processingSource,
                     workingDirectory: workingDirectory,
                     outputDirectory: outputDirectory,
                     metadata: metadata,
@@ -530,7 +541,7 @@ public final class TranscriptionEngine {
                 let result = try await runVertexAIPipeline(
                     job: job,
                     startedAt: startedAt,
-                    sourceURL: sourceURL,
+                    sourceURL: processingSource,
                     workingDirectory: workingDirectory,
                     outputDirectory: outputDirectory,
                     metadata: metadata,
@@ -1132,6 +1143,8 @@ public final class TranscriptionEngine {
             let convertedText = try OutputContractValidator.readTranscript(
                 at: convertedTranscriptURL
             )
+            let localSource = try localPreparation.map { RecordingID($0.sourceFacts) } ?? RecordingID(checking: sourceURL)
+            let evidence = TranscriptEvidence(source: localSource, text: convertedText, job: job, duration: metadata.duration)
             let finalOutputURL = try writeUniqueText(
                 convertedText,
                 sourceURL: sourceURL,
@@ -1141,7 +1154,7 @@ public final class TranscriptionEngine {
                     sourceSlice: job.sourceSlice
                 ),
                 publicationJob: job,
-                publicationResult: { .init(outputURL: $0, rawOutputURL: nil, duration: Date().timeIntervalSince(startedAt), containsSkippedAudio: (v2Merged?.containsGaps ?? false) || segmentManifest.segments.contains { $0.status == .completedWithGaps }) }
+                publicationResult: { .init(outputURL: $0, rawOutputURL: nil, duration: Date().timeIntervalSince(startedAt), containsSkippedAudio: (v2Merged?.containsGaps ?? false) || segmentManifest.segments.contains { $0.status == .completedWithGaps }, evidence: evidence) }
             )
             update(.progress(current: 100, total: 100, unit: "percent"))
 
@@ -1173,7 +1186,7 @@ public final class TranscriptionEngine {
             let completedResult = PipelineResult(
                 outputURL: finalOutputURL, rawOutputURL: preservedRawURL,
                 duration: Date().timeIntervalSince(startedAt),
-                containsSkippedAudio: segmentManifest.segments.contains { $0.status == .completedWithGaps }
+                containsSkippedAudio: (v2Merged?.containsGaps ?? false) || segmentManifest.segments.contains { $0.status == .completedWithGaps }, evidence: evidence
             )
             if let persistCompletion { shouldKeepWorkingDirectory = !(await persistCompletion(completedResult)) }
             if !shouldKeepWorkingDirectory {
@@ -2431,6 +2444,7 @@ public final class TranscriptionEngine {
                 maximumSegmentDuration: segmentLimit,
                 paths: paths,
                 allowCrossCloudBackend: job.continuationParentJobID != nil,
+                verifiedSource: job.verifiedRecording,
                 fileManager: fileManager
             )
             resumeCheckpoint = loaded
@@ -2508,6 +2522,8 @@ public final class TranscriptionEngine {
             },
             speakerRoster: speakerRoster
         )
+        guard let verified = job.verifiedRecording else { throw RecordingID.changed }
+        segmentManifest.origin = CheckpointOrigin(job: job, source: verified)
         if let resumeCheckpoint {
             segmentManifest.discardedDiagnostics = resumeCheckpoint.discardedDiagnostics.map {
                 var diagnostic = $0
@@ -2530,6 +2546,7 @@ public final class TranscriptionEngine {
                 let checked = TranscriptTimestampValidator.validate(text: reusable.transcript,
                     startSeconds: record.startSeconds, endSeconds: record.endSeconds)
                 try AtomicFileWriter.writeText(checked.text, to: destination)
+                segmentManifest.segments[segmentIndex - 1].transcriptHash = try FileIntegrity.sha256(of: destination)
                 var diagnostic = reusable.diagnostic ?? CloudSegmentDiagnostic(
                     startSeconds: record.startSeconds, endSeconds: record.endSeconds, outcome: .completed)
                 diagnostic.reusedFromCheckpoint = true
@@ -2802,6 +2819,7 @@ public final class TranscriptionEngine {
                 )
                 try budget.commit {
                 try AtomicFileWriter.writeText(validatedText, to: transcriptURL)
+                segmentManifest.segments[segmentIndex - 1].transcriptHash = try FileIntegrity.sha256(of: transcriptURL)
                 let absorbedDiscarded = pendingDiscardedByRoot.removeValue(forKey: rootID)
                 let recordedMetadata = result.metadata.withDiscardedTruncatedEntries(
                     absorbedDiscarded
@@ -3037,6 +3055,7 @@ public final class TranscriptionEngine {
                 recordingContextBlock: validationContext
             )
         }
+        guard completedSegmentTexts.contains(where: TranscriptBody.containsSpeech) else { throw LocalMergeError.noSpeechContent }
         var segmentMetadata = mergeableSegments.compactMap(\.cloudMetadata)
         let mergedText: String
         if let finalizeTranscript {
@@ -3142,16 +3161,19 @@ public final class TranscriptionEngine {
             segments: (segmentManifest.discardedDiagnostics ?? []) + mergeableSegments.compactMap(\.diagnostic),
             postprocessingSeconds: postprocessingStart.duration(to: .now).secondsValue,
             failureHistory: failureHistory.snapshot())
+        _ = try await LocalSourceVerification.confirmUnchanged(sourceURL: job.sourceURL, expectedSHA256: verified.sha256)
+        let evidence = TranscriptEvidence(source: verified, text: finalTranscribedText, job: job, duration: metadata.duration)
+        try Task.checkCancellation()
         let finalOutputURL = try writeUniqueText(
             finalTranscribedText,
-            sourceURL: sourceURL,
+            sourceURL: job.sourceURL,
             directory: outputDirectory,
             suffix: outputSuffix(
                 job.snapshot.outputFilenameSuffix,
                 sourceSlice: job.sourceSlice
             ),
             publicationJob: job,
-            publicationResult: { .init(outputURL: $0, rawOutputURL: nil, duration: Date().timeIntervalSince(startedAt), containsSkippedAudio: !blockedSegments.isEmpty, cloudSegmentMetadata: segmentMetadata, incompleteCloudSegmentIndices: blockedSegments.map(\.segmentIndex), recoveryDirectory: gapRecoveryDirectory, cloudDiagnostics: cloudDiagnostics) }
+            publicationResult: { .init(outputURL: $0, rawOutputURL: nil, duration: Date().timeIntervalSince(startedAt), containsSkippedAudio: !blockedSegments.isEmpty, cloudSegmentMetadata: segmentMetadata, incompleteCloudSegmentIndices: blockedSegments.map(\.segmentIndex), recoveryDirectory: gapRecoveryDirectory, cloudDiagnostics: cloudDiagnostics, evidence: evidence) }
         )
 
         update(
@@ -3171,7 +3193,7 @@ public final class TranscriptionEngine {
             cloudSegmentMetadata: segmentMetadata,
             incompleteCloudSegmentIndices: blockedSegments.map(\.segmentIndex),
             recoveryDirectory: gapRecoveryDirectory,
-            cloudDiagnostics: cloudDiagnostics
+            cloudDiagnostics: cloudDiagnostics, evidence: evidence
         )
     }
 
@@ -3541,6 +3563,7 @@ extension TranscriptionEngine {
             )
         }
 
+        for i in recoveredRecords.indices { recoveredRecords[i].transcriptHash = sourceManifest.segments[i].transcriptHash }
         var recoveredManifestValue = AudioSegmentManifest(
             schemaVersion: sourceManifest.schemaVersion,
             jobID: sourceManifest.jobID,
@@ -3551,6 +3574,7 @@ extension TranscriptionEngine {
             segments: recoveredRecords,
             speakerRoster: sourceManifest.speakerRoster
         )
+        recoveredManifestValue.origin = sourceManifest.origin
         recoveredManifestValue.discardedDiagnostics = sourceManifest.discardedDiagnostics
         recoveredManifestValue.failureHistory = sourceManifest.failureHistory
         recoveredManifestValue.networkRecovery = sourceManifest.networkRecovery

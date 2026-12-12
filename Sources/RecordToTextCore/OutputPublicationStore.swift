@@ -19,6 +19,7 @@ public struct OutputPublicationStore: Sendable {
     }
     private func url(_ id: UUID) -> URL { directory.appendingPathComponent("\(id.uuidString).json") }
     public func prepare(job: TranscriptionJob, result: PipelineResult, text: String) throws {
+        try OutputContractValidator.validate(text: text, path: result.outputURL.path)
         var normalized = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
         if normalized.unicodeScalars.first?.value == 0xFEFF { normalized.removeFirst() }
         let intent = OutputPublicationIntent(jobID: job.id, sourcePath: job.sourcePath,
@@ -37,7 +38,14 @@ public struct OutputPublicationStore: Sendable {
         guard intent.jobID == job.id, intent.sourcePath == job.sourcePath,
               let output = try? Data(contentsOf: intent.result.outputURL),
               !output.isEmpty, Self.digest(output) == intent.sha256 else { return nil }
+        guard let text = String(data: output, encoding: .utf8),
+              (try? OutputContractValidator.validate(text: text, path: intent.result.outputURL.path)) != nil else { return nil }
+        if let proof = intent.result.evidence {
+            guard proof.outputHash == intent.sha256, proof.contract == job.snapshot.outputContract,
+                  (try? RecordingID(checking: job.sourceURL)) == proof.source else { return nil }
+        }
         var recovered = job
+        recovered.evidence = intent.result.evidence
         recovered.stage = .completed
         recovered.outputCompleteness = intent.result.containsSkippedAudio ? .hasGaps : .complete
         recovered.outputPath = intent.result.outputURL.path
@@ -68,7 +76,7 @@ public struct OutputPublicationStore: Sendable {
             guard let id = UUID(uuidString: entry.deletingPathExtension().lastPathComponent), !pending.contains(id) else { continue }
             let work = FileManager.default.temporaryDirectory.appendingPathComponent("record-to-text", isDirectory: true).appendingPathComponent(id.uuidString, isDirectory: true)
             do {
-                if FileManager.default.fileExists(atPath: work.path) { try FileManager.default.removeItem(at: work) }
+                if snapshot.jobs.contains(where: { $0.id == id && $0.stage == .completed }), FileManager.default.fileExists(atPath: work.path) { try FileManager.default.removeItem(at: work) }
                 try FileManager.default.removeItem(at: entry)
             } catch { /* Keep the intent so a later durable snapshot can retry cleanup. */ }
         }

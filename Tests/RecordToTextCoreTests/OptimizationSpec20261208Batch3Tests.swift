@@ -319,6 +319,9 @@ final class OptimizationSpec20261208Batch3Tests: XCTestCase {
         XCTAssertFalse(model.manualDrainRequested)
         XCTAssertNil(model.activeJobID)
 
+        model.requestUnsuccessfulCleanup()
+        while model.isPreparingUnsuccessfulCleanup { try await Task.sleep(for: .milliseconds(10)) }
+        model.includePartialTranscripts = true
         _ = await model.cleanUpUnsuccessfulJobsAndResidualFiles()
         XCTAssertFalse(model.manualDrainRequested)
         model.refreshEnvironment()
@@ -868,28 +871,28 @@ final class OptimizationSpec20261208Batch3Tests: XCTestCase {
         XCTAssertEqual(
             GoogleAIStudioAPIKeyDraftPolicy.pendingAutoSaveDraft(
                 normalizedDraft: "AIza-new",
-                normalizedInMemoryAPIKey: nil
+                normalizedInMemoryAPIKey: nil, credentialRevision: UUID(), testState: .init()
             ),
             "AIza-new"
         )
         XCTAssertEqual(
             GoogleAIStudioAPIKeyDraftPolicy.pendingAutoSaveDraft(
                 normalizedDraft: "AIza-updated",
-                normalizedInMemoryAPIKey: "AIza-old"
+                normalizedInMemoryAPIKey: "AIza-old", credentialRevision: UUID(), testState: .init()
             ),
             "AIza-updated"
         )
         XCTAssertNil(
             GoogleAIStudioAPIKeyDraftPolicy.pendingAutoSaveDraft(
                 normalizedDraft: nil,
-                normalizedInMemoryAPIKey: "AIza-old"
+                normalizedInMemoryAPIKey: "AIza-old", credentialRevision: UUID(), testState: .init()
             ),
             "Empty draft must never auto-clear an existing Keychain credential"
         )
         XCTAssertNil(
             GoogleAIStudioAPIKeyDraftPolicy.pendingAutoSaveDraft(
                 normalizedDraft: "AIza-same",
-                normalizedInMemoryAPIKey: "AIza-same"
+                normalizedInMemoryAPIKey: "AIza-same", credentialRevision: UUID(), testState: .init()
             )
         )
         XCTAssertTrue(

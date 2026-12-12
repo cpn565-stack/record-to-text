@@ -63,6 +63,7 @@ public enum AudioSegmentStatus: String, Codable, Equatable, Sendable {
 }
 
 public struct AudioSegmentRecord: Codable, Equatable, Sendable {
+    public var transcriptHash: String?
     public var segmentIndex: Int
     public var segmentCount: Int
     public let startSeconds: Double
@@ -119,6 +120,7 @@ public struct AudioSegmentRecord: Codable, Equatable, Sendable {
 }
 
 public struct AudioSegmentManifest: Codable, Equatable, Sendable {
+    public var origin: CheckpointOrigin?
     public let schemaVersion: Int
     public let jobID: UUID
     public let sourceDurationSeconds: Double

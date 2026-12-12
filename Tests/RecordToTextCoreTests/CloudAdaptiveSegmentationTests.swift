@@ -576,8 +576,9 @@ final class CloudAdaptiveSegmentationTests: XCTestCase {
         try JSONEncoder().encode(manifest).write(to: manifestURL)
         let resumedTransport = MockAIStudioTransport(responses: [.success(("STOP", second))])
         MockAdaptiveCloudURLProtocol.handler = { try resumedTransport.handle(request: $0) }
-        let resumed = TranscriptionJob(sourcePath: source.path, snapshot: snapshot,
+        var resumed = TranscriptionJob(sourcePath: source.path, snapshot: snapshot,
             resumeFromRecoveryDirectory: checkpointDirectory.path)
+        resumed.continuationParentJobID = job.id
         // Keep checkpoint during this verification, as if durable completion is delayed.
         let result = try await engine.run(job: resumed, persistCompletion: { _ in false }) { _ in }
         let text = try String(contentsOf: result.outputURL, encoding: .utf8)
