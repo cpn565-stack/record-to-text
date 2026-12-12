@@ -60,6 +60,36 @@ final class OpenAIServiceTests: XCTestCase {
         XCTAssertFalse(OfficialTransport.allowed(URLRequest(url: URL(string: "https://example.org/v1/responses")!)))
     }
 
+    func testBlockedRedirectAndOversizeReviewNeverReachTransport() async throws {
+        let transport = OfficialTransport()
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let origin = URL(string: "https://api.openai.com/v1/responses")!
+        let other = URLRequest(url: URL(string: "https://example.org/v1/responses")!)
+        let redirect = try XCTUnwrap(HTTPURLResponse(url: origin, statusCode: 307, httpVersion: nil,
+            headerFields: ["Location": other.url!.absoluteString]))
+        // Use an unstarted task solely to call the redirect delegate.
+        let task = session.dataTask(with: origin)
+        let forwarded: URLRequest? = await withCheckedContinuation { result in
+            transport.urlSession(session, task: task, willPerformHTTPRedirection: redirect, newRequest: other) {
+                result.resume(returning: $0)
+            }
+        }
+        XCTAssertNil(forwarded)
+        XCTAssertEqual(task.state, .suspended)
+        let mock = FixtureOpenAI([])
+        let client = OpenAIClient(key: "fixture", transport: mock)
+        for (keywords, background) in [([String(repeating: "A", count: 131_072)], ""), ([], String(repeating: "字", count: 501))] {
+            do {
+                _ = try await client.review(audio: Data([1]), clip: AudioRange(0, 1000)!, text: "原句",
+                    selection: NSRange(location: 0, length: 2), keywords: keywords, background: background)
+                XCTFail("Overlong input was accepted")
+            } catch { XCTAssertEqual(error as? OpenAIError, .parameters) }
+        }
+        let requests = await mock.requests
+        XCTAssertTrue(requests.isEmpty)
+    }
+
     @MainActor func testExplicitKeysAndRouteScope() async throws {
         let root = try TestSupport.makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -115,7 +145,17 @@ final class OpenAIServiceTests: XCTestCase {
         let paths = ApplicationPaths(root: sandbox.appendingPathComponent("Support"))
         try paths.createDirectories()
         let store = JobPersistenceStore(ledgerURL: paths.jobLedger, recentURL: paths.recentJobs)
-        try store.write(.init(revision: 52, jobs: [], recentJobs: [], recentHistoryLimit: 10))
+        let snapshot = JobSnapshot(modelID: "legacy", glossaryID: nil, glossaryName: nil,
+            terms: [], prompt: "fixture", outputLocationMode: .fixedDirectory,
+            outputDirectory: sandbox.path, keepRawTranscript: false, backendType: .vertexAI)
+        let queued = TranscriptionJob(sourcePath: sandbox.appendingPathComponent("queued.wav").path, snapshot: snapshot)
+        var done = TranscriptionJob(sourcePath: sandbox.appendingPathComponent("done.wav").path,
+                                    snapshot: snapshot, stage: .completed)
+        done.outputPath = sandbox.appendingPathComponent("done.txt").path
+        done.outputCompleteness = .complete
+        try store.write(.init(revision: 52, jobs: [queued, done], recentJobs: [.init(job: done)], recentHistoryLimit: 10))
+        let legacy = try XCTUnwrap(store.recover(repairOutputs: false))
+        XCTAssertEqual(legacy.recentJobs.map(\.id), [done.id])
         try AtomicFileWriter.writeText(#"{"backendType":"vertexAI","googleAIStudioAPIKey":"fixture"}"#, to: paths.settings)
         try AtomicFileWriter.writeText("old", to: paths.tempRecovery.appendingPathComponent("part.txt"))
         try AtomicFileWriter.writeText("excluded", to: paths.tempRecovery.appendingPathComponent("test.wav"))
@@ -154,7 +194,13 @@ final class OpenAIServiceTests: XCTestCase {
         try AtomicFileWriter.writeText("old", to: piece)
         let restored = try await run(true)
         XCTAssertEqual(restored, 0)
-        XCTAssertEqual(try store.recover(repairOutputs: false)?.revision, 52)
+        let restoredState = try XCTUnwrap(store.recover(repairOutputs: false))
+        XCTAssertEqual(restoredState.revision, 52)
+        XCTAssertEqual(restoredState.jobs.map(\.id), legacy.jobs.map(\.id))
+        XCTAssertEqual(restoredState.jobs.map(\.stage), legacy.jobs.map(\.stage))
+        XCTAssertTrue(restoredState.jobs.allSatisfy { $0.snapshot.backendType == .vertexAI })
+        XCTAssertEqual(restoredState.recentJobs.map(\.id), [done.id])
+        XCTAssertEqual(restoredState.recentJobs.first?.outputPath, done.outputPath)
         XCTAssertEqual(try String(contentsOf: paths.settings), #"{"backendType":"vertexAI"}"#)
         XCTAssertFalse(fm.fileExists(atPath: paths.tempRecovery.appendingPathComponent("test.wav").path))
         let newer = try XCTUnwrap(fm.contentsOfDirectory(at: sandbox, includingPropertiesForKeys: nil)

@@ -26,6 +26,113 @@ private actor DelayedTransport: OpenAITransport {
 
 @MainActor
 final class DevelopmentAcceptanceTests: XCTestCase {
+    func testCloudSourceChangesAfterSendKeepsRecoveryButDoesNotPublish() async throws {
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let f = try await OpenAIFixture(root: root, seconds: 4)
+        let mock = DelayedTransport()
+        let grant = OpenAIExecution(scope: f.scope, client: OpenAIClient(key: "fixture", transport: mock))
+        let task = Task { try await f.engine.run(job: f.job, openAI: grant) { _ in } }
+        try await TestSupport.eventually { await mock.requests.count == 1 }
+        var bytes = try Data(contentsOf: f.job.sourceURL)
+        bytes[bytes.count - 1] ^= 1
+        try bytes.write(to: f.job.sourceURL)
+        await mock.finish(.init(200, Data(#"{"text":"已完成的分段"}"#.utf8)))
+        do {
+            _ = try await task.value
+            XCTFail("A replaced source must not produce a final transcript")
+        } catch let failure as PipelineExecutionError {
+            let dir = try XCTUnwrap(failure.recoveryDirectory)
+            let files = try FileManager.default.subpathsOfDirectory(atPath: dir.path)
+            XCTAssertTrue(files.contains(RecoveryScanner.partialTranscriptFileName))
+            XCTAssertFalse(files.contains { $0.hasSuffix(".mp3") || $0.contains("source-snapshot") })
+        }
+        let requests = await mock.requests
+        XCTAssertEqual(requests.count, 1)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: root.path).allSatisfy { !$0.hasSuffix(".txt") })
+        XCTAssertNil(try OutputPublicationStore(paths: f.paths).recover(job: f.job))
+    }
+
+    func testTwoJobsWithSameOutputStemRecoverExactlyTheirOwnPublishedCopies() async throws {
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let f = try await OpenAIFixture(root: root, seconds: 2)
+        let other = TranscriptionJob(sourcePath: f.job.sourcePath, snapshot: f.job.snapshot)
+        let mock = FixtureOpenAI([.init(200, Data(#"{"text":"第一份成果"}"#.utf8)),
+                                  .init(200, Data(#"{"text":"第二份成果"}"#.utf8))])
+        let first = try await f.engine.run(job: f.job, openAI: f.grant(mock)) { _ in }
+        let frozen = try Data(contentsOf: first.outputURL)
+        let second = try await f.engine.run(job: other, openAI: f.grant(mock, job: other)) { _ in }
+        XCTAssertNotEqual(first.outputURL, second.outputURL)
+        XCTAssertEqual(try Data(contentsOf: first.outputURL), frozen)
+        XCTAssertTrue(try String(contentsOf: second.outputURL).contains("第二份成果"))
+        let store = OutputPublicationStore(paths: f.paths)
+        let recovered = try store.recoverKnownJobs([f.job, other])
+        XCTAssertEqual(recovered.map(\.outputPath), [first.outputURL.path, second.outputURL.path])
+        XCTAssertEqual(try store.recoverKnownJobs(recovered).map(\.id), [f.job.id, other.id])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path).filter { $0.hasSuffix(".txt") }.count, 2)
+        let requests = await mock.requests
+        XCTAssertEqual(requests.count, 2)
+    }
+
+    func testLocalDraftReviewRequiresActiveSelectionAndSendsOnlyFinalClip() async throws {
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let f = try await OpenAIFixture(root: root, seconds: 6)
+        let model = AppViewModel(paths: f.paths, systemTempRoot: root.appendingPathComponent("Temp"), credentialStore: IsolatedKey())
+        await model.waitForCredentialLoading()
+        await model.updateOpenAIKey("fixture", action: .session)
+        let mock = FixtureOpenAI([try responseFixture(#"{"result":"no_change","items":[]}"#)])
+        model.openAITransport = mock
+        var options = AppSettings.defaultValue()
+        options.backendType = .localQwen
+        var job = f.job
+        job.snapshot = job.snapshot.withEngineSettings(options)
+        let text = "不外送的前文\n選取原句"
+        let file = root.appendingPathComponent("local.txt")
+        try AtomicFileWriter.writeText(text, to: file)
+        job.outputPath = file.path
+        job.stage = .completed
+        job.evidence = TranscriptEvidence(source: f.scope.identity, text: text, job: job, duration: 6)
+        model.read(RecentJobSummary(job: job))
+        try await TestSupport.eventually { model.reader?.audio != nil }
+        let reader = try XCTUnwrap(model.reader)
+        reader.selection = (text as NSString).range(of: "選取原句")
+        reader.setRange(AudioRange(0, 5000), label: "手動指定")
+        reader.reviewing = true
+        reader.reviewing = false
+        do {
+            _ = try await model.review(reader, id: UUID(), keywords: [], background: "")
+            XCTFail()
+        } catch { XCTAssertEqual(error as? OpenAIError, .authorization) }
+        reader.setRange(AudioRange(2000, 3500), label: "手動指定")
+        reader.reviewing = true
+        let result = try await model.review(reader, id: UUID(), keywords: [], background: "")
+        XCTAssertEqual(result.result, "no_change")
+        let requests = await mock.requests
+        XCTAssertEqual(requests.count, 1)
+        let body = try XCTUnwrap(requests.first?.httpBody)
+        let content = String(decoding: body, as: UTF8.self)
+        XCTAssertTrue(content.contains("選取原句"))
+        for secret in ["不外送的前文", "私人合成背景", "未說的專名", "私人錄音.wav"] {
+            XCTAssertFalse(content.contains(secret))
+        }
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        let input = try XCTUnwrap(json["input"] as? [[String: Any]])
+        let parts = try XCTUnwrap(input.first?["content"] as? [[String: String]])
+        let url = try XCTUnwrap(parts.first?["audio_url"])
+        let prefix = "data:audio/mpeg;base64,"
+        XCTAssertTrue(url.hasPrefix(prefix))
+        let mp3 = root.appendingPathComponent("final-clip.mp3")
+        try XCTUnwrap(Data(base64Encoded: String(url.dropFirst(prefix.count)))).write(to: mp3)
+        let info = try await AudioProbeService(executableURL: f.runtime.ffprobe).probe(mp3)
+        XCTAssertEqual(info.duration, 1.5, accuracy: 0.15)
+        XCTAssertEqual(try String(contentsOf: file), text)
+        reader.reviewing = false
+        model.leaveReader()
+        await model.stopAllForTermination()
+    }
+
     func testProcessExitDuringOpenAIWork() async throws {
         let env = ProcessInfo.processInfo.environment
         if let child = env["RTT_SYNTHETIC_CHILD"], let scenario = env["RTT_SYNTHETIC_SCENARIO"] {

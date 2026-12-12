@@ -264,7 +264,9 @@ final class SettingsConnectionContextTests: XCTestCase {
     }
 
     func testR2BodyRequired() throws {
-        for text in ["[00:00 - 00:06]", "[00:00 - 00:06]\n講者 1：", "…\u{200B}", "【靜音】", "【摘要】\n只有摘要"] {
+        for text in ["[00:00 - 00:06]", "[00:00 - 00:06]\n講者 1：", "…\u{200B}", "【靜音】", "【摘要】\n只有摘要",
+                     "[00:00 - 00:06]\n【分段時間】", "【此處約缺少 6 秒：模型達到 token 上限，已跳過此片段】",
+                     "【第 1/2 段未完成｜無有效內容】\n【第 2/2 段未完成｜無有效內容】"] {
             XCTAssertThrowsError(try OutputContractValidator.validate(text: text, path: "test"))
         }
         for text in ["嗯", "不", "OK", "3", "12:30", "2026-12-12", "[00:00 - 00:06]\n甲：不"] {

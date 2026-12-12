@@ -323,6 +323,14 @@ final class CloudAdaptiveSegmentationTests: XCTestCase {
     }
 
     func testEmptyStopExhaustionPreservesCheckpointAndResumesOnlyUnfinishedSegments() async throws {
+        try await checkInvalidStopAndResume("")
+    }
+
+    func testHeadingOnlyStopExhaustionCannotPublishOrMarkSegmentCompleted() async throws {
+        try await checkInvalidStopAndResume("[00:02 - 00:04]")
+    }
+
+    private func checkInvalidStopAndResume(_ invalid: String) async throws {
         let root = try TestSupport.makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
         let paths = ApplicationPaths(root: root.appendingPathComponent("Support"))
@@ -351,7 +359,7 @@ final class CloudAdaptiveSegmentationTests: XCTestCase {
             "[00:0\((index - 1) * 2) - 00:0\(index * 2)]\n講者 1：fixture segment \(index)。"
         }
         let initial = MockAIStudioTransport(responses: [.success(("STOP", transcript(1)))]
-            + Array(repeating: .success(("STOP", "")), count: 4))
+            + Array(repeating: .success(("STOP", invalid)), count: 4))
         MockAdaptiveCloudURLProtocol.handler = { try initial.handle(request: $0) }
         var originalJob = TranscriptionJob(sourcePath: source.path, snapshot: snapshot)
         var recovery: URL?
