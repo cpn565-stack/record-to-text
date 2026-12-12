@@ -814,6 +814,9 @@ struct JobRowView: View {
         if job.snapshot.backendType != viewModel.settings.backendType {
             return true
         }
+        if job.snapshot.backendType == .openAI {
+            return job.snapshot.openAI.mode != viewModel.settings.openAI.mode
+        }
         if job.snapshot.requestedModelID != viewModel.settings.selectedGeminiModelID {
             return true
         }

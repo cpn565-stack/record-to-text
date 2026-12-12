@@ -2580,11 +2580,9 @@ public final class TranscriptionEngine {
                 segmentManifest.segments[segmentIndex - 1].cloudMetadata =
                     reusable.metadata
                 segmentManifest.segments[segmentIndex - 1].reusedFromCheckpoint = true
-                speakerRoster.observe(
-                    transcript: checked.text,
-                    segmentIndex: segmentIndex,
-                    knownTerms: job.snapshot.terms
-                )
+                if !openAI {
+                    speakerRoster.observe(transcript: checked.text, segmentIndex: segmentIndex, knownTerms: job.snapshot.terms)
+                }
             }
             segmentManifest.speakerRoster = speakerRoster
         }
@@ -2726,7 +2724,7 @@ public final class TranscriptionEngine {
                 )
 
                 try await budget.withDeadline(stage: "extract") { [self] in
-                if totalSegments == 1, job.sourceSlice == nil {
+                if totalSegments == 1, job.sourceSlice == nil, !openAI {
                     try await ffmpegService.compressForCloud(
                         sourceURL: sourceURL,
                         destinationURL: audioURL,
@@ -2833,11 +2831,9 @@ public final class TranscriptionEngine {
                 } else if checked.review.disposition == .boundsCorrected {
                     update(.log(level: "info", message: "第 \(segmentIndex) 段的時間標記已校正至實際音訊起訖。"))
                 }
-                speakerRoster.observe(
-                    transcript: validatedText,
-                    segmentIndex: segmentIndex,
-                    knownTerms: job.snapshot.terms
-                )
+                if !openAI {
+                    speakerRoster.observe(transcript: validatedText, segmentIndex: segmentIndex, knownTerms: job.snapshot.terms)
+                }
                 try budget.commit {
                 try AtomicFileWriter.writeText(validatedText, to: transcriptURL)
                 segmentManifest.segments[segmentIndex - 1].transcriptHash = try FileIntegrity.sha256(of: transcriptURL)
@@ -2942,7 +2938,7 @@ public final class TranscriptionEngine {
                             code: "cloud_segment_split_max_tokens",
                             message: String(
                                 format:
-                                    "第 %d 段達輸出上限，已捨棄截斷稿並在 %.1f 秒處切成兩段重試；目前共 %d 段。",
+                                    "第 %d 段達音訊或輸出上限，已捨棄未完成稿並在 %.1f 秒處切成兩段重試；目前共 %d 段。",
                                 segmentIndex,
                                 boundary,
                                 segmentManifest.expectedSegmentCount

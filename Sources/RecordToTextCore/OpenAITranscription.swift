@@ -70,7 +70,7 @@ public struct OpenAIExecution: Sendable {
             let data = try await OpenAIAudio.validated(url, ms: range.duration, runtime: runtime, mode: snapshot.openAI.mode)
             switch snapshot.openAI.mode {
             case .standard: return try await client.standard(data, snapshot: snapshot, range: range, budget: budget)
-            case .deep: throw OpenAIError.authorization
+            case .deep: return try await client.deep(data, snapshot: snapshot, range: range, budget: budget)
             }
         } catch OpenAIError.size {
             throw CloudOutputTruncatedError(partialText: "", effectiveModelID: snapshot.requestedModelID)

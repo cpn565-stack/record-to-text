@@ -87,7 +87,14 @@ extension OpenAIClient {
         let cost = OpenAIPricing.usd(.deep, ms: ms, input: params.count + instructions.utf8.count + format.utf8.count + 256, output: maxOutput)
         let data = try await send(req, amount: cost, budget: budget, limit: review ? 1 : 4)
         try Task.checkCancellation()
-        let (body, usage) = try AstraResponses.unpack(data)
+        let body: Data
+        let usage: CloudUsageMetadata?
+        do { (body, usage) = try AstraResponses.unpack(data) }
+        catch OpenAIError.size where !review {
+            let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            throw CloudOutputTruncatedError(partialText: "", usage: raw.flatMap(AstraResponses.usage),
+                                            effectiveModelID: OpenAIMode.deep.rawValue)
+        }
         guard let json = try? JSONSerialization.jsonObject(with: body), AstraResponses.matches(json, schema),
               let parsed = try? JSONDecoder().decode(T.self, from: body) else { throw OpenAIError.invalid }
         try Task.checkCancellation()

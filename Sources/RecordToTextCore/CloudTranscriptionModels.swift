@@ -417,6 +417,11 @@ public extension TranscriptionJob {
             return nil
         }
         let usage = CloudTranscriptionMetadataAggregator.totalUsage(metadata)
+        if snapshot.backendType == .openAI {
+            let reported = usage?.summaryDisplay(modelID: snapshot.requestedModelID) ?? ""
+            let incomplete = metadata.contains { $0.usage?.totalTokenCount == nil }
+            return incomplete ? (reported.isEmpty ? "部分用量未知" : reported + " · 部分用量未知") : reported
+        }
         let effective = CloudTranscriptionMetadataAggregator.uniqueEffectiveModelIDs(metadata)
         let model = effective.first ?? snapshot.requestedModelID
         let costOverride = CloudTranscriptionMetadataAggregator.totalEstimatedCostUSD(metadata)
