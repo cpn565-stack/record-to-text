@@ -122,9 +122,9 @@ struct JobRowView: View {
                 Button("刪除復原資料", role: .destructive) {
                     viewModel.deleteRecovery(for: job)
                 }
-                Button("取消", role: .cancel) {}
+                Button("取消", role: .cancel) { viewModel.discardDirectoryPreview() }
             } message: {
-                Text("只會刪除 record-to-text 管理的復原資料，不會刪除原始錄音或文字稿。")
+                Text("這個目錄中的部分稿及續跑資料將永久刪除。原始錄音和正式稿會保留。")
             }
             .confirmationDialog(
                 "從列表刪除這筆工作？",

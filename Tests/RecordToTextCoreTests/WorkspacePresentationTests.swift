@@ -207,8 +207,14 @@ final class WorkspacePresentationTests: XCTestCase {
 
     func testR3FrozenPreview() async throws { try await checkCleanup(fail: false) }
     func testR4RequiresCommittedJournal() async throws { try await checkCleanup(fail: true) }
+    func testRecoverySheetFreezesAndConsumesItsOwnPreview() async throws {
+        try await checkCleanup(fail: false, recoverySheet: true)
+    }
+    func testCleanupTimeoutNeverDeletesOnLateWriterSuccess() async throws {
+        try await checkCleanup(fail: false, delayed: true)
+    }
 
-    private func checkCleanup(fail: Bool) async throws {
+    private func checkCleanup(fail: Bool, recoverySheet: Bool = false, delayed: Bool = false) async throws {
         let root = try TestSupport.makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
         let paths = ApplicationPaths(root: root.appendingPathComponent("State"))
@@ -223,22 +229,78 @@ final class WorkspacePresentationTests: XCTestCase {
             return dir
         }
         let first = try folder(failed.id)
+        let release = DispatchSemaphore(value: 0)
         let model = AppViewModel(paths: paths, systemTempRoot: root.appendingPathComponent("temp"),
-            credentialStore: WorkspaceTestCredentialStore(), jobLedgerSaveOverride: { _ in
+            credentialStore: WorkspaceTestCredentialStore(), jobLedgerSaveOverride: { ledger in
                 if fail { throw CocoaError(.fileWriteOutOfSpace) }
+                if delayed && ledger.jobs.isEmpty { _ = release.wait(timeout: .now() + 12) }
             })
         await model.waitForCredentialLoading()
-        model.requestUnsuccessfulCleanup()
+        var prepared = false
+        if recoverySheet {
+            model.requestUnsuccessfulCleanup { prepared = true }
+        } else {
+            model.requestUnsuccessfulCleanup()
+        }
         while model.isPreparingUnsuccessfulCleanup { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(prepared, recoverySheet)
         XCTAssertEqual(model.unsuccessfulCleanupPreview.recoveryDirectoryCount, 0)
         let later = try folder(UUID())
         model.includePartialTranscripts = true
         let result = await model.cleanUpUnsuccessfulJobsAndResidualFiles()
-        XCTAssertEqual(result.deletedDirectories, fail ? 0 : 1)
+        XCTAssertEqual(result.deletedDirectories, fail || delayed ? 0 : 1)
         XCTAssertTrue(FileManager.default.fileExists(atPath: later.path))
-        XCTAssertEqual(FileManager.default.fileExists(atPath: first.path), fail)
-        XCTAssertEqual(model.jobs.contains { $0.id == failed.id }, fail)
+        XCTAssertEqual(FileManager.default.fileExists(atPath: first.path), fail || delayed)
+        XCTAssertEqual(model.jobs.contains { $0.id == failed.id }, fail || delayed)
+        release.signal()
+        if delayed {
+            try await model.flushJobPersistence()
+            let store = JobPersistenceStore(ledgerURL: paths.jobLedger, recentURL: paths.recentJobs)
+            let saved = try XCTUnwrap(store.recover(repairOutputs: false))
+            XCTAssertEqual(saved.jobs.map(\.id), [failed.id])
+            XCTAssertNil(saved.pendingCleanup)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: first.path))
+        }
+        let repeated = await model.cleanUpUnsuccessfulJobsAndResidualFiles()
+        XCTAssertEqual(repeated.deletedDirectories, 0)
         await model.stopAllForTermination()
+    }
+
+    func testStaleBulkConfirmationCannotDeleteSinglePartialOrCancelledSelection() async throws {
+        let root = try TestSupport.makeTemporaryDirectory()
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: root) }
+        let paths = ApplicationPaths(root: root.appendingPathComponent("State"))
+        try paths.createDirectories()
+        let orphan = paths.tempRecovery.appendingPathComponent(UUID().uuidString)
+        let partial = paths.tempRecovery.appendingPathComponent(UUID().uuidString)
+        for dir in [orphan, partial] { try fm.createDirectory(at: dir, withIntermediateDirectories: true) }
+        let text = partial.appendingPathComponent(RecoveryScanner.partialTranscriptFileName)
+        try AtomicFileWriter.writeText("保留", to: text)
+        let model = AppViewModel(paths: paths, systemTempRoot: root.appendingPathComponent("temp"),
+                                 credentialStore: WorkspaceTestCredentialStore())
+        await model.waitForCredentialLoading()
+        model.refreshRecoveryScan()
+        try await TestSupport.eventually { !model.isRecoveryScanRunning }
+        let item = try XCTUnwrap(model.recoveryScanReport?.items.first { $0.jobID?.uuidString == partial.lastPathComponent })
+        model.requestBulkCleanupNonRecoverable()
+        XCTAssertTrue(model.isBulkCleanupConfirmationPresented)
+        XCTAssertEqual(model.bulkCleanupCount, 1)
+        model.requestDeleteRecoveryScanItem(item)
+        XCTAssertFalse(model.isBulkCleanupConfirmationPresented)
+        XCTAssertEqual(model.bulkCleanupCount, 0)
+        model.cancelDeleteRecoveryScanItem()
+        model.confirmBulkCleanupNonRecoverable()
+        await Task.yield()
+        try await TestSupport.eventually { !model.isUnsuccessfulCleanupRunning }
+        XCTAssertTrue(fm.fileExists(atPath: text.path))
+        XCTAssertTrue(fm.fileExists(atPath: orphan.path))
+        model.requestBulkCleanupNonRecoverable()
+        model.confirmBulkCleanupNonRecoverable()
+        try await TestSupport.eventually { !fm.fileExists(atPath: orphan.path) && !model.isUnsuccessfulCleanupRunning }
+        XCTAssertTrue(fm.fileExists(atPath: text.path))
+        await model.stopAllForTermination()
+        try await model.flushJobPersistence()
     }
 
     func testReconcileAfterRemovalSkipsReplacedAndChangedDirectories() async throws {

@@ -85,7 +85,7 @@ struct RecoveryScanView: View {
                 }
 
                 if viewModel.hasUnsuccessfulItemsToClean {
-                    Button("一鍵清除全部殘留…", role: .destructive) {
+                    Button("清理未成功紀錄與暫存…", role: .destructive) {
                         viewModel.requestUnsuccessfulCleanup { isClearAllUnsuccessfulPresented = true }
                     }
                     .disabled(viewModel.isRecoveryScanRunning || viewModel.isUnsuccessfulCleanupRunning)
@@ -122,16 +122,16 @@ struct RecoveryScanView: View {
             Text(deleteDialogMessage)
         }
         .confirmationDialog(
-            "清除所有孤立與損壞項目？",
+            "清除已核對的孤立與損壞目錄？",
             isPresented: $viewModel.isBulkCleanupConfirmationPresented,
             titleVisibility: .visible
         ) {
-            Button("清除 \(nonRecoverableCount) 項", role: .destructive) {
+            Button("清除 \(viewModel.bulkCleanupCount) 項", role: .destructive) {
                 viewModel.confirmBulkCleanupNonRecoverable()
             }
-            Button("取消", role: .cancel) {}
+            Button("取消", role: .cancel) { viewModel.discardDirectoryPreview() }
         } message: {
-            Text("只會刪除「孤立暫存」與「損壞／異常」目錄，不會刪除「可取回／可重加」項目。此操作無法復原。")
+            Text("部分稿、可取回或可重新加入的項目會保留。刪除後無法復原。")
         }
         .sheet(isPresented: $isClearAllUnsuccessfulPresented) {
             CleanupSheet(viewModel: viewModel)
@@ -139,13 +139,7 @@ struct RecoveryScanView: View {
     }
 
     private var hasNonRecoverableItems: Bool {
-        nonRecoverableCount > 0
-    }
-
-    private var nonRecoverableCount: Int {
-        viewModel.recoveryScanReport?.items.filter {
-            $0.kind == .orphaned || $0.kind == .damaged
-        }.count ?? 0
+        viewModel.recoveryScanReport?.items.contains { $0.kind != .recoverable && !$0.hasPartialTranscript } == true
     }
 
     private var deleteDialogTitle: String {
@@ -160,7 +154,7 @@ struct RecoveryScanView: View {
             return ""
         }
         return """
-        將永久刪除：
+        將永久刪除下列目錄，包含其中的部分稿與續跑資料。
         \(item.directoryPath)
 
         不會刪除原始錄音或已輸出的文字檔。

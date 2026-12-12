@@ -22,7 +22,11 @@ public enum UpgradeGuard {
                     throw CloudResumeCheckpointError.incompatibleRecovery("不支援 \(url.lastPathComponent) 資料版本，已停止寫入。")
                 }
             }
-            let jobs = (object["jobs"] as? [[String: Any]] ?? []) + (object["recentJobs"] as? [[String: Any]] ?? [])
+            // One malformed legacy element must not suppress the check for a
+            // newer service in the other rows before the lenient loader runs.
+            let jobs = ["jobs", "recentJobs"].flatMap { key in
+                (object[key] as? [Any] ?? []).compactMap { $0 as? [String: Any] }
+            }
             for row in jobs + [object] {
                 let snap = row["snapshot"] as? [String: Any] ?? row
                 let id = row["id"] as? String ?? url.lastPathComponent

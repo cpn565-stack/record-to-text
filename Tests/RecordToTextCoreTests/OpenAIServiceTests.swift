@@ -176,5 +176,9 @@ final class OpenAIServiceTests: XCTestCase {
         try unknown.write(to: paths.jobLedger)
         XCTAssertThrowsError(try UpgradeGuard.prepare(paths))
         XCTAssertEqual(try Data(contentsOf: paths.jobLedger), unknown)
+        let mixed = Data(#"{"jobs":[null,{"snapshot":{"backendType":"future"}}]}"#.utf8)
+        try mixed.write(to: paths.jobLedger)
+        XCTAssertThrowsError(try UpgradeGuard.prepare(paths))
+        XCTAssertEqual(try Data(contentsOf: paths.jobLedger), mixed)
     }
 }

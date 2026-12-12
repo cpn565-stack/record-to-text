@@ -209,7 +209,20 @@ final class AppViewModel: ObservableObject {
     }
     private var removalPlan: RemovalPlan?
     private var finishedPlan: RemovalPlan?
-    private var confirmedDirectories = [CleanupDirectory]()
+    private enum DirectoryAction: Equatable {
+        case job(UUID, String)
+        case scanItem(String)
+        case nonRecoverable
+    }
+    private var directoryPreview: (action: DirectoryAction, targets: [CleanupDirectory])?
+    var bulkCleanupCount: Int {
+        directoryPreview?.action == .nonRecoverable ? directoryPreview?.targets.count ?? 0 : 0
+    }
+    func discardDirectoryPreview() {
+        directoryPreview = nil
+        isBulkCleanupConfirmationPresented = false
+        recoveryItemPendingDeletion = nil
+    }
     private var persistenceRevision: UInt64 = 0
     private var durablePersistenceRevision: UInt64 = 0
     private var jobPersistenceLoadBlocked = false
@@ -374,7 +387,8 @@ final class AppViewModel: ObservableObject {
 
         let loadedGlossaries: GlossaryCollection
         do {
-            loadedGlossaries = try glossaryRepository.load(default: GlossaryCollection())
+            loadedGlossaries = glossaryPersistenceLoadBlocked
+                ? GlossaryCollection() : try glossaryRepository.load(default: GlossaryCollection())
         } catch {
             loadedGlossaries = GlossaryCollection()
             if error is DecodingError, fileManager.fileExists(atPath: paths.glossaries.path) {
@@ -1451,6 +1465,7 @@ final class AppViewModel: ObservableObject {
 
     func requestUnsuccessfulCleanup(onPrepared: (@MainActor () -> Void)?) {
         guard hasUnsuccessfulItemsToClean, !isUnsuccessfulCleanupRunning, !isPreparingUnsuccessfulCleanup else { return }
+        discardDirectoryPreview()
         removalPlan = nil
         includePartialTranscripts = false
         isPreparingUnsuccessfulCleanup = true
@@ -2824,9 +2839,12 @@ final class AppViewModel: ObservableObject {
     }
 
     func freezeRecovery(_ job: TranscriptionJob) {
+        discardDirectoryPreview()
+        guard let path = job.failure?.recoveryDirectory else { return }
         let report = RecoveryScanner.scan(paths: paths, fileManager: fileManager, systemTempRoot: systemTempRoot)
-        confirmedDirectories = report.items.filter { $0.directoryPath == job.failure?.recoveryDirectory }
+        let targets = report.items.filter { $0.directoryPath == path }
             .compactMap { CleanupDirectory($0, paths: paths, temp: systemTempRoot) }
+        directoryPreview = (.job(job.id, path), targets)
     }
 
     func deleteRecovery(for job: TranscriptionJob) {
@@ -2860,7 +2878,7 @@ final class AppViewModel: ObservableObject {
             return
         }
 
-        commitDirectorySelection()
+        commitDirectorySelection(.job(job.id, path))
     }
 
     func revealOutput(for summary: RecentJobSummary) {
@@ -2958,6 +2976,7 @@ final class AppViewModel: ObservableObject {
     }
 
     func refreshRecoveryScan() {
+        discardDirectoryPreview()
         // Always show the sheet when the user clicks the toolbar button,
         // even if there is nothing to clean up (empty state is intentional UI).
         isRecoveryScanPresented = true
@@ -2965,6 +2984,7 @@ final class AppViewModel: ObservableObject {
     }
 
     func dismissRecoveryScan() {
+        discardDirectoryPreview()
         isRecoveryScanPresented = false
     }
 
@@ -3011,12 +3031,17 @@ final class AppViewModel: ObservableObject {
     }
 
     func requestDeleteRecoveryScanItem(_ item: RecoveryScanItem) {
-        confirmedDirectories = [CleanupDirectory(item, paths: paths, temp: systemTempRoot)].compactMap { $0 }
+        discardDirectoryPreview()
+        guard let target = CleanupDirectory(item, paths: paths, temp: systemTempRoot) else {
+            alert = UserFacingAlert(title: "無法核對復原資料", message: "請重新掃描後再選擇要刪除的目錄。")
+            return
+        }
+        directoryPreview = (.scanItem(item.directoryPath), [target])
         recoveryItemPendingDeletion = item
     }
 
     func cancelDeleteRecoveryScanItem() {
-        recoveryItemPendingDeletion = nil
+        if recoveryItemPendingDeletion != nil { discardDirectoryPreview() }
     }
 
     func confirmDeleteRecoveryScanItem() {
@@ -3025,29 +3050,37 @@ final class AppViewModel: ObservableObject {
         }
         recoveryItemPendingDeletion = nil
         if Self.isRecoveryItemProtected(item, scope: activeProtectedRecoveryScope()) {
+            discardDirectoryPreview()
             alert = UserFacingAlert(
                 title: "復原資料使用中",
                 message: "此復原目錄目前正由佇列中或進行中的工作引用，無法刪除。"
             )
             return
         }
-        commitDirectorySelection()
+        commitDirectorySelection(.scanItem(item.directoryPath))
     }
 
     func requestBulkCleanupNonRecoverable() {
-        confirmedDirectories = (recoveryScanReport?.items ?? []).filter { $0.kind != .recoverable }
+        discardDirectoryPreview()
+        let candidates = (recoveryScanReport?.items ?? []).filter { $0.kind != .recoverable }
             .compactMap { CleanupDirectory($0, paths: paths, temp: systemTempRoot) }.filter { !$0.partial }
-        isBulkCleanupConfirmationPresented = !confirmedDirectories.isEmpty
+        let targets = plan(candidates).directories
+        guard !targets.isEmpty else {
+            alert = UserFacingAlert(title: "沒有可清除的目錄", message: "已保留部分稿、使用中或無法核對的項目。")
+            return
+        }
+        directoryPreview = (.nonRecoverable, targets)
+        isBulkCleanupConfirmationPresented = true
     }
 
     func confirmBulkCleanupNonRecoverable() {
-        isBulkCleanupConfirmationPresented = false
-        commitDirectorySelection()
+        commitDirectorySelection(.nonRecoverable)
     }
 
-    private func commitDirectorySelection() {
-        let frozen = plan(confirmedDirectories)
-        confirmedDirectories.removeAll()
+    private func commitDirectorySelection(_ action: DirectoryAction) {
+        guard let preview = directoryPreview, preview.action == action else { return }
+        discardDirectoryPreview()
+        let frozen = plan(preview.targets)
         guard !frozen.directories.isEmpty else { return }
         Task { _ = await commitRemoval(frozen: frozen, ids: [], directories: frozen.directories) }
     }
