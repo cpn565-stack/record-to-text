@@ -695,9 +695,6 @@ final class OptimizationSpec20261208Build28Tests: XCTestCase {
         jobB.serviceRecovery = jobBRecovery
 
         // Case 1: Click Job A's「用原工作設定重試」
-        let paths1 = ApplicationPaths(root: root.appendingPathComponent("Support1"))
-        try paths1.createDirectories()
-        // Re-link Temp-Recovery symlink or reuse same paths
         try JobPersistenceStore(ledgerURL: paths.jobLedger, recentURL: paths.recentJobs)
             .write(.init(revision: 1, jobs: [jobA, jobB], recentJobs: [], recentHistoryLimit: 10))
 
@@ -719,6 +716,9 @@ final class OptimizationSpec20261208Build28Tests: XCTestCase {
         XCTAssertNil(jobCFromA.serviceRecovery, "Switching quota route back to Vertex AI must clear AI Studio cooldown")
         XCTAssertTrue(jobCFromA.logLines.contains(where: { $0.contains("改回原工作雲端設定") }))
         await model1.stopAllForTermination()
+        // Both cases use the same verified segment URLs. Complete the real quit
+        // sequence before resetting the fixture so no previous writer can win.
+        try await model1.saveLatestJobsForTermination()
 
         // Case 2: Click Job B's「用原工作設定重試」
         try JobPersistenceStore(ledgerURL: paths.jobLedger, recentURL: paths.recentJobs)
@@ -738,6 +738,7 @@ final class OptimizationSpec20261208Build28Tests: XCTestCase {
         XCTAssertEqual(jobCFromB.snapshot.geminiThinkingLevel, .medium)
         XCTAssertEqual(jobCFromB.serviceRecovery?.state, .coolingDown, "Same AI Studio quota route must retain cooldown")
         await model2.stopAllForTermination()
+        try await model2.saveLatestJobsForTermination()
     }
 
     // MARK: - AC-04: Vertex Summary Sticky AI Studio Failover & Retry Count

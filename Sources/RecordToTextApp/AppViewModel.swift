@@ -2910,7 +2910,11 @@ final class AppViewModel: ObservableObject {
         refreshDockBadge()
         terminationGeneration += 1
         manualDrainRequested = false
-        let preserveNetworkQueue = queuePausedForRecovery || jobs.contains { ($0.snapshot.backendType == .openAI && !$0.stage.isTerminal) || $0.networkRecovery?.state == .waiting || $0.networkRecovery?.state == .retrying || $0.serviceRecovery != nil }
+        let preserveNetworkQueue = queuePausedForRecovery || jobs.contains {
+            ($0.keepQueuedEngine == true && $0.stage == .queued) ||
+            ($0.snapshot.backendType == .openAI && !$0.stage.isTerminal) ||
+            $0.networkRecovery?.state == .waiting || $0.networkRecovery?.state == .retrying || $0.serviceRecovery != nil
+        }
         for index in jobs.indices where jobs[index].stage == .queued && !preserveNetworkQueue {
             jobs[index].stage = .cancelled
             jobs[index].completedAt = Date()
