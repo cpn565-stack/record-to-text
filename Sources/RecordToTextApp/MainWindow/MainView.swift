@@ -20,8 +20,23 @@ struct MainView: View {
     var body: some View {
         let showsQueueActionBar = QueueActionBar.shouldShow(for: viewModel)
 
+        ScrollViewReader { proxy in
         ScrollView {
             VStack(alignment: .leading, spacing: AppSpacing.xl) {
+                if let pending = viewModel.pendingCleanup, !viewModel.isUnsuccessfulCleanupRunning {
+                    HStack {
+                        Label("上次清理中斷，尚有 \(pending.remaining.count) 個目錄待核對", systemImage: "exclamationmark.triangle")
+                        Spacer()
+                        Button("核對並繼續清理") { Task { await viewModel.reconcileCleanup() } }
+                    }
+                }
+                if let message = viewModel.recoveryMessage {
+                    HStack {
+                        Label(message, systemImage: "arrow.counterclockwise")
+                        Spacer()
+                        Button("查看復原清單") { viewModel.refreshRecoveryScan() }
+                    }.font(.callout)
+                }
                 if let error = viewModel.jobPersistenceError {
                     persistenceErrorCallout(error)
                 }
@@ -47,6 +62,13 @@ struct MainView: View {
             .padding(.horizontal, AppSpacing.xxl)
             .padding(.vertical, AppSpacing.xl)
             .frame(maxWidth: .infinity)
+        }
+        .onChange(of: viewModel.focusPausedRequest) { _, _ in
+            if let id = viewModel.jobs.first(where: \.isCloudRecoveryPaused)?.id { proxy.scrollTo(id, anchor: .center) }
+        }
+        .onChange(of: viewModel.returningToRow) { _, id in
+            if let id { proxy.scrollTo(id, anchor: .center) }
+        }
         }
         .background(AppColors.canvas)
         .safeAreaInset(edge: .bottom, spacing: 0) {

@@ -30,22 +30,22 @@ struct ComposerView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: AppSpacing.md) {
-            DropZoneView(
-                isTargeted: isDropTargeted,
-                mode: dropZoneMode,
-                isPrimaryAction: viewModel.workspacePresentation.primaryAction(
-                    hasAvailableCompletedOutput: hasAvailableCompletedOutput
-                ) == .importAudio,
-                showOnboardingSteps: dropZoneMode == .hero,
-                chooseFiles: { viewModel.chooseAudioFiles() }
-            )
-
-            if dropZoneMode != .hero {
-                Divider()
-                    .transition(.opacity)
+            if dropZoneMode == .hero {
+                DropZoneView(isTargeted: isDropTargeted, mode: .hero,
+                    isPrimaryAction: true, showOnboardingSteps: true, chooseFiles: { viewModel.chooseAudioFiles() })
+                SettingChipsBar(viewModel: viewModel)
+            } else {
+                HStack(spacing: 12) {
+                    Button { viewModel.chooseAudioFiles() } label: {
+                        Label("加入錄音  ⌘O", systemImage: "plus").frame(minHeight: 28)
+                    }
+                    .modifier(AttentionActionStyle(isProminent: viewModel.workspacePresentation.primaryAction(
+                        hasAvailableCompletedOutput: hasAvailableCompletedOutput) == .importAudio))
+                    .fixedSize()
+                    SettingChipsBar(viewModel: viewModel)
+                }
             }
-
-            SettingChipsBar(viewModel: viewModel)
+            Text("套用到接下來加入的錄音").font(.caption).foregroundStyle(.secondary)
         }
         .padding(AppSpacing.lg)
         .frame(maxWidth: .infinity, alignment: .leading)

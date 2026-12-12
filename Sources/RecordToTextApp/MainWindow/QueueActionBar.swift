@@ -114,7 +114,7 @@ struct QueueActionBar: View {
                 value: isSplittingAudio
             )
         }
-        .adaptiveGlassSurface(in: Rectangle())
+        .background(Color(nsColor: .windowBackgroundColor).opacity(1))
     }
 
     // MARK: - Scenario A: Queued work waiting to start
@@ -193,10 +193,10 @@ struct QueueActionBar: View {
 
     private var startButton: some View {
         Button { viewModel.startQueuedJobs() } label: {
-            Label("開始轉文字", systemImage: "play.fill")
+            Label(hasCloudRecoveryPausedJob ? "處理暫停工作" : "開始轉文字", systemImage: hasCloudRecoveryPausedJob ? "arrow.up.circle" : "play.fill")
         }
         .controlSize(.large)
-        .disabled(!viewModel.workspacePresentation.canStart)
+        .disabled(!viewModel.workspacePresentation.canStart || viewModel.isUnsuccessfulCleanupRunning)
         .help("開始依序處理佇列中等待的錄音（⌘↩）；若有暫停工作，會先提供處理指引")
         .accessibilityIdentifier("workspace-start-transcription")
     }
@@ -240,9 +240,6 @@ struct QueueActionBar: View {
             Spacer(minLength: AppSpacing.md)
 
             HStack(spacing: AppSpacing.sm) {
-                if viewModel.hasSplittableQueuedJobs {
-                    splitQueuedAction
-                }
 
                 Button(role: .destructive) {
                     viewModel.cancelCurrentJob()

@@ -15,7 +15,7 @@ struct ActiveJobProgressView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: AppSpacing.md) {
-            StageStepperView(stage: job.stage)
+            DisclosureGroup("詳情") { StageStepperView(stage: job.stage) }.font(.callout)
 
             ZStack(alignment: .leading) {
                 progressOrRecoveryBody
@@ -146,12 +146,12 @@ struct ActiveJobProgressView: View {
     private func cloudSegmentProgress(_ progress: CloudSegmentProgressState) -> some View {
         VStack(alignment: .leading, spacing: AppSpacing.sm) {
             HStack(alignment: .firstTextBaseline, spacing: AppSpacing.md) {
-                Text(progress.activityLabel(stage: job.stage))
+                Text(progress.activityLabel(stage: job.stage) + "，共 \(progress.totalSegments) 段")
                     .font(AppTypography.rowSecondary)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
-                Text(progress.quantityLabel)
+                Text("已處理 \(progress.processedSegments) 段")
                     .font(AppTypography.numericCaption)
                     .foregroundStyle(.secondary)
                     .fixedSize()

@@ -15,6 +15,7 @@ struct JobListView: View {
 
     @State private var previewURL: URL?
     @State private var isClearFinishedJobsPresented = false
+    @FocusState private var attentionFocus: UUID?
     @State private var isOlderHistoryExpanded = false
     @State private var previousActiveJobID: UUID?
     @State private var recentlyCompletedHighlightID: UUID?
@@ -85,9 +86,9 @@ struct JobListView: View {
         var isSeamlessCompleted: Bool {
             switch self {
             case let .live(job):
-                return job.stage == .completed && job.resolvedOutputCompleteness != .hasGaps
+                return HistoryCompletedActionPolicy.eligible(job.stage, job.resolvedOutputCompleteness, job.cloudDiagnostics?.timestampNotice != nil)
             case let .archived(summary):
-                return summary.stage == .completed && summary.resolvedOutputCompleteness != .hasGaps
+                return HistoryCompletedActionPolicy.eligible(summary.stage, summary.resolvedOutputCompleteness, summary.cloudDiagnostics?.timestampNotice != nil)
             }
         }
     }
@@ -138,10 +139,14 @@ struct JobListView: View {
                                 && viewModel.workspacePresentation.primaryAction(hasAvailableCompletedOutput: preferredOutputID != nil) == .resolveAttention,
                             onQuickLook: { previewURL = $0 }
                         )
+                        .id(job.id)
+                        .focusable()
+                        .focused($attentionFocus, equals: job.id)
                         .matchedGeometryEffect(id: job.id, in: jobCardNamespace)
                         .transition(rowTransition)
                     }
                 }
+                .onChange(of: viewModel.focusPausedRequest) { _, _ in attentionFocus = attention.first?.id }
             }
 
             if !queued.isEmpty {
@@ -182,7 +187,7 @@ struct JobListView: View {
                         historyDateHeading(section.bucket.title)
                         VStack(spacing: 0) {
                             ForEach(section.items) { item in
-                                finishedRow(for: item, primaryCompletedID: primaryCompletedID)
+                                finishedRow(for: item, primaryCompletedID: primaryCompletedID).id(item.id)
                                     .matchedGeometryEffect(id: item.id, in: jobCardNamespace)
                                     .transition(rowTransition)
                             }
@@ -211,7 +216,7 @@ struct JobListView: View {
                                 ForEach(Self.dateSections(olderSlice, labelCache: historyDateLabelCache)) { section in
                                     historyDateHeading(section.bucket.title)
                                     ForEach(section.items) { item in
-                                        finishedRow(for: item, primaryCompletedID: primaryCompletedID)
+                                        finishedRow(for: item, primaryCompletedID: primaryCompletedID).id(item.id)
                                     }
                                 }
                             }
@@ -220,7 +225,7 @@ struct JobListView: View {
                     }
                 }
             } else if viewModel.hasUnsuccessfulItemsToClean {
-                residualCleanupBanner
+                HStack { Spacer(); organizeMenu }
             }
         }
         .animation(AppMotion.resolved(AppMotion.layout, reduceMotion: reduceMotion), value: structureSignature)
@@ -581,41 +586,5 @@ struct JobListView: View {
         return "清除殘留暫存（\(viewModel.cleanableRecoveryItemCount)）"
     }
 
-    private var residualCleanupBanner: some View {
-        InlineCallout(color: AppColors.warning) {
-            HStack(alignment: .center, spacing: AppSpacing.md) {
-                Image(systemName: "xmark.bin")
-                    .foregroundStyle(AppColors.warning)
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(
-                        viewModel.unsuccessfulJobCount > 0
-                            ? "有 \(viewModel.unsuccessfulJobCount) 筆未完成／暫停紀錄與殘留暫存可清理"
-                            : "偵測到 \(viewModel.cleanableRecoveryItemCount) 項先前未完成留下的暫存／復原目錄"
-                    )
-                    .font(.caption.weight(.semibold))
-                    Text("一鍵清除不會動到原始錄音或已完成的文字稿。")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-
-                Spacer()
-
-                Button("檢視詳情…") {
-                    viewModel.refreshRecoveryScan()
-                }
-                .buttonStyle(.borderless)
-                .font(.caption)
-
-                Button(role: .destructive) {
-                    viewModel.requestUnsuccessfulCleanup()
-                } label: {
-                    Text("一鍵清除")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(viewModel.isUnsuccessfulCleanupRunning)
-            }
-        }
-    }
 }

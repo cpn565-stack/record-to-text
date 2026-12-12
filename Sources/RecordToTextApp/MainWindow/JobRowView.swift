@@ -340,9 +340,6 @@ struct JobRowView: View {
 
     private func runningMetadataString(backendAndModel: String) -> String {
         var parts = [backendAndModel]
-        if let seg = CloudSegmentProgressState(unit: job.progressUnit) {
-            parts.append("第 \(seg.currentSegment)／\(seg.totalSegments) 段")
-        }
         if let glossary = job.snapshot.glossaryName, !glossary.isEmpty {
             parts.append("詞庫：\(glossary)")
         }
@@ -374,6 +371,12 @@ struct JobRowView: View {
             InlineCallout(color: AppColors.warning) {
                 VStack(alignment: .leading, spacing: AppSpacing.xs) {
                     if let gapMessage {
+                        let gaps = job.cloudDiagnostics?.segments.filter { $0.outcome == .blocked } ?? []
+                        if let first = gaps.first {
+                            Text(String(format: "含 %d 處缺口 · 第一處 %02d:%02d–%02d:%02d", gaps.count,
+                                        Int(first.startSeconds) / 60, Int(first.startSeconds) % 60,
+                                        Int(first.endSeconds) / 60, Int(first.endSeconds) % 60))
+                        }
                         Text(gapMessage)
                             .font(.system(size: 12))
                             .foregroundStyle(.primary)
@@ -437,6 +440,14 @@ struct JobRowView: View {
                             .font(.system(size: 12))
                             .foregroundStyle(.secondary)
                         }
+                    }
+                    if job.isCloudRecoveryPaused {
+                        let done = job.networkRecovery?.completedSegmentCount ?? job.serviceRecovery?.completedSegmentCount ?? 0
+                        Text(cloudResumeIsAvailable
+                             ? "已核對 \(done) 段 · 只重送未完成區間"
+                             : "尚未核對可用片段，請檢查復原內容或另建工作。")
+                            .font(.callout.weight(.medium))
+                        if !hasResultUnknown { Text("前次結果已知").font(.caption) }
                     }
                     if hasResultUnknown {
                         Text("先前請求結果未知，重送未完成片段可能再次計費。")
@@ -564,21 +575,15 @@ struct JobRowView: View {
     @ViewBuilder
     private var actionButtons: some View {
         if job.id == viewModel.activeJobID && !job.stage.isTerminal {
-            Button {
-                viewModel.cancelCurrentJob()
-            } label: {
-                Image(systemName: "stop.fill")
-                    .foregroundStyle(AppColors.danger)
-                    .frame(minWidth: AppControlMetrics.minimumHitTarget, minHeight: AppControlMetrics.minimumHitTarget)
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .disabled(viewModel.workspacePresentation.isCancelling)
-            .help("取消目前工作（⌘.）")
-            .accessibilityLabel("取消目前工作")
+            EmptyView()
         } else if job.stage == .queued {
+            if viewModel.splittableQueuedJobs.contains(where: { $0.id == job.id }) {
+                Button("切分") { viewModel.splitQueuedAudioFileInHalf(job.id, autoStart: false) }
+                    .disabled(!viewModel.splittingJobIDs.isEmpty)
+                    .help("切成前後兩份，保留待轉")
+            }
             RowOverflowMenu(help: "更多佇列操作") {
-                if job.sourceSlice == nil {
+                if viewModel.splittableQueuedJobs.contains(where: { $0.id == job.id }) {
                     Button {
                         viewModel.splitQueuedAudioFileInHalf(job.id, autoStart: false)
                     } label: {

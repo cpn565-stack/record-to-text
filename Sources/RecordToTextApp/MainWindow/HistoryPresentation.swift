@@ -71,6 +71,7 @@ struct HistoryRowPresentation: Equatable {
     private static func status(stage: TranscriptionStage, completeness: OutputCompleteness,
                                timestampNotice: String?) -> String {
         guard stage == .completed else { return stage.displayName }
+        if completeness == .unknown { return "舊版紀錄 · 完整性待確認" }
         if completeness == .hasGaps { return "完成（含缺口）" }
         if timestampNotice != nil { return "完成 · 時間待核對" }
         return "完成"
@@ -168,13 +169,16 @@ final class HistoryDateLabelCache {
 /// not the recommended complete output. Availability and keyboard disclosure
 /// continue to come from the common row policy.
 enum HistoryCompletedActionPolicy {
+    static func eligible(_ stage: TranscriptionStage, _ completeness: OutputCompleteness, _ warning: Bool) -> Bool {
+        stage == .completed && completeness == .complete && !warning
+    }
     static func resolve(
         base: CompletedRowActionDescriptor,
         completeness: OutputCompleteness,
         hasTimestampNotice: Bool,
         allowsProminentOutput: Bool
     ) -> CompletedRowActionDescriptor {
-        let needsReview = completeness == .hasGaps || hasTimestampNotice
+        let needsReview = !eligible(.completed, completeness, hasTimestampNotice)
         let showsReviewActions = needsReview && base.isOpenButtonEnabled && !base.showsUnavailableBadge
         return CompletedRowActionDescriptor(
             showsUnavailableBadge: base.showsUnavailableBadge,
@@ -344,8 +348,12 @@ struct HistoryOutputResolution: Sendable {
 
 enum HistoryOutputResolver {
     static func isRegularFile(_ path: String) -> Bool {
-        var isDirectory: ObjCBool = false
-        return FileManager().fileExists(atPath: path, isDirectory: &isDirectory) && !isDirectory.boolValue
+        let url = URL(fileURLWithPath: path)
+        guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .isReadableKey]),
+              values.isRegularFile == true, values.isReadable == true, (values.fileSize ?? 0) > 0,
+              let file = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? file.close() }
+        return (try? file.read(upToCount: 1))?.count == 1
     }
 
     /// Checks candidates in display order off the main thread and stops at the

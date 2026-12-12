@@ -4,6 +4,13 @@ import XCTest
 @testable import RecordToTextCore
 
 final class HistoryPresentationTests: XCTestCase {
+    func testWarningsAndUnknownNeverPromoteAnOlderShortcut() {
+        let states: [(OutputCompleteness, Bool)] = [(.complete, true), (.unknown, false), (.hasGaps, false),
+            (.complete, true), (.hasGaps, false), (.complete, false)]
+        XCTAssertEqual(states.firstIndex { HistoryCompletedActionPolicy.eligible(.completed, $0.0, $0.1) }, 5)
+        XCTAssertFalse(HistoryCompletedActionPolicy.eligible(.completed, .complete, true))
+    }
+
     func testLiveAndArchivedHistoryUseRecordedOutputAndEngineMetadata() {
         var job = completedJob()
         job.cloudSegmentMetadata = [CloudTranscriptionMetadata(

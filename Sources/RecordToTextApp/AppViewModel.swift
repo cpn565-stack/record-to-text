@@ -115,6 +115,23 @@ final class AppViewModel: ObservableObject {
     @Published var isDuplicateConfirmationPresented = false { didSet { refreshQueueSleep() } }
     @Published var isPromptConsentPresented = false { didSet { refreshQueueSleep() } }
     @Published var isRecoveryScanPresented = false
+    @Published var focusPausedRequest = UUID()
+    @Published var returningToRow: UUID?
+    var recoveryMessage: String? {
+        guard let report = recoveryScanReport else { return nil }
+        var seen = Set<String>()
+        var partial = 0, requeue = 0, other = 0
+        for item in report.items.sorted(by: { $0.hasPartialTranscript && !$1.hasPartialTranscript }) {
+            guard seen.insert(item.jobID?.uuidString ?? item.directoryPath).inserted else { continue }
+            if item.hasPartialTranscript { partial += 1 }
+            else if item.kind == .recoverable && item.sourcePath != nil { requeue += 1 }
+            else { other += 1 }
+        }
+        let parts = [partial > 0 ? "有 \(partial) 份部分稿可取回" : nil,
+                     requeue > 0 ? "\(requeue) 筆可重新加入" : nil,
+                     other > 0 ? "\(other) 個暫存目錄" : nil].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
     /// Pending delete confirmation for recovery scan UI.
     @Published var recoveryItemPendingDeletion: RecoveryScanItem?
     @Published var isBulkCleanupConfirmationPresented = false
@@ -725,7 +742,7 @@ final class AppViewModel: ObservableObject {
     }
 
     var splittableQueuedJobs: [TranscriptionJob] {
-        jobs.filter { $0.stage == .queued && $0.sourceSlice == nil }
+        jobs.filter { $0.canUpdateQueuedEngine(activeJobID: activeJobID) && $0.sourceSlice == nil }
     }
 
     var hasSplittableQueuedJobs: Bool {
@@ -2046,6 +2063,7 @@ final class AppViewModel: ObservableObject {
             return
         }
         if jobs.contains(where: \.isCloudRecoveryPaused), nextRunnableJobID == nil {
+            focusPausedRequest = UUID()
             alert = UserFacingAlert(
                 title: "請先處理暫停中的雲端工作",
                 message: "目前有雲端工作因連線或服務限流暫停中。請先對該工作點「重送未完成片段」或「取消」，佇列中的其他待轉工作即可開始執行。"
@@ -2542,8 +2560,7 @@ final class AppViewModel: ObservableObject {
         guard let path else { return }
         Task { @MainActor [weak self] in
             let exists = await Task.detached(priority: .userInitiated) {
-                var isDirectory = ObjCBool(false)
-                return FileManager().fileExists(atPath: path, isDirectory: &isDirectory) && !isDirectory.boolValue
+                HistoryOutputResolver.isRegularFile(path)
             }.value
             guard let self, !self.isTerminating else { return }
             guard exists else {
@@ -2799,13 +2816,6 @@ final class AppViewModel: ObservableObject {
             }
             self.recoveryScanReport = scannedReport
             self.isRecoveryScanRunning = false
-            // Don't compete with first-run onboarding sheet.
-            if presentIfNonEmpty,
-               !scannedReport.isEmpty,
-               !self.isOnboardingPresented
-            {
-                self.isRecoveryScanPresented = true
-            }
         }
     }
 
@@ -2814,9 +2824,6 @@ final class AppViewModel: ObservableObject {
         isOnboardingPresented = false
         if settings.showNotificationWhenCompleted {
             requestNotificationAuthorization()
-        }
-        if let report = recoveryScanReport, !report.isEmpty {
-            isRecoveryScanPresented = true
         }
     }
 
