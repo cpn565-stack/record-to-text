@@ -76,7 +76,7 @@ struct OpenAISettings: View {
     private func check() {
         invalidate()
         let token = generation, model = checking
-        let client = OpenAIClient(key: empty ? viewModel.openAIKey ?? "" : draft)
+        let client = OpenAIClient(key: empty ? viewModel.openAIKey ?? "" : draft, transport: viewModel.openAITransport)
         status = "正在檢查模型資訊…"
         probe = Task {
             do {

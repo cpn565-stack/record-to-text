@@ -112,6 +112,7 @@ public struct CloudDiscardedModelUsage: Codable, Equatable, Sendable {
 }
 
 public struct CloudTranscriptionMetadata: Codable, Equatable, Sendable {
+    public var languageCodes: [String]?
     public let requestedModelID: String
     public let effectiveModelID: String
     public let effectiveBackendType: ASRBackendType?
@@ -249,6 +250,7 @@ public struct CloudTranscriptionMetadata: Codable, Equatable, Sendable {
 }
 
 public struct CloudTranscriptionResult: Equatable, Sendable {
+    var timestampReview: TranscriptTimestampReview?
     public let text: String
     public let metadata: CloudTranscriptionMetadata
 
@@ -280,6 +282,7 @@ public struct CloudOutputTruncatedError: LocalizedError, Equatable, Sendable {
     }
 
     public var errorDescription: String? {
+        if OpenAIMode(rawValue: effectiveModelID ?? "") != nil { return "音訊或輸出超限，請縮短片段後再試。" }
         // Provider finishMessage may quote submitted audio context or prompt.
         let detail = localDetail.map { "\($0)" } ?? ""
         return "Gemini 輸出達 maxOutputTokens，逐字稿可能被截斷。這份部分文字不會當成正式完成稿。\(detail)"

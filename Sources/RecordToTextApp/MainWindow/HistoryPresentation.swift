@@ -27,7 +27,7 @@ struct HistoryRowPresentation: Equatable {
         sourcePath = job.sourcePath
         outputPath = job.outputPath
         status = Self.status(stage: job.stage, completeness: job.resolvedOutputCompleteness,
-                             timestampNotice: job.cloudDiagnostics?.timestampNotice)
+                             timestampNotice: job.cloudDiagnostics?.timestampNotice, model: job.snapshot.requestedModelID)
         date = job.completedAt ?? job.startedAt
         requestedEngine = Self.engine(backend: job.snapshot.backendType, modelID: job.snapshot.requestedModelID)
         let metadata = job.resolvedCloudSegmentMetadata
@@ -50,7 +50,7 @@ struct HistoryRowPresentation: Equatable {
         sourcePath = summary.sourcePath
         outputPath = summary.outputPath
         status = Self.status(stage: summary.stage, completeness: summary.resolvedOutputCompleteness,
-                             timestampNotice: summary.cloudDiagnostics?.timestampNotice)
+                             timestampNotice: summary.cloudDiagnostics?.timestampNotice, model: summary.modelID)
         date = summary.completedAt ?? summary.startedAt
         requestedEngine = Self.engine(backend: summary.backendType, modelID: summary.modelID)
         actualEngine = Self.actualEngine(backends: summary.effectiveBackendTypes ?? [],
@@ -69,11 +69,13 @@ struct HistoryRowPresentation: Equatable {
     }
 
     private static func status(stage: TranscriptionStage, completeness: OutputCompleteness,
-                               timestampNotice: String?) -> String {
+                               timestampNotice: String?, model: String) -> String {
         guard stage == .completed else { return stage.displayName }
         if completeness == .unknown { return "舊版紀錄 · 完整性待確認" }
         if completeness == .hasGaps { return "完成（含缺口）" }
         if timestampNotice != nil { return "完成 · 時間待核對" }
+        if model == OpenAIMode.standard.rawValue { return "文字稿 · 僅分段時間" }
+        if model == OpenAIMode.deep.rawValue { return "深度稿 · 講者與時間為估計" }
         return "完成"
     }
 

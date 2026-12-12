@@ -78,6 +78,9 @@ struct MainView: View {
         if let reader = viewModel.reader { TranscriptReader(viewModel: viewModel, session: reader).id(reader.id) }
         }
         .background(AppColors.canvas)
+        .sheet(isPresented: Binding(get: { viewModel.confirmingAudio }, set: { if !$0 { viewModel.cancelAudioBatch() } })) {
+            AudioBatchSheet(model: viewModel)
+        }
         .onDisappear { viewModel.reader?.stop() }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             ZStack(alignment: .bottom) {

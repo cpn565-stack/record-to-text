@@ -2122,9 +2122,87 @@ final class AppViewModel: ObservableObject {
     @Published private(set) var openAIKeyStatus = "尚未設定"
     @Published private(set) var keyBusy = false { didSet { refreshQueueSleep() } }
     @Published var reviewID: UUID? { didSet { refreshQueueSleep() } }
+    @Published private(set) var batchPreview: [OpenAIPreview] = []
+    @Published private(set) var confirmingAudio = false { didSet { refreshQueueSleep() } }
+    private var previewTask: Task<Void,Never>?
+    private var previewID: UUID?
+    private var grants = [UUID:OpenAIExecution]()
+    private var previewOptions: OpenAIOptions?
+    private var keyGeneration = UUID()
+    private var previewKey: UUID?
+
+    func cancelAudioBatch() {
+        previewID = nil
+        previewKey = nil
+        previewTask?.cancel()
+        previewTask = nil
+        batchPreview = []
+        confirmingAudio = false
+        grants.removeAll()
+        manualDrainRequested = false
+    }
+
+    private func previewAudioBatch() {
+        guard !confirmingAudio, !isTerminating, let first = nextRunnableJobID else { return }
+        guard openAIKey != nil && !keyBusy else {
+            alert = UserFacingAlert(title: "等待 OpenAI 金鑰", message: "請到設定確認金鑰後再開始，所有錄音仍在佇列。")
+            return
+        }
+        let selected = jobs.filter {
+            $0.stage == .queued && $0.snapshot.backendType == .openAI && !splittingJobIDs.contains($0.id) &&
+                (!queuePausedForRecovery || authorizedContinuations.contains($0.id))
+        }
+        guard selected.first?.id == first else { return }
+        let token = UUID(), paths = paths, options = settings.openAI
+        previewID = token
+        previewOptions = options
+        previewKey = keyGeneration
+        confirmingAudio = true
+        previewTask = Task {
+            do {
+                var rows = [OpenAIPreview]()
+                for job in selected {
+                    guard job.snapshot.openAI.mode == .standard || options.enableDeep else {
+                        throw OpenAIPreview.Disabled()
+                    }
+                    let ffprobe = try RuntimeEnvironment.resolveComponent(.ffprobe, paths: paths, settings: runtimeSettings(for: job.snapshot),
+                        bundledHelperURL: bundledHelperURL, bundledFFmpegURL: bundledFFmpegURL, bundledFFprobeURL: bundledFFprobeURL,
+                        includeSystemAudioTools: includeSystemAudioTools, fileManager: fileManager)
+                    let worker = Task.detached { try await OpenAIPreview.prepare(job, paths: paths, ffprobe: ffprobe) }
+                    let row = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
+                    try Task.checkCancellation()
+                    rows.append(row)
+                }
+                guard previewID == token, !isTerminating else { return }
+                batchPreview = rows
+            } catch {
+                guard previewID == token else { return }
+                cancelAudioBatch()
+                alert = UserFacingAlert(title: "尚未傳送錄音", message: error.localizedDescription)
+            }
+        }
+    }
+
+    func confirmAudioBatch() {
+        guard confirmingAudio, !batchPreview.isEmpty, !isTerminating, reviewID == nil,
+              !isUnsuccessfulCleanupRunning, !keyBusy, let key = openAIKey, previewKey == keyGeneration,
+              previewOptions == settings.openAI, nextRunnableJobID == batchPreview.first?.id,
+              batchPreview.allSatisfy({ row in jobs.contains { $0.stage == .queued && row.scope.matches($0) } })
+        else {
+            cancelAudioBatch()
+            alert = UserFacingAlert(title: "工作或設定已變更", message: "請重新開始，核對本次傳送內容。")
+            return
+        }
+        let rows = batchPreview
+        cancelAudioBatch()
+        let client = OpenAIClient(key: key, transport: openAITransport, allowance: .init(settings.openAI.budgetUSD))
+        for row in rows { grants[row.id] = OpenAIExecution(scope: row.scope, client: client, pending: row.pending) }
+        startQueuedJobs()
+    }
+
     var openAITransport: any OpenAITransport = OfficialTransport()
     var canReview: Bool {
-        reviewID == nil && !hasActiveJob && queueTask == nil && !isUnsuccessfulCleanupRunning &&
+        !confirmingAudio && reviewID == nil && !hasActiveJob && queueTask == nil && !isUnsuccessfulCleanupRunning &&
             !isTerminating && !jobPersistenceLoadBlocked && !keyBusy
     }
     func review(_ session: ReaderSession, id: UUID, keywords: [String], background: String) async throws -> AstraReview {
@@ -2157,6 +2235,8 @@ final class AppViewModel: ObservableObject {
         guard !keyBusy else { return }
         let key = Self.normalizedAPIKey(value)
         guard key != nil || action == .load || action == .clear else { return }
+        keyGeneration = UUID()
+        grants.removeAll()
         if action == .session { openAIKey = key; openAIKeyStatus = "僅本次使用"; return }
         guard let store = openAIStore else { return }
         keyBusy = true
@@ -2176,6 +2256,7 @@ final class AppViewModel: ObservableObject {
     enum RouteChoice { case future, apply, cancel }
     var routeDecision: (([UUID]) -> RouteChoice)?
     private func applyRoute(_ next: AppSettings) -> Bool {
+        if settings.backendType != next.backendType || settings.openAI != next.openAI { grants.removeAll() }
         guard settings.backendType != next.backendType || settings.openAI.mode != next.openAI.mode else { return true }
         let eligible = jobs.filter { $0.canUpdateQueuedEngine(activeJobID: activeJobID) && $0.keepQueuedEngine != true }
         let affected = eligible.filter {
@@ -2215,7 +2296,7 @@ final class AppViewModel: ObservableObject {
     }
 
     private var sleepIsBlocked: Bool {
-        keyBusy || reviewID != nil || reader?.reviewing == true || reader?.dirty == true || isTerminating || queueTask != nil || activeExecutionTask != nil || activeJobID != nil ||
+        confirmingAudio || keyBusy || reviewID != nil || reader?.reviewing == true || reader?.dirty == true || isTerminating || queueTask != nil || activeExecutionTask != nil || activeJobID != nil ||
         persistenceSubmission != nil || pendingPersistenceSubmission != nil ||
         durablePersistenceRevision < persistenceRevision ||
         queuePausedForRecovery || queuePausedForEnvironment || queuePausedForPromptConsent ||
@@ -2237,7 +2318,7 @@ final class AppViewModel: ObservableObject {
     }
 
     func startQueuedJobs() {
-        guard reviewID == nil, !jobPersistenceLoadBlocked else { return }
+        guard !confirmingAudio, reviewID == nil, !jobPersistenceLoadBlocked else { return }
         guard !isUnsuccessfulCleanupRunning else { return }
         guard continuationInFlight.isEmpty else {
             return
@@ -3119,7 +3200,7 @@ final class AppViewModel: ObservableObject {
 
     private func scheduleQueueIfNeeded() {
         guard !isUnsuccessfulCleanupRunning else { return }
-        guard reviewID == nil, !isTerminating, queueTask == nil, nextRunnableJobID != nil else {
+        guard !confirmingAudio, reviewID == nil, !isTerminating, queueTask == nil, nextRunnableJobID != nil else {
             return
         }
         guard !queuePausedForEnvironment, !queuePausedForPromptConsent else {
@@ -3162,9 +3243,20 @@ final class AppViewModel: ObservableObject {
                 queueTask = nil
                 return
             }
-            await runJob(nextJobID)
+            let grant = grants.removeValue(forKey: nextJobID)
+            if let job = jobs.first(where: { $0.id == nextJobID }), job.snapshot.backendType == .openAI {
+                guard let grant, grant.scope.matches(job),
+                      job.snapshot.openAI.mode == .standard || settings.openAI.enableDeep else {
+                    manualDrainRequested = false
+                    grants.removeAll()
+                    previewAudioBatch()
+                    break
+                }
+            }
+            await runJob(nextJobID, openAI: grant)
         }
 
+        grants.removeAll()
         manualDrainRequested = false
         queueTask = nil
         refreshQueueSleep()
@@ -3190,7 +3282,7 @@ final class AppViewModel: ObservableObject {
         }
     }
 
-    private func runJob(_ id: UUID) async {
+    private func runJob(_ id: UUID, openAI: OpenAIExecution?) async {
         cancelIdleEngineRelease()
         authorizedContinuations.remove(id)
         guard let initialIndex = jobs.firstIndex(where: { $0.id == id }) else {
@@ -3254,6 +3346,7 @@ final class AppViewModel: ObservableObject {
                     job: currentJob,
                     offline: false,
                     allowMissingPrompt: permitsMissingPrompt,
+                    openAI: openAI,
                     persistCompletion: { [weak self] result in
                         guard let self else { return false }
                         return await self.acceptCompletedResult(result, id: id)
@@ -3278,6 +3371,10 @@ final class AppViewModel: ObservableObject {
                 markCancelled(id, error: error)
             } else {
                 markFailed(id, error: error)
+                if openAI != nil {
+                    manualDrainRequested = false
+                    grants.removeAll()
+                }
                 if error is RuntimeEnvironmentError {
                     queuePausedForEnvironment = true
                     if let failedJob = jobs.first(where: { $0.id == id }) {

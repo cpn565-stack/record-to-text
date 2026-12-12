@@ -326,6 +326,7 @@ public final class TranscriptionEngine {
         job: TranscriptionJob,
         offline: Bool = false,
         allowMissingPrompt: Bool = false,
+        openAI: OpenAIExecution? = nil,
         persistCompletion: ((PipelineResult) async -> Bool)? = nil,
         update: @escaping (PipelineUpdate) -> Void
     ) async throws -> PipelineResult {
@@ -525,7 +526,17 @@ public final class TranscriptionEngine {
             }
             switch job.snapshot.backendType {
             case .openAI:
-                throw OpenAIError.authorization
+                guard let openAI, let verified = job.verifiedRecording, openAI.scope.matches(job),
+                      try OpenAIScope(job: job, duration: sourceMetadata.duration, identity: verified) == openAI.scope
+                else { throw OpenAIError.authorization }
+                let result = try await runCloudPipeline(job: job, startedAt: startedAt, sourceURL: processingSource,
+                    workingDirectory: workingDirectory, outputDirectory: outputDirectory, metadata: metadata,
+                    currentStage: currentStage, serviceDisplay: "OpenAI", modelDisplay: job.snapshot.openAI.mode.label,
+                    update: update, silenceAnalysisCache: silenceAnalysisCache) { [runtime] audio, start, end, _, _ in
+                        try await openAI.transcribe(url: audio, start: start, end: end, runtime: runtime)
+                    }
+                if let persistCompletion { shouldKeepWorkingDirectory = !(await persistCompletion(result)) }
+                return result
             case .googleAIStudio:
                 let result = try await runGoogleAIStudioPipeline(
                     job: job,
@@ -2249,7 +2260,7 @@ public final class TranscriptionEngine {
     }
 
     func cloudSegmentLimit(for job: TranscriptionJob) -> TimeInterval {
-        maximumASRSegmentDuration
+        job.snapshot.backendType == .openAI ? min(maximumASRSegmentDuration, job.snapshot.openAI.mode.limit) : maximumASRSegmentDuration
     }
 
     private func makeCloudSegmentPlan(
@@ -2331,16 +2342,18 @@ public final class TranscriptionEngine {
 
     private func adaptiveCloudSplitBoundary(
         for record: AudioSegmentRecord,
+        openAI: Bool,
         silenceAware: Bool,
         silenceAnalysisCache: JobSilenceAnalysisCache,
         update: @escaping (PipelineUpdate) -> Void
     ) async throws -> TimeInterval? {
+        if openAI && ((record.splitDepth ?? 0) > 0 || record.durationSeconds < 60) { return nil }
         return try await CloudAdaptiveSilenceCoordinator.splitBoundary(
             duration: record.durationSeconds,
             splitDepth: record.splitDepth ?? 0,
             startSeconds: record.startSeconds,
             silenceAware: silenceAware,
-            minimumChildDuration: cloudAdaptiveMinimumChildDuration,
+            minimumChildDuration: openAI ? 30 : cloudAdaptiveMinimumChildDuration,
             cache: silenceAnalysisCache,
             detector: silenceDetectionService,
             onFallback: { error in
@@ -2428,7 +2441,8 @@ public final class TranscriptionEngine {
     ) async throws -> PipelineResult {
         let fileManager = FileManager.default
         let segmentLimit = cloudSegmentLimit(for: job)
-        let validationPrompt = job.snapshot.prompt
+        let openAI = job.snapshot.backendType == .openAI
+        let validationPrompt = openAI ? job.snapshot.cloudRecordingContext : job.snapshot.prompt
         let validationTerms = job.snapshot.terms
         let validationContext = try CloudRecordingContext.referenceBlock(job.snapshot.cloudRecordingContext)
         let sourceTimeOffset = Self.cloudSegmentStart(
@@ -2547,7 +2561,9 @@ public final class TranscriptionEngine {
                         segmentManifest.segments[segmentIndex - 1].outputPath
                 )
                 let record = segmentManifest.segments[segmentIndex - 1]
-                let checked = TranscriptTimestampValidator.validate(text: reusable.transcript,
+                let checked = openAI
+                    ? TranscriptTimestampResult(text: reusable.transcript, review: reusable.diagnostic?.timestampReview ?? .init(disposition: .unchanged, issues: []))
+                    : TranscriptTimestampValidator.validate(text: reusable.transcript,
                     startSeconds: record.startSeconds, endSeconds: record.endSeconds)
                 try AtomicFileWriter.writeText(checked.text, to: destination)
                 segmentManifest.segments[segmentIndex - 1].transcriptHash = try FileIntegrity.sha256(of: destination)
@@ -2651,7 +2667,7 @@ public final class TranscriptionEngine {
             if let existing = budgets[rootID] { budget = existing }
             else {
                 let limit = cloudSegmentBudgetLimit
-                    ?? GeminiGenerationConfig.segmentBudget(modelID: job.snapshot.requestedModelID)
+                    ?? (openAI ? .seconds(900) : GeminiGenerationConfig.segmentBudget(modelID: job.snapshot.requestedModelID))
                 budget = CloudSegmentBudget(rootSegmentID: rootID, limit: limit,
                     now: cloudNetworkEnvironment.now, event: { update(.log(level: "info", message: $0)) })
                 budgets[rootID] = budget
@@ -2672,8 +2688,7 @@ public final class TranscriptionEngine {
                 rootSegmentID: rootID, segmentIndex: segmentIndex,
                 completedSegmentCount: segmentManifest.segments.filter { $0.completedEventCount == 1 }.count,
                 budget: budget, network: network)
-            diagnosticCollector.setModel(job.snapshot.backendType == .vertexAI
-                ? job.snapshot.vertexAIModelID : job.snapshot.googleAIStudioModelID)
+            diagnosticCollector.setModel(job.snapshot.requestedModelID)
             let preparationStart = ContinuousClock.now
             var preparationSeconds: Double?
             var cloudSeconds: Double?
@@ -2769,7 +2784,7 @@ public final class TranscriptionEngine {
                 update(
                     .log(
                         level: "info",
-                        message: "正在由 \(modelDisplay)\(segmentLabel) 忠實轉錄；Google 正在處理音訊，完成後會更新進度。"
+                        message: "正在由 \(modelDisplay)\(segmentLabel) 忠實轉錄；\(serviceDisplay) 正在處理音訊，完成後會更新進度。"
                     )
                 )
                 try segmentManifest.mark(
@@ -2805,7 +2820,9 @@ public final class TranscriptionEngine {
                     terms: validationTerms,
                     recordingContextBlock: validationContext
                 )
-                let checked = TranscriptTimestampValidator.validate(text: contractText,
+                let checked = openAI
+                    ? TranscriptTimestampResult(text: contractText, review: result.timestampReview ?? .init(disposition: .unchanged, issues: []))
+                    : TranscriptTimestampValidator.validate(text: contractText,
                     startSeconds: record.startSeconds, endSeconds: record.endSeconds)
                 let validatedText = checked.text
                 segmentManifest.segments[segmentIndex - 1].diagnostic = diagnosticCollector.snapshot(
@@ -2891,14 +2908,14 @@ public final class TranscriptionEngine {
 
                 let boundaryOffset = try await budget.withDeadline(stage: "split") { [self] in
                     try await adaptiveCloudSplitBoundary(
-                    for: record,
-                    silenceAware: job.snapshot.silenceAwareCloudSegmentation,
+                    for: record, openAI: openAI,
+                    silenceAware: openAI || job.snapshot.silenceAwareCloudSegmentation,
                     silenceAnalysisCache: silenceAnalysisCache,
                     update: update
                 )
                 }
                 try budget.checkRemaining(stage: "split")
-                if let boundaryOffset,
+                if let boundaryOffset, !openAI || (boundaryOffset >= 30 && record.durationSeconds - boundaryOffset >= 30),
                    let children = Self.adaptiveCloudChildRecords(
                        for: record,
                        boundaryOffset: boundaryOffset,
@@ -2961,6 +2978,7 @@ public final class TranscriptionEngine {
                     error: terminalError,
                     to: workingDirectory
                 )
+                if openAI { throw OpenAIError.size }
                 throw CloudSegmentExecutionError(segmentIndex: segmentIndex, segmentCount: totalSegments,
                     underlying: terminalError, diagnostic: CloudFailureDiagnostic.classify(terminalError, stage: .split))
                 } catch let error as CloudSegmentDeadlineExceeded {
@@ -3037,6 +3055,14 @@ public final class TranscriptionEngine {
                     error: error,
                     to: workingDirectory
                 )
+                if openAI {
+                    if error as? OpenAIError == .unknown {
+                        throw CloudNetworkRecoveryExhausted(recovery: .init(state: .paused, stopReason: .unknown,
+                            waitedSeconds: 0, remainingWaitSeconds: 0, segmentIndex: segmentIndex, segmentCount: totalSegments,
+                            completedSegmentCount: segmentManifest.segments.filter { $0.completedEventCount == 1 }.count, resultUnknown: true))
+                    }
+                    throw error
+                }
                 throw CloudSegmentExecutionError(segmentIndex: segmentIndex, segmentCount: totalSegments,
                     underlying: error, diagnostic: CloudFailureDiagnostic.classify(error,
                         stage: .init(rawValue: budget.stage) ?? .unknown))

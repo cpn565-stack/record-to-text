@@ -268,10 +268,10 @@ public enum CloudResumeCheckpointLoader {
                 .standardizedFileURL
                 .resolvingSymlinksInPath()
             guard recoverySegmentsDirectory.deletingLastPathComponent().path == resolvedDirectory.path,
-                  record.transcriptHash != nil, try FileIntegrity.sha256(of: transcriptURL) == record.transcriptHash,
                   transcriptURL.deletingLastPathComponent().path
                     == recoverySegmentsDirectory.path,
                   fileManager.fileExists(atPath: transcriptURL.path),
+                  record.transcriptHash != nil, try FileIntegrity.sha256(of: transcriptURL) == record.transcriptHash,
                   let transcript = try? TextFileValidator.readNonEmptyUTF8(
                       at: transcriptURL
                   )

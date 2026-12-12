@@ -50,6 +50,9 @@ public struct CloudNetworkRecovery: Codable, Equatable, Sendable {
     public var message: String {
         switch state {
         case .paused, .unknown:
+            if resultUnknown && stopReason == .unknown {
+                return "前次請求結果未知，重新送出可能再次計費。已保存 \(completedSegmentCount)／\(segmentCount) 段。"
+            }
             return completedSegmentCount == 0
                 ? "連線仍未恢復，工作已保留。恢復網路後可重新嘗試；目前尚未完成任何片段。"
                 : "連線恢復等待已達上限，已暫停。已保存 \(completedSegmentCount)／\(segmentCount) 段，可稍後繼續。"
