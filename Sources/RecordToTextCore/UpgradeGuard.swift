@@ -1,0 +1,68 @@
+import Foundation
+
+/// Runs before startup repair or the first writer. The old application never
+/// opens the upgraded tree during rollback.
+public enum UpgradeGuard {
+    public static let folder = "Before-Reader-v1"
+    public static func prepare(_ paths: ApplicationPaths) throws {
+        let fm = FileManager.default
+        let backup = paths.root.appendingPathComponent(folder)
+        let journal = paths.root.appendingPathComponent("job-journal.json")
+        let main = [paths.settings, paths.jobLedger, paths.recentJobs, paths.glossaries, journal]
+        for url in main where fm.fileExists(atPath: url.path) {
+            let bytes = try Data(contentsOf: url)
+            guard let object = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any] else { continue }
+            if let version = object["schemaVersion"] as? Int, version > (url == journal ? 1 : 2), url != paths.settings, url != paths.glossaries {
+                throw CloudResumeCheckpointError.incompatibleRecovery("不支援的資料版本，已停止寫入。")
+            }
+            let jobs = (object["jobs"] as? [[String: Any]] ?? []) + (object["recentJobs"] as? [[String: Any]] ?? [])
+            for row in jobs + [object] {
+                let snap = row["snapshot"] as? [String: Any] ?? row
+                let id = row["id"] as? String ?? url.lastPathComponent
+                if let code = snap["backendType"] as? String, ASRBackendType(rawValue: code) == nil {
+                    throw CloudResumeCheckpointError.incompatibleRecovery("不支援服務，保留原始資料並停用寫入。\(id)")
+                }
+                if let options = snap["openAI"] as? [String: Any] {
+                    guard let mode = options["mode"] as? String, OpenAIMode(rawValue: mode) != nil else {
+                        throw CloudResumeCheckpointError.incompatibleRecovery("不支援的模式，保留原始資料。\(id)")
+                    }
+                } else if snap["backendType"] as? String == "openAI", row["snapshot"] != nil || url == paths.settings {
+                    throw CloudResumeCheckpointError.incompatibleRecovery("缺少模式，保留原始資料。\(id)")
+                }
+            }
+        }
+        guard !fm.fileExists(atPath: backup.path), main.contains(where: { fm.fileExists(atPath: $0.path) }) else { return }
+        let staging = paths.root.appendingPathComponent(".upgrade-" + UUID().uuidString)
+        try fm.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? fm.removeItem(at: staging) }
+        var entries = main
+        for root in [paths.tempRecovery, paths.root.appendingPathComponent("Publication-Receipts")] where fm.fileExists(atPath: root.path) {
+            guard try root.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == false else { throw CocoaError(.fileReadNoPermission) }
+            var failure: Error?
+            let walker = fm.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey], errorHandler: { _, error in failure = error; return false })
+            while let entry = walker?.nextObject() as? URL {
+                if ["txt","json"].contains(entry.pathExtension) { entries.append(entry) }
+            }
+            if let failure { throw failure }
+        }
+        func stripped(_ value: Any) -> Any {
+            if let dictionary = value as? [String: Any] {
+                return dictionary.filter { !["googleAIStudioAPIKey","openAIKey","openAIAPIKey","access_token"].contains($0.key) }.mapValues(stripped)
+            }
+            if let list = value as? [Any] { return list.map(stripped) }
+            return value
+        }
+        for url in entries where fm.fileExists(atPath: url.path) {
+            guard try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else { throw CocoaError(.fileReadNoPermission) }
+            let relative = url.pathComponents.dropFirst(paths.root.pathComponents.count)
+            let destination = relative.reduce(staging) { $0.appendingPathComponent($1) }
+            let data = try Data(contentsOf: url)
+            if url.pathExtension == "json" {
+                guard let json = try? JSONSerialization.jsonObject(with: data) else { continue }
+                let safe = try JSONSerialization.data(withJSONObject: stripped(json), options: [.sortedKeys])
+                try AtomicFileWriter.writeNew(safe, to: destination)
+            } else { try AtomicFileWriter.writeNew(data, to: destination) }
+        }
+        try fm.moveItem(at: staging, to: backup)
+    }
+}

@@ -14,11 +14,14 @@ public enum QuickTranscriptionChoice: String, CaseIterable, Identifiable, Sendab
     case vertexGemini4Carbon
     case aiStudioGemini4Argon
     case vertexGemini4Argon
+    case openAIText, openAIDeep
 
     public var id: String { rawValue }
 
     public var displayName: String {
         switch self {
+        case .openAIText: return OpenAIMode.standard.label
+        case .openAIDeep: return OpenAIMode.deep.label
         case .qwen3ASR1_7B8bit:
             return "Qwen3-ASR 1.7B 8-bit"
         case .qwen3ASR1_7BBF16:
@@ -46,6 +49,7 @@ public enum QuickTranscriptionChoice: String, CaseIterable, Identifiable, Sendab
 
     public var backendType: ASRBackendType {
         switch self {
+        case .openAIText, .openAIDeep: return .openAI
         case .qwen3ASR1_7B8bit, .qwen3ASR1_7BBF16, .qwen3ASR0_6B8bit:
             return .localQwen
         case .vertexGemini4Neon, .vertexGemini4Hydrogen, .vertexGemini4Carbon, .vertexGemini4Argon:
@@ -59,6 +63,8 @@ public enum QuickTranscriptionChoice: String, CaseIterable, Identifiable, Sendab
         var updated = settings
         updated.backendType = backendType
         switch self {
+        case .openAIText: updated.openAI.mode = .standard
+        case .openAIDeep: updated.openAI.mode = .deep
         case .qwen3ASR1_7B8bit:
             updated.selectedModels[CPUArchitecture.current.rawValue] =
                 ASRModelDescriptor.appleSiliconDefault.id
@@ -93,6 +99,8 @@ public enum QuickTranscriptionChoice: String, CaseIterable, Identifiable, Sendab
             return false
         }
         switch self {
+        case .openAIText: return settings.openAI.mode == .standard
+        case .openAIDeep: return settings.openAI.mode == .deep
         case .qwen3ASR1_7B8bit:
             return settings.selectedModelID == ASRModelDescriptor.appleSiliconDefault.id
         case .qwen3ASR1_7BBF16:

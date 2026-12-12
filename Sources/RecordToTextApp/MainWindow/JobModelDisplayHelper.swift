@@ -10,6 +10,7 @@ enum JobModelDisplayHelper {
             return "AI Studio"
         case .vertexAI:
             return "Vertex AI"
+        case .openAI: return "OpenAI"
         case .localQwen:
             return "本機 Qwen"
         }
@@ -17,6 +18,7 @@ enum JobModelDisplayHelper {
 
     static func backendIcon(_ backend: ASRBackendType) -> String {
         switch backend {
+        case .openAI: return "cloud.fill"
         case .localQwen:
             return CPUArchitecture.current == .x86_64 ? "cpu" : "apple.logo"
         case .googleAIStudio, .vertexAI:
@@ -54,6 +56,7 @@ enum JobModelDisplayHelper {
             return shortModelName(modelID: settings.googleAIStudioModelID, backend: .googleAIStudio)
         case .vertexAI:
             return shortModelName(modelID: settings.vertexAIModelID, backend: .vertexAI)
+        case .openAI: return settings.openAI.mode.label
         case .localQwen:
             return shortModelName(modelID: settings.selectedModelID, backend: .localQwen)
         }
@@ -64,7 +67,7 @@ enum JobModelDisplayHelper {
     }
 
     static func supportedThinkingLevels(_ settings: AppSettings) -> [GeminiThinkingLevel] {
-        guard settings.backendType != .localQwen else {
+        guard settings.backendType.google else {
             return []
         }
         return GeminiGenerationConfig.supportedThinkingLevels(modelID: settings.selectedGeminiModelID)
@@ -86,7 +89,7 @@ enum JobModelDisplayHelper {
     }
 
     static func thinkingBadgeText(for snapshot: JobSnapshot) -> String? {
-        guard snapshot.backendType != .localQwen else {
+        guard snapshot.backendType.google else {
             return nil
         }
         let modelID = snapshot.requestedModelID
@@ -102,6 +105,8 @@ enum JobModelDisplayHelper {
 
     static func choiceMenuTitle(_ choice: QuickTranscriptionChoice) -> String {
         switch choice {
+        case .openAIText: return OpenAIMode.standard.label
+        case .openAIDeep: return OpenAIMode.deep.label
         case .qwen3ASR1_7B8bit:
             return "Qwen3-ASR 1.7B 8-bit"
         case .qwen3ASR1_7BBF16:

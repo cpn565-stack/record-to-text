@@ -29,6 +29,9 @@ public enum CloudJobContinuation {
         } else {
             targetSnapshot = original.snapshot.withGoogleAIStudioAPIKey(nil)
         }
+        guard original.snapshot.outputContract == targetSnapshot.outputContract else {
+            throw CloudResumeCheckpointError.incompatibleRecovery("服務或輸出格式不同。請明確建立新工作，將從頭轉錄並可能再次計費。")
+        }
         let validationJob: TranscriptionJob = {
             var candidate = original
             candidate.snapshot = targetSnapshot

@@ -58,7 +58,7 @@ struct QueuedEngineConfiguration: Equatable {
         backend = snapshot.backendType
         modelID = snapshot.requestedModelID
         revision = backend == .localQwen ? snapshot.modelRevision : nil
-        thinking = backend == .localQwen ? nil : snapshot.effectiveThinkingLevel(forModelID: modelID)
+        thinking = backend.google ? snapshot.effectiveThinkingLevel(forModelID: modelID) : nil
         project = backend == .vertexAI ? snapshot.vertexAIProjectID : nil
         location = backend == .vertexAI ? snapshot.vertexAILocation : nil
         bucket = backend == .vertexAI ? snapshot.vertexAIGCSBucket : nil

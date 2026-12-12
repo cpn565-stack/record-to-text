@@ -10,7 +10,7 @@ struct BackendSelectionRow: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        HStack(spacing: compact ? AppSpacing.sm : AppSpacing.md) {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: compact ? 185 : 245))], spacing: 8) {
             ForEach(ASRBackendType.allCases, id: \.self) { backend in
                 BackendSelectionCard(
                     backend: backend,
@@ -65,6 +65,7 @@ struct BackendSelectionRow: View {
             }
             return ("gcloud 自動", AppColors.accent)
 
+        case .openAI: return (viewModel.openAIKey == nil ? "未設定" : "已提供", AppColors.accent)
         case .localQwen:
             if viewModel.isSelectedModelCached {
                 return ("模型就緒", AppColors.success)
@@ -198,6 +199,7 @@ struct BackendSelectionCard: View {
             return "免裝 gcloud"
         case .vertexAI:
             return "GCP 憑證串流"
+        case .openAI: return "音訊傳至 OpenAI"
         case .localQwen:
             return "完全離線"
         }
@@ -209,6 +211,7 @@ struct BackendSelectionCard: View {
             return "Google AI Studio"
         case .vertexAI:
             return "Vertex AI"
+        case .openAI: return "OpenAI"
         case .localQwen:
             return "本機 Qwen"
         }
@@ -220,6 +223,7 @@ struct BackendSelectionCard: View {
             return "使用 API Key 雲端轉錄，免裝 gcloud。"
         case .vertexAI:
             return "使用 GCP 專案與 gcloud 憑證串流轉錄。"
+        case .openAI: return "需獨立 API Key，送出前確認費用。"
         case .localQwen:
             return "錄音與模型留在這台 Mac，完全離線。"
         }
@@ -231,6 +235,7 @@ struct BackendSelectionCard: View {
             return "sparkles"
         case .vertexAI:
             return "cloud.fill"
+        case .openAI: return "waveform"
         case .localQwen:
             return CPUArchitecture.current == .x86_64 ? "cpu" : "apple.logo"
         }

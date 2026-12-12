@@ -132,9 +132,11 @@ public enum ASRBackendType: String, Codable, CaseIterable, Sendable {
     case googleAIStudio = "googleAIStudio"
     case vertexAI = "vertexAI"
     case localQwen = "localQwen"
+    case openAI = "openAI"
 
     public var displayName: String {
         switch self {
+        case .openAI: return "OpenAI"
         case .googleAIStudio:
             return "Google AI Studio (Gemini API Key)"
         case .vertexAI:
@@ -206,7 +208,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         case customPythonPath
         case customHelperPath
         case hasCompletedOnboarding
-        case backendType
+        case backendType, openAI
         // Decode-only migration key. `encode(to:)` deliberately omits it.
         case googleAIStudioAPIKey
         case googleAIStudioModelID
@@ -248,6 +250,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var hasCompletedOnboarding: Bool
 
     // MARK: - Cloud Gemini Settings (Google AI Studio & Vertex AI)
+    public var openAI = OpenAIOptions()
     public var backendType: ASRBackendType
     /// In-memory credential value. Old JSON can still decode this field for
     /// Keychain migration, but new JSON never encodes it.
@@ -400,6 +403,9 @@ public struct AppSettings: Codable, Equatable, Sendable {
         hasCompletedOnboarding = try container.decodeIfPresent(Bool.self, forKey: .hasCompletedOnboarding) ?? false
 
         backendType = try container.decodeIfPresent(ASRBackendType.self, forKey: .backendType) ?? .googleAIStudio
+        if backendType == .openAI || container.contains(.openAI) {
+            openAI = try container.decode(OpenAIOptions.self, forKey: .openAI)
+        }
         googleAIStudioAPIKey = try container.decodeIfPresent(String.self, forKey: .googleAIStudioAPIKey)
         let rawGoogleModelID = try container.decodeIfPresent(String.self, forKey: .googleAIStudioModelID)
             ?? GeminiModelDescriptor.defaultCloudModelID
@@ -469,6 +475,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         try container.encodeIfPresent(customHelperPath, forKey: .customHelperPath)
         try container.encode(hasCompletedOnboarding, forKey: .hasCompletedOnboarding)
         try container.encode(backendType, forKey: .backendType)
+        if backendType == .openAI || openAI != OpenAIOptions() { try container.encode(openAI, forKey: .openAI) }
         // googleAIStudioAPIKey is intentionally stored only in Keychain.
         try container.encode(googleAIStudioModelID, forKey: .googleAIStudioModelID)
         try container.encodeIfPresent(vertexAIProjectID, forKey: .vertexAIProjectID)
@@ -655,7 +662,7 @@ public struct JobSnapshot: Codable, Equatable, Sendable {
         case keepRawTranscript
         case outputFilenameSuffix
         case rawFilenameSuffix
-        case backendType
+        case backendType, openAI
         // Decode-only migration key. `encode(to:)` deliberately omits it.
         case googleAIStudioAPIKey
         case googleAIStudioModelID
@@ -693,6 +700,7 @@ public struct JobSnapshot: Codable, Equatable, Sendable {
     public let keepRawTranscript: Bool
     public let outputFilenameSuffix: String
     public let rawFilenameSuffix: String
+    public var openAI = OpenAIOptions()
     public let backendType: ASRBackendType
     /// Transient execution credential. This is decoded from legacy ledgers for
     /// migration only and is never encoded into a new ledger.
@@ -801,6 +809,9 @@ public struct JobSnapshot: Codable, Equatable, Sendable {
             fallback: OutputNameBuilder.defaultRawSuffix
         )
         backendType = try container.decodeIfPresent(ASRBackendType.self, forKey: .backendType) ?? .googleAIStudio
+        if backendType == .openAI || container.contains(.openAI) {
+            openAI = try container.decode(OpenAIOptions.self, forKey: .openAI)
+        }
         googleAIStudioAPIKey = try container.decodeIfPresent(String.self, forKey: .googleAIStudioAPIKey)
         googleAIStudioModelID = AppSettings.migratedGeminiModelID(
             try container.decodeIfPresent(String.self, forKey: .googleAIStudioModelID)
@@ -862,6 +873,7 @@ public struct JobSnapshot: Codable, Equatable, Sendable {
         try container.encode(outputFilenameSuffix, forKey: .outputFilenameSuffix)
         try container.encode(rawFilenameSuffix, forKey: .rawFilenameSuffix)
         try container.encode(backendType, forKey: .backendType)
+        if backendType == .openAI || openAI != OpenAIOptions() { try container.encode(openAI, forKey: .openAI) }
         // googleAIStudioAPIKey is intentionally stored only in Keychain.
         try container.encode(googleAIStudioModelID, forKey: .googleAIStudioModelID)
         try container.encodeIfPresent(vertexAIProjectID, forKey: .vertexAIProjectID)
@@ -887,6 +899,12 @@ public struct JobSnapshot: Codable, Equatable, Sendable {
 
     /// Returns a copy suitable for transient execution. The credential remains
     /// excluded from Codable output even while present in memory.
+    public func configured(_ options: OpenAIOptions) -> JobSnapshot {
+        var result = self
+        if backendType == .openAI { result.openAI = options }
+        return result
+    }
+
     public func withGoogleAIStudioAPIKey(_ apiKey: String?) -> JobSnapshot {
         JobSnapshot(
             modelID: modelID,
@@ -903,7 +921,7 @@ public struct JobSnapshot: Codable, Equatable, Sendable {
             outputFilenameSuffix: outputFilenameSuffix,
             rawFilenameSuffix: rawFilenameSuffix,
             backendType: backendType,
-            googleAIStudioAPIKey: apiKey,
+            googleAIStudioAPIKey: backendType.google ? apiKey : nil,
             googleAIStudioModelID: googleAIStudioModelID,
             vertexAIProjectID: vertexAIProjectID,
             vertexAILocation: vertexAILocation,
@@ -916,7 +934,7 @@ public struct JobSnapshot: Codable, Equatable, Sendable {
             vertexFastRateLimitFailover: vertexFastRateLimitFailover,
             silenceAwareCloudSegmentation: silenceAwareCloudSegmentation,
             localSilenceAwareSegmentation: localSilenceAwareSegmentation
-        )
+        ).configured(openAI)
     }
 
     public func effectiveThinkingLevel(forModelID targetModelID: String) -> GeminiThinkingLevel {
@@ -941,6 +959,7 @@ public extension AppSettings {
     func applyingRuntimeConfiguration(from snapshot: JobSnapshot) -> AppSettings {
         var resolved = self
         resolved.backendType = snapshot.backendType
+        resolved.openAI = snapshot.openAI
         resolved.selectedModels[CPUArchitecture.current.rawValue] = snapshot.modelID
         resolved.googleAIStudioModelID = snapshot.googleAIStudioModelID
         resolved.vertexAIProjectID = snapshot.vertexAIProjectID
@@ -1106,6 +1125,7 @@ public struct TranscriptionJob: Codable, Equatable, Identifiable, Sendable {
     public var serviceRecovery: CloudServiceRecovery?
     public var continuationJobID: UUID?
     public var verifiedRecording: RecordingID?
+    public var keepQueuedEngine: Bool?
     public var checkpointOwnerID: UUID?
     public var continuationParentJobID: UUID?
     public var continuationPending: Bool?

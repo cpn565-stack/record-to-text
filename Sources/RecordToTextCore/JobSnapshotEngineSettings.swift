@@ -12,6 +12,7 @@ public extension JobSnapshot {
         let model = backendType == .localQwen
             ? ASRModelDescriptor.descriptor(id: modelID)?.displayName ?? modelID
             : requestedModelID
+        if backendType == .openAI { return "OpenAI · " + openAI.mode.label }
         let backend = backendType == .localQwen ? "本機 Qwen"
             : backendType == .googleAIStudio ? "AI Studio" : "Vertex AI"
         return "\(backend) · \(model)"
@@ -37,7 +38,7 @@ public extension JobSnapshot {
             cloudFallbackPolicy: settings.cloudFallbackPolicy,
             vertexFastRateLimitFailover: settings.vertexFastRateLimitFailover,
             silenceAwareCloudSegmentation: settings.silenceAwareCloudSegmentation,
-            localSilenceAwareSegmentation: settings.localSilenceAwareSegmentation)
+            localSilenceAwareSegmentation: settings.localSilenceAwareSegmentation).configured(settings.openAI)
     }
 
     /// Updates cloud backend/model/region choices for a manual continuation while
@@ -76,7 +77,7 @@ public extension JobSnapshot {
             vertexFastRateLimitFailover: settings.vertexFastRateLimitFailover,
             silenceAwareCloudSegmentation: silenceAwareCloudSegmentation,
             localSilenceAwareSegmentation: localSilenceAwareSegmentation
-        )
+        ).configured(settings.openAI)
     }
 
     /// Restores cloud backend/model/thinking/region choices from a specific job snapshot
@@ -114,6 +115,6 @@ public extension JobSnapshot {
             vertexFastRateLimitFailover: reference.vertexFastRateLimitFailover,
             silenceAwareCloudSegmentation: silenceAwareCloudSegmentation,
             localSilenceAwareSegmentation: localSilenceAwareSegmentation
-        )
+        ).configured(reference.openAI)
     }
 }

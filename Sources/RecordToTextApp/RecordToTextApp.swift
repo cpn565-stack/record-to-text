@@ -90,7 +90,7 @@ struct RecordToTextApp: App {
     @NSApplicationDelegateAdaptor(RecordToTextAppDelegate.self)
     private var appDelegate
 
-    @StateObject private var viewModel = AppViewModel()
+    @StateObject private var viewModel = AppViewModel(openAIStore: KeychainGoogleAIStudioCredentialStore(account: "openai-api-key"))
 
     var body: some Scene {
         Window("record-to-text", id: "main") {

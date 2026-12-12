@@ -370,6 +370,7 @@ public enum CloudTranscriptionMetadataAggregator {
 public extension JobSnapshot {
     var requestedModelID: String {
         switch backendType {
+        case .openAI: return openAI.mode.rawValue
         case .googleAIStudio:
             return googleAIStudioModelID
         case .vertexAI:

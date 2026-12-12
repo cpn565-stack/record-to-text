@@ -1,0 +1,111 @@
+import Foundation
+import XCTest
+@testable import RecordToTextCore
+@testable import RecordToTextApp
+
+actor FixtureOpenAI: OpenAITransport {
+    var responses: [OpenAIReply]
+    private(set) var requests: [URLRequest] = []
+    init(_ responses: [OpenAIReply]) { self.responses = responses }
+    func send(_ request: URLRequest) async throws -> OpenAIReply {
+        requests.append(request)
+        guard OfficialTransport.allowed(request), !responses.isEmpty else {
+            XCTFail("unauthorized request"); throw OpenAIError.authorization
+        }
+        return responses.removeFirst()
+    }
+}
+
+private final class FakeServiceStore: GoogleAIStudioCredentialStoring, @unchecked Sendable {
+    var key: String?
+    var writes = 0
+    func loadAPIKey() throws -> String? { key }
+    func saveAPIKey(_ apiKey: String?) throws { key = apiKey; writes += 1 }
+}
+
+final class OpenAIServiceTests: XCTestCase {
+    func testCostAndBudgets() async throws {
+        let hour = OpenAIPricing.usd(.standard, ms: 3600000)
+        let review = OpenAIPricing.usd(.deep, ms: 360000, input: 1000, output: 2000)
+        XCTAssertEqual(hour, Decimal(string: "0.2700"))
+        XCTAssertEqual(review, Decimal(string: "0.1456"))
+        XCTAssertEqual(hour + review, Decimal(string: "0.4156"))
+        XCTAssertEqual(OpenAIPricing.usd(.deep, ms: 3600000, input: 1000, output: 20000), Decimal(string: "1.3840"))
+        let allowance = OpenAIAllowance(hour)
+        let root = UUID()
+        try await allowance.reserve(root: root, amount: review, limit: 4)
+        do { try await allowance.reserve(root: root, amount: review, limit: 4); XCTFail() }
+        catch { XCTAssertEqual(error as? OpenAIError, .budget) }
+    }
+
+    func testRateLimitUnknownAndRedirect() async throws {
+        for (code, expected) in [(401,OpenAIError.key),(403,.access),(404,.missing),(429,.quota),(503,.unknown),(400,.parameters)] {
+            let mock = FixtureOpenAI([.init(code, Data("sensitive server reason".utf8))])
+            let client = OpenAIClient(key: "fixture", transport: mock)
+            do {
+                _ = try await client.send(client.request("responses"), amount: 1, budget: .init(), limit: 4)
+                XCTFail()
+            } catch { XCTAssertEqual(error as? OpenAIError, expected); XCTAssertFalse(error.localizedDescription.contains("sensitive")) }
+            let requests = await mock.requests
+            XCTAssertEqual(requests.count, 1)
+        }
+        let rate = OpenAIReply(429, Data(#"{"error":{"code":"rate_limit_exceeded"}}"#.utf8), retryAfter: 3)
+        let mock = FixtureOpenAI(Array(repeating: rate, count: 4))
+        let client = OpenAIClient(key: "fixture", transport: mock, sleep: { XCTAssertEqual($0, 3) })
+        do { _ = try await client.send(client.request("responses"), amount: 1, budget: .init(), limit: 4); XCTFail() }
+        catch { XCTAssertEqual(error as? OpenAIError, .rate) }
+        let requests = await mock.requests
+        XCTAssertEqual(requests.count, 4)
+        XCTAssertThrowsError(try client.request("files"))
+        XCTAssertFalse(OfficialTransport.allowed(URLRequest(url: URL(string: "https://example.org/v1/responses")!)))
+    }
+
+    @MainActor func testExplicitKeysAndRouteScope() async throws {
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = ApplicationPaths(root: root)
+        let google = FakeServiceStore(), openai = FakeServiceStore()
+        let model = AppViewModel(paths: paths, systemTempRoot: root.appendingPathComponent("isolated"),
+            credentialStore: google, openAIStore: openai)
+        await model.waitForCredentialLoading()
+        try await TestSupport.eventually { !model.keyBusy }
+        await model.updateOpenAIKey("synthetic-private", action: .save)
+        XCTAssertEqual(openai.writes, 1)
+        XCTAssertEqual(google.writes, 0)
+        model.setSetting(\.backendType, to: .localQwen)
+        model.addFiles([root.appendingPathComponent("a.wav")])
+        model.routeDecision = { _ in .cancel }
+        model.selectQuickTranscriptionChoice(.openAIText)
+        XCTAssertEqual(model.settings.backendType, .localQwen)
+        model.routeDecision = { _ in .future }
+        model.selectQuickTranscriptionChoice(.openAIText)
+        model.setSetting(\.openAI.languages, to: ["zh","en"])
+        XCTAssertEqual(model.jobs.first?.snapshot.backendType, .localQwen)
+        XCTAssertEqual(model.jobs.first?.keepQueuedEngine, true)
+        model.addFiles([root.appendingPathComponent("b.wav")])
+        XCTAssertEqual(model.jobs.last?.snapshot.requestedModelID, "gpt-transcribe")
+        let encoded = try JSONEncoder().encode(model.jobs)
+        XCTAssertEqual(try JSONDecoder().decode([TranscriptionJob].self, from: encoded).last?.snapshot.openAI.languages, ["zh","en"])
+        XCTAssertFalse(String(decoding: encoded, as: UTF8.self).contains("synthetic-private"))
+        XCTAssertFalse(String(decoding: try JSONEncoder().encode(model.settings), as: UTF8.self).contains("synthetic-private"))
+        await model.updateOpenAIKey(nil, action: .clear)
+        XCTAssertNil(openai.key)
+        XCTAssertEqual(google.writes, 0)
+        await model.stopAllForTermination()
+    }
+
+    func testUnknownBackendAndSafeBackup() throws {
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = ApplicationPaths(root: root)
+        try paths.createDirectories()
+        try AtomicFileWriter.writeText(#"{"backendType":"vertexAI","googleAIStudioAPIKey":"synthetic-secret"}"#, to: paths.settings)
+        try UpgradeGuard.prepare(paths)
+        let file = root.appendingPathComponent(UpgradeGuard.folder).appendingPathComponent("settings.json")
+        XCTAssertFalse(try String(contentsOf: file).contains("synthetic-secret"))
+        let unknown = Data(#"{"jobs":[{"snapshot":{"backendType":"unrecognized"}}]}"#.utf8)
+        try unknown.write(to: paths.jobLedger)
+        XCTAssertThrowsError(try UpgradeGuard.prepare(paths))
+        XCTAssertEqual(try Data(contentsOf: paths.jobLedger), unknown)
+    }
+}

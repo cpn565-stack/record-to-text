@@ -324,7 +324,7 @@ struct JobRowView: View {
     }
 
     private func queuedMetadataString(backendAndModel: String) -> String {
-        let followsSelection = job.canUpdateQueuedEngine(activeJobID: viewModel.activeJobID)
+        let followsSelection = job.keepQueuedEngine != true && job.canUpdateQueuedEngine(activeJobID: viewModel.activeJobID)
             && QueuedEngineConfiguration(job.snapshot)
                 == QueuedEngineConfiguration(job.snapshot.withEngineSettings(viewModel.settings))
         let position = queuePosition.map { "第 \($0) 筆等待" } ?? "等待中"
@@ -583,6 +583,11 @@ struct JobRowView: View {
                     .help("切成前後兩份，保留待轉")
             }
             RowOverflowMenu(help: "更多佇列操作") {
+                if job.keepQueuedEngine == true {
+                    Button("改用 " + JobModelDisplayHelper.currentEngineSummary(viewModel.settings) + "（含音訊、詞彙及背景，雲端可能計費）") {
+                        viewModel.applyCurrentEngine(job.id)
+                    }
+                }
                 if viewModel.splittableQueuedJobs.contains(where: { $0.id == job.id }) {
                     Button {
                         viewModel.splitQueuedAudioFileInHalf(job.id, autoStart: false)

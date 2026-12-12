@@ -44,7 +44,7 @@ public struct TranscriptEvidence: Codable, Equatable, Sendable {
 
 extension JobSnapshot {
     public var outputContract: String {
-        backendType == .localQwen ? "local-v1" : "gemini-v1"
+        backendType == .openAI ? openAI.mode.contract : backendType == .localQwen ? "local-v1" : "gemini-v1"
     }
 }
 

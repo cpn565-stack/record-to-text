@@ -233,6 +233,7 @@ struct OnboardingView: View {
                 .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true
         case .vertexAI:
             return false
+        case .openAI: return viewModel.openAIKey == nil
         case .localQwen:
             return !viewModel.isSelectedModelCached
         }
@@ -301,6 +302,7 @@ struct OnboardingView: View {
                 return "已找到音訊工具與 API Key；請在「設定 → 轉錄服務」驗證金鑰、模型權限與連線。"
             case .vertexAI:
                 return "已找到音訊工具與 gcloud CLI；請在「設定 → 轉錄服務」驗證 CLI 登入、專案與模型。"
+            case .openAI: return "請至設定檢查 OpenAI 的金鑰與權限。"
             case .localQwen:
                 return "本機執行環境與模型快取已備妥，可以拖入錄音。"
             }

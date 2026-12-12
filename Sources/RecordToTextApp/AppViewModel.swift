@@ -89,6 +89,7 @@ final class AppViewModel: ObservableObject {
         let recordingContext: String
 
         mutating func synchronizeEngineSettings(from current: AppSettings) {
+            settings.openAI = current.openAI
             settings.backendType = current.backendType
             settings.selectedModels = current.selectedModels
             settings.googleAIStudioModelID = current.googleAIStudioModelID
@@ -294,6 +295,7 @@ final class AppViewModel: ObservableObject {
         systemTempRoot: URL? = nil,
         fileManager: FileManager = .default,
         credentialStore: any GoogleAIStudioCredentialStoring = KeychainGoogleAIStudioCredentialStore(),
+        openAIStore: (any GoogleAIStudioCredentialStoring)? = nil,
         settingsSaveOverride: ((AppSettings) throws -> Void)? = nil,
         jobLedgerSaveOverride: ((JobLedgerCollection) throws -> Void)? = nil,
         engineFactory: ((ResolvedRuntime) -> TranscriptionEngine)? = nil,
@@ -310,6 +312,7 @@ final class AppViewModel: ObservableObject {
         self.engineFactory = engineFactory
         self.fileManager = fileManager
         self.credentialStore = credentialStore
+        self.openAIStore = openAIStore
         self.modelDownloadRunner = modelDownloadRunner
         self.idleEngineReleaseDelay = idleEngineReleaseDelay
         self.includeSystemAudioTools = includeSystemAudioTools
@@ -331,11 +334,19 @@ final class AppViewModel: ObservableObject {
             startupMessages.append("無法建立 App 資料夾：\(error.localizedDescription)")
         }
 
+        do { try UpgradeGuard.prepare(paths) } catch {
+            settingsPersistenceLoadBlocked = true
+            glossaryPersistenceLoadBlocked = true
+            jobPersistenceLoadBlocked = true
+            jobPersistenceLoadFailure = error.localizedDescription
+            startupMessages.append("保留資料，已停用轉錄及寫入。"+error.localizedDescription)
+        }
         var loadedSettings: AppSettings
         do {
-            loadedSettings = try settingsRepository.load(
+            if settingsPersistenceLoadBlocked { loadedSettings = AppSettings.defaultValue(fileManager: fileManager) }
+            else { loadedSettings = try settingsRepository.load(
                 default: AppSettings.defaultValue(fileManager: fileManager)
-            )
+            ) }
         } catch {
             loadedSettings = AppSettings.defaultValue(fileManager: fileManager)
             if error is DecodingError, fileManager.fileExists(atPath: paths.settings.path) {
@@ -389,6 +400,7 @@ final class AppViewModel: ObservableObject {
 
         let recoveredJournal: PersistenceSnapshot?
         do {
+            if jobPersistenceLoadBlocked { throw CocoaError(.fileReadNoPermission) }
             recoveredJournal = try JobPersistenceStore(ledgerURL: paths.jobLedger, recentURL: paths.recentJobs).recover(repairOutputs: false)
             pendingCleanup = recoveredJournal?.pendingCleanup
             persistenceRevision = recoveredJournal?.revision ?? 0
@@ -554,6 +566,7 @@ final class AppViewModel: ObservableObject {
         self.legacyLedgerCredentialMigrationPending = hasLegacyLedgerCredential
         self.googleAIStudioCredentialStorageState =
             loadedSettings.googleAIStudioAPIKey == nil ? .absent : .memoryOnly
+        if openAIStore != nil { Task { await self.updateOpenAIKey(nil, action: .load) } }
         refreshDockBadge()
 
         if !startupMessages.isEmpty {
@@ -684,6 +697,7 @@ final class AppViewModel: ObservableObject {
                 return "Vertex AI (\(preset.displayName))"
             }
             return "Vertex AI (\(settings.vertexAIModelID))"
+        case .openAI: return "OpenAI · " + settings.openAI.mode.label
         case .localQwen:
             return ASRModelDescriptor.descriptor(id: settings.selectedModelID)?.displayName
                 ?? settings.selectedModelID
@@ -706,6 +720,7 @@ final class AppViewModel: ObservableObject {
             return "透過 Google AI Studio (Gemini) 產出台灣繁體逐字稿。"
         case .vertexAI:
             return "透過 Google Cloud Vertex AI (Gemini)，直接產出台灣繁體逐字稿。"
+        case .openAI: return settings.openAI.mode.note
         case .localQwen:
             return "把會議錄音留在這台 Mac，產生可繼續整理的台灣繁體文字稿。"
         }
@@ -717,6 +732,7 @@ final class AppViewModel: ObservableObject {
             return GeminiModelDescriptor.presetModels.first(where: { $0.id == settings.googleAIStudioModelID })?.note
         case .vertexAI:
             return GeminiModelDescriptor.presetModels.first(where: { $0.id == settings.vertexAIModelID })?.note
+        case .openAI: return settings.openAI.mode.note
         case .localQwen:
             return ASRModelDescriptor.descriptor(id: settings.selectedModelID)?.detail
         }
@@ -876,6 +892,8 @@ final class AppViewModel: ObservableObject {
             return
         }
         guard updated != settings else { return }
+        if !updated.openAI.enableDeep && updated.openAI.mode == .deep { updated.openAI.mode = .standard }
+        guard applyRoute(updated) else { return }
         settings = updated
         let engineKeys: [AnyKeyPath] = [\AppSettings.backendType, \AppSettings.selectedModels,
             \AppSettings.googleAIStudioModelID, \AppSettings.vertexAIModelID,
@@ -893,7 +911,8 @@ final class AppViewModel: ObservableObject {
         if cloudRouteKeys.contains(keyPath), settings.backendType != .localQwen {
             explicitCloudSelectionChangedSinceStartup = true
         }
-        if engineKeys.contains(keyPath) { synchronizeQueuedEngineSettings() }
+        if engineKeys.contains(keyPath) || (settings.backendType == .openAI &&
+            [\AppSettings.openAI.mode, \AppSettings.openAI.languages, \AppSettings.openAI.enableDeep, \AppSettings.openAI.budgetUSD].contains(keyPath as AnyKeyPath)) { synchronizeQueuedEngineSettings() }
         if (keyPath as AnyKeyPath) == (\AppSettings.backendType as AnyKeyPath),
            settings.backendType != .localQwen,
            activeJobID == nil
@@ -912,7 +931,8 @@ final class AppViewModel: ObservableObject {
     /// keep their execution contract so we never switch an in-flight upload.
     private func synchronizeQueuedEngineSettings() {
         var changed = false
-        for index in jobs.indices where jobs[index].canUpdateQueuedEngine(activeJobID: activeJobID) {
+        for index in jobs.indices where jobs[index].canUpdateQueuedEngine(activeJobID: activeJobID)
+            && jobs[index].keepQueuedEngine != true {
             let previous = jobs[index].snapshot
             let next = previous.withEngineSettings(settings)
             if previous != next {
@@ -920,7 +940,8 @@ final class AppViewModel: ObservableObject {
                 changed = true
             }
         }
-        if pendingDuplicateIntake != nil {
+        if let existing = pendingDuplicateIntake, existing.settings.backendType.recipient == settings.backendType.recipient,
+           existing.settings.openAI.mode == settings.openAI.mode {
             pendingDuplicateIntake?.synchronizeEngineSettings(from: settings)
         }
         if changed { persistJobs() }
@@ -1158,7 +1179,9 @@ final class AppViewModel: ObservableObject {
     }
 
     func selectQuickTranscriptionChoice(_ choice: QuickTranscriptionChoice) {
-        settings = choice.applying(to: settings)
+        let next = choice.applying(to: settings)
+        guard next.openAI.mode != .deep || next.openAI.enableDeep, applyRoute(next) else { return }
+        settings = next
         if settings.backendType != .localQwen {
             explicitCloudSelectionChangedSinceStartup = true
         }
@@ -2092,8 +2115,75 @@ final class AppViewModel: ObservableObject {
     func beginFileImport() { fileOperations += 1 }
     func endFileImport() { fileOperations = max(0, fileOperations - 1) }
 
+    enum KeyAction { case save, load, clear, session }
+    private let openAIStore: (any GoogleAIStudioCredentialStoring)?
+    @Published private(set) var openAIKey: String?
+    @Published private(set) var openAIKeyStatus = "尚未設定"
+    @Published private(set) var keyBusy = false { didSet { refreshQueueSleep() } }
+    @Published var reviewID: UUID? { didSet { refreshQueueSleep() } }
+    func updateOpenAIKey(_ value: String?, action: KeyAction) async {
+        guard !keyBusy else { return }
+        let key = Self.normalizedAPIKey(value)
+        guard key != nil || action == .load || action == .clear else { return }
+        if action == .session { openAIKey = key; openAIKeyStatus = "僅本次使用"; return }
+        guard let store = openAIStore else { return }
+        keyBusy = true
+        openAIKeyStatus = action == .load ? "讀取中" : "寫入中"
+        defer { keyBusy = false }
+        do {
+            let saved = try await Task.detached { () -> String? in
+                if action == .load { return try store.loadAPIKey() }
+                try store.saveAPIKey(action == .clear ? nil : key)
+                return action == .clear ? nil : key
+            }.value
+            openAIKey = saved
+            openAIKeyStatus = saved == nil ? "尚未設定" : "已儲存到 Keychain"
+        } catch { openAIKeyStatus = action == .load ? "無法讀取" : "寫入失敗，保留先前金鑰" }
+    }
+
+    enum RouteChoice { case future, apply, cancel }
+    var routeDecision: (([UUID]) -> RouteChoice)?
+    private func applyRoute(_ next: AppSettings) -> Bool {
+        guard settings.backendType != next.backendType || settings.openAI.mode != next.openAI.mode else { return true }
+        let eligible = jobs.filter { $0.canUpdateQueuedEngine(activeJobID: activeJobID) && $0.keepQueuedEngine != true }
+        let affected = eligible.filter {
+            $0.snapshot.backendType.recipient != next.backendType.recipient ||
+            ($0.snapshot.backendType == .openAI && $0.snapshot.openAI.mode != next.openAI.mode)
+        }
+        guard !affected.isEmpty else { return true }
+        let ids = affected.map(\.id)
+        let choice: RouteChoice
+        if let routeDecision { choice = routeDecision(ids) }
+        else if NSApp?.mainWindow == nil { choice = .future }
+        else {
+            let dialog = NSAlert()
+            dialog.messageText = "切換至 " + JobModelDisplayHelper.currentEngineSummary(next)
+            let rows = affected.map { $0.displayName + " · " + $0.snapshot.backendType.recipient }
+            dialog.informativeText = rows.joined(separator: "\n") +
+                "\n\n只影響上述 \(ids.count) 筆，排除執行中、續跑及保留設定的工作。雲端會傳送音訊、詞庫與背景，可能產生費用。"
+            dialog.addButton(withTitle: "僅供新錄音")
+            dialog.addButton(withTitle: "一併套用到這 \(ids.count) 筆")
+            dialog.addButton(withTitle: "取消")
+            let result = dialog.runModal()
+            choice = result == .alertFirstButtonReturn ? .future : result == .alertSecondButtonReturn ? .apply : .cancel
+        }
+        guard choice != .cancel else { return false }
+        if choice == .future {
+            for i in jobs.indices where ids.contains(jobs[i].id) { jobs[i].keepQueuedEngine = true }
+            persistJobs()
+        }
+        return true
+    }
+
+    func applyCurrentEngine(_ id: UUID) {
+        guard let index = jobs.firstIndex(where: { $0.id == id && $0.canUpdateQueuedEngine(activeJobID: activeJobID) }) else { return }
+        jobs[index].keepQueuedEngine = nil
+        jobs[index].snapshot = jobs[index].snapshot.withEngineSettings(settings)
+        persistJobs()
+    }
+
     private var sleepIsBlocked: Bool {
-        reader?.dirty == true || isTerminating || queueTask != nil || activeExecutionTask != nil || activeJobID != nil ||
+        keyBusy || reviewID != nil || reader?.dirty == true || isTerminating || queueTask != nil || activeExecutionTask != nil || activeJobID != nil ||
         persistenceSubmission != nil || pendingPersistenceSubmission != nil ||
         durablePersistenceRevision < persistenceRevision ||
         queuePausedForRecovery || queuePausedForEnvironment || queuePausedForPromptConsent ||
@@ -2115,6 +2205,7 @@ final class AppViewModel: ObservableObject {
     }
 
     func startQueuedJobs() {
+        guard reviewID == nil, !jobPersistenceLoadBlocked else { return }
         guard !isUnsuccessfulCleanupRunning else { return }
         guard continuationInFlight.isEmpty else {
             return
@@ -2182,6 +2273,16 @@ final class AppViewModel: ObservableObject {
         persistJobs()
     }
 
+    private func confirmFreshTransfer(_ job: TranscriptionJob) -> Bool {
+        let dialog = NSAlert()
+        dialog.messageText = "從頭轉錄並產生新檔？"
+        dialog.informativeText = job.displayName + "\n" + job.snapshot.engineDisplayName + " → " +
+            JobModelDisplayHelper.currentEngineSummary(settings) + "\n不沿用舊片段。雲端會收到音訊、詞彙與背景，可能再次計費。"
+        dialog.addButton(withTitle: "取消")
+        dialog.addButton(withTitle: "另建工作")
+        return dialog.runModal() == .alertSecondButtonReturn
+    }
+
     func retryJob(
         _ id: UUID,
         usingCurrentSettings: Bool = false,
@@ -2202,6 +2303,9 @@ final class AppViewModel: ObservableObject {
                 permittingMissingPrompt: permittingMissingPrompt
             )
             return
+        }
+        if usingCurrentSettings && oldJob.snapshot.outputContract != oldJob.snapshot.withEngineSettings(settings).outputContract {
+            guard confirmFreshTransfer(oldJob) else { return }
         }
         if oldJob.isCloudRecoveryPaused { cancelNetworkPausedJob(id) }
 
@@ -2315,10 +2419,14 @@ final class AppViewModel: ObservableObject {
             preservedSnapshot = nil
         case .automatic:
             preferredCloudSettings = (
-                settings.backendType != .localQwen
+                settings.backendType.google && original.snapshot.backendType.google
                     && (explicitCloudSelectionChangedSinceStartup || settings.backendType != original.snapshot.backendType)
             ) ? settings : nil
             preservedSnapshot = nil
+        }
+        if let preferredCloudSettings, original.snapshot.outputContract != original.snapshot.withEngineSettings(preferredCloudSettings).outputContract {
+            retryJob(id, usingCurrentSettings: true)
+            return
         }
         let continuation: TranscriptionJob
         do {
@@ -2958,7 +3066,7 @@ final class AppViewModel: ObservableObject {
                     batchSettings.silenceAwareCloudSegmentation,
                 localSilenceAwareSegmentation:
                     batchSettings.localSilenceAwareSegmentation
-            )
+            ).configured(batchSettings.openAI)
             var job = TranscriptionJob(
                 sourcePath: url.standardizedFileURL.path,
                 snapshot: snapshot,
@@ -2979,7 +3087,7 @@ final class AppViewModel: ObservableObject {
 
     private func scheduleQueueIfNeeded() {
         guard !isUnsuccessfulCleanupRunning else { return }
-        guard !isTerminating, queueTask == nil, nextRunnableJobID != nil else {
+        guard reviewID == nil, !isTerminating, queueTask == nil, nextRunnableJobID != nil else {
             return
         }
         guard !queuePausedForEnvironment, !queuePausedForPromptConsent else {
@@ -2990,7 +3098,7 @@ final class AppViewModel: ObservableObject {
             return
         }
 
-        if isGoogleAIStudioCredentialLoading {
+        if isGoogleAIStudioCredentialLoading && jobs.first(where: { $0.id == nextRunnableJobID })?.snapshot.backendType != .openAI {
             return
         }
         queueTask = Task { [weak self] in
@@ -3018,7 +3126,7 @@ final class AppViewModel: ObservableObject {
               !queuePausedForEnvironment,
               !queuePausedForPromptConsent,
               let nextJobID = nextRunnableJobID {
-            if isGoogleAIStudioCredentialLoading {
+            if isGoogleAIStudioCredentialLoading && jobs.first(where: { $0.id == nextJobID })?.snapshot.backendType != .openAI {
                 queueTask = nil
                 return
             }
@@ -3095,7 +3203,7 @@ final class AppViewModel: ObservableObject {
             }
             activeEngine = engine
 
-            if currentJob.snapshot.backendType != .localQwen {
+            if currentJob.snapshot.backendType.google {
                 currentJob.snapshot = currentJob.snapshot.withGoogleAIStudioAPIKey(
                     settings.googleAIStudioAPIKey
                 )

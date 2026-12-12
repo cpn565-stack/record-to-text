@@ -46,6 +46,11 @@ struct ToolbarModelMenu: View {
                 }
             }
 
+            Section("OpenAI") {
+                choiceButton(for: .openAIText)
+                if viewModel.settings.openAI.enableDeep { choiceButton(for: .openAIDeep) }
+            }
+
             Section("本機 Qwen（不上雲）") {
                 ForEach(viewModel.availableModels) { model in
                     Button {

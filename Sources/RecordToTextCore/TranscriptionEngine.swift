@@ -523,7 +523,10 @@ public final class TranscriptionEngine {
                     update(.log(level: "info", message: "靜音分析統計：\(silenceAnalysisCache.metricsSummary)"))
                 }
             }
-            if job.snapshot.backendType == .googleAIStudio {
+            switch job.snapshot.backendType {
+            case .openAI:
+                throw OpenAIError.authorization
+            case .googleAIStudio:
                 let result = try await runGoogleAIStudioPipeline(
                     job: job,
                     startedAt: startedAt,
@@ -537,7 +540,7 @@ public final class TranscriptionEngine {
                 )
                 if let persistCompletion { shouldKeepWorkingDirectory = !(await persistCompletion(result)) }
                 return result
-            } else if job.snapshot.backendType == .vertexAI {
+            case .vertexAI:
                 let result = try await runVertexAIPipeline(
                     job: job,
                     startedAt: startedAt,
@@ -551,6 +554,7 @@ public final class TranscriptionEngine {
                 )
                 if let persistCompletion { shouldKeepWorkingDirectory = !(await persistCompletion(result)) }
                 return result
+            case .localQwen: break
             }
 
             if job.resumeFromRecoveryDirectory != nil,

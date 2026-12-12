@@ -115,6 +115,7 @@ struct EnvironmentCheckView: View {
             return hasKey
         case .vertexAI:
             return true
+        case .openAI: return viewModel.openAIKey != nil
         case .localQwen:
             return viewModel.isSelectedModelCached
         }
@@ -151,6 +152,7 @@ struct EnvironmentCheckView: View {
                 return "已找到音訊工具與 API Key；金鑰、模型權限及服務連線請至「轉錄服務」驗證。"
             case .vertexAI:
                 return "已找到音訊工具與 gcloud CLI；CLI 登入、專案及模型權限請至「轉錄服務」驗證。"
+            case .openAI: return "已找到音訊工具與 OpenAI 金鑰，尚未驗證推論權限。"
             case .localQwen:
                 return "本機 Qwen Runtime 與模型快取皆已就緒，可離線轉錄。"
             }
@@ -218,6 +220,7 @@ struct EnvironmentCheckView: View {
                 openSettings()
             }
 
+        case .openAI: Text("OpenAI · " + viewModel.openAIKeyStatus)
         case .localQwen:
             let ready = viewModel.isSelectedModelCached
             supplementaryRow(

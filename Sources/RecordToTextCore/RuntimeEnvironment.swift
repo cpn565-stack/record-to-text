@@ -475,7 +475,7 @@ public enum RuntimeEnvironment {
             pairs.append((.python, runtime.python))
             pairs.append((.opencc, runtime.opencc))
             pairs.append((.helper, runtime.helper))
-        } else if backendType == .googleAIStudio {
+        } else if backendType == .googleAIStudio || backendType == .openAI {
             // Cloud response is post-processed with OpenCC s2tw before output.
             pairs.append((.opencc, runtime.opencc))
         }
@@ -542,7 +542,7 @@ public enum RuntimeEnvironment {
         for backendType: ASRBackendType
     ) -> Set<RuntimeComponent> {
         switch backendType {
-        case .googleAIStudio:
+        case .googleAIStudio, .openAI:
             return [.ffmpeg, .ffprobe, .opencc]
         case .vertexAI:
             return [.ffmpeg, .ffprobe, .opencc, .gcloud]

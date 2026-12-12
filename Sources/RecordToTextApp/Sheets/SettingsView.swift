@@ -425,6 +425,7 @@ private struct SettingsContentView: View {
                         vertexAICredentialsSection
                         cloudModelAndThinkingSection(modelBinding: setting(\.vertexAIModelID), isVertex: true)
 
+                    case .openAI: OpenAISettings(viewModel: viewModel)
                     case .localQwen:
                         localQwenModelSection
                         localQwenReadinessSection
@@ -461,6 +462,8 @@ private struct SettingsContentView: View {
             Text(
                 viewModel.settings.backendType == .localQwen
                     ? "音訊、Prompt、詞庫與逐字稿留在這台 Mac；首次下載模型仍可能需要網路。"
+                    : viewModel.settings.backendType == .openAI
+                    ? "確認後才送至 OpenAI，附所選詞彙與背景。一般稿與 Responses 留存規則不同。選段及深度模式使用 store:false，濫用監控仍可能留存 30 天。"
                     : "轉錄所需的壓縮或分段音訊、Prompt 與詞彙會傳送至 Google。"
             )
             .font(.callout)
@@ -1162,6 +1165,7 @@ private struct SettingsContentView: View {
             case .vertexAI:
                 vertexAdvancedConnectionSection
                 cloudSegmentationAndPostprocessingSection(isVertex: true)
+            case .openAI: Toggle("啟用 Astra 深度轉錄（實驗）", isOn: setting(\.openAI.enableDeep))
             case .localQwen:
                 localQwenRuntimeSection
                 localQwenSegmentationSection

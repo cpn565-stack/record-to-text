@@ -17,6 +17,10 @@ final class AppCredentialMigrationTests: XCTestCase {
         model.addFiles([root.appendingPathComponent("fixture.wav")])
         let original = try XCTUnwrap(model.jobs.first)
         XCTAssertEqual(original.snapshot.backendType, .localQwen)
+        model.routeDecision = { ids in
+            XCTAssertEqual(ids, [original.id])
+            return .apply
+        }
         model.selectQuickTranscriptionChoice(.aiStudioGemini4Neon)
         let queued = try XCTUnwrap(model.jobs.first)
         XCTAssertEqual(queued.id, original.id)
