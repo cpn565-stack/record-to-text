@@ -334,6 +334,7 @@ final class AppViewModel: ObservableObject {
             startupMessages.append("無法建立 App 資料夾：\(error.localizedDescription)")
         }
 
+        OpenAIAudio.sweep(paths)
         do { try UpgradeGuard.prepare(paths) } catch {
             settingsPersistenceLoadBlocked = true
             glossaryPersistenceLoadBlocked = true
@@ -1525,7 +1526,7 @@ final class AppViewModel: ObservableObject {
 
     private func commitRemoval(frozen: RemovalPlan, ids: Set<UUID>, directories: [CleanupDirectory])
         async -> (removedRecords: Int, deletedDirectories: Int) {
-        guard !isUnsuccessfulCleanupRunning, !isTerminating, continuationInFlight.isEmpty,
+        guard reviewID == nil, !isUnsuccessfulCleanupRunning, !isTerminating, continuationInFlight.isEmpty,
               activeJobID == nil, splittingJobIDs.isEmpty else {
             alert = UserFacingAlert(title: "工作進行中", message: "請在工作結束後重新確認清理範圍。")
             return (0, 0)
@@ -2121,6 +2122,37 @@ final class AppViewModel: ObservableObject {
     @Published private(set) var openAIKeyStatus = "尚未設定"
     @Published private(set) var keyBusy = false { didSet { refreshQueueSleep() } }
     @Published var reviewID: UUID? { didSet { refreshQueueSleep() } }
+    var openAITransport: any OpenAITransport = OfficialTransport()
+    var canReview: Bool {
+        reviewID == nil && !hasActiveJob && queueTask == nil && !isUnsuccessfulCleanupRunning &&
+            !isTerminating && !jobPersistenceLoadBlocked && !keyBusy
+    }
+    func review(_ session: ReaderSession, id: UUID, keywords: [String], background: String) async throws -> AstraReview {
+        guard canReview, session === reader, session.reviewing, let source = session.audio,
+              let identity = session.recording, let clip = session.interval, let key = openAIKey else { throw OpenAIError.authorization }
+        reviewID = id
+        defer { if reviewID == id { reviewID = nil } }
+        let revision = session.revision, doc = session.doc, selection = session.selection, text = session.text
+        let options = settings.openAI
+        func check() throws {
+            try Task.checkCancellation()
+            guard reviewID == id, session === reader, session.reviewing, revision == session.revision,
+                  session.interval == clip, session.selection == selection, session.recording == identity,
+                  options == settings.openAI, openAIKey == key, !isTerminating else { throw OpenAIError.authorization }
+        }
+        var local = settings
+        local.backendType = .openAI
+        let runtime = try RuntimeEnvironment.resolve(paths: paths, settings: local, bundledHelperURL: bundledHelperURL,
+            bundledFFmpegURL: bundledFFmpegURL, bundledFFprobeURL: bundledFFprobeURL, includeSystemAudioTools: includeSystemAudioTools)
+        let data = try await OpenAIAudio.prepareReview(source: source, identity: identity, clip: clip, runtime: runtime, paths: paths)
+        try await Task.detached { try doc.verify() }.value
+        try check()
+        let client = OpenAIClient(key: key, transport: openAITransport, allowance: .init(options.budgetUSD))
+        let result = try await client.review(audio: data, clip: clip, text: text, selection: selection,
+                                             keywords: keywords, background: background)
+        try check()
+        return result
+    }
     func updateOpenAIKey(_ value: String?, action: KeyAction) async {
         guard !keyBusy else { return }
         let key = Self.normalizedAPIKey(value)
@@ -2183,7 +2215,7 @@ final class AppViewModel: ObservableObject {
     }
 
     private var sleepIsBlocked: Bool {
-        keyBusy || reviewID != nil || reader?.dirty == true || isTerminating || queueTask != nil || activeExecutionTask != nil || activeJobID != nil ||
+        keyBusy || reviewID != nil || reader?.reviewing == true || reader?.dirty == true || isTerminating || queueTask != nil || activeExecutionTask != nil || activeJobID != nil ||
         persistenceSubmission != nil || pendingPersistenceSubmission != nil ||
         durablePersistenceRevision < persistenceRevision ||
         queuePausedForRecovery || queuePausedForEnvironment || queuePausedForPromptConsent ||

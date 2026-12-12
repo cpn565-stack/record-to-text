@@ -32,6 +32,7 @@ import UniformTypeIdentifiers
     @Published var revision = UUID()
     @Published var editDraft = ""
     @Published var editing = false
+    @Published var reviewing = false { didSet { activityChanged() } }
     private var saved: String
     private var undoStack = [String]()
     private var redoStack = [String]()

@@ -9,6 +9,8 @@ struct ReadingText: NSViewRepresentable {
         let session: ReaderSession
         var offset = 0
         var syncing = false
+        var visible: NSRange?
+        var revision: UUID?
         init(_ session: ReaderSession) { self.session = session }
         @MainActor func textViewDidChangeSelection(_ notification: Notification) {
             guard !syncing, let view = notification.object as? NSTextView else { return }
@@ -31,11 +33,13 @@ struct ReadingText: NSViewRepresentable {
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         guard let view = scroll.documentView as? NSTextView else { return }
         let range = session.displayRange
-        let chunk = (session.text as NSString).substring(with: range)
         context.coordinator.syncing = true
         defer { context.coordinator.syncing = false }
         context.coordinator.offset = range.location
-        if view.string != chunk {
+        if context.coordinator.visible != range || context.coordinator.revision != session.revision {
+            context.coordinator.visible = range
+            context.coordinator.revision = session.revision
+            let chunk = (session.text as NSString).substring(with: range)
             let style = NSMutableParagraphStyle()
             style.lineHeightMultiple = 1.55
             let size = max(16, NSFont.preferredFont(forTextStyle: .body).pointSize)
@@ -129,6 +133,9 @@ struct TranscriptReader: View {
             }
         }
         .onExitCommand { if session.finding { session.finding = false } else { viewModel.leaveReader() } }
+        .sheet(isPresented: $session.reviewing) {
+            AstraReviewSheet(model: viewModel, session: session)
+        }
         .sheet(isPresented: $session.editing) {
             VStack(alignment: .leading) {
                 Text("校訂選文 · 只修改記憶體草稿").font(.headline)
@@ -146,6 +153,13 @@ struct TranscriptReader: View {
         HStack {
             Text(session.audioStatus).font(.callout)
             Spacer()
+            if session.audio != nil {
+                Button(session.selection.length == 0 ? "聽取此區間…" : "以 Astra 覆聽…") {
+                    session.stop()
+                    session.reviewing = true
+                }.disabled(session.saving || session.job.resolvedOutputCompleteness == .hasGaps)
+                    .help("僅在確認後送出選段。含攔截缺口的稿件保留人工核對。")
+            }
             Button("指定原音…") { session.chooseAudio() }
         }
         if session.audio != nil {
