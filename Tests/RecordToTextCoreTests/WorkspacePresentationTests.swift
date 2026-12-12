@@ -199,6 +199,40 @@ final class WorkspacePresentationTests: XCTestCase {
         await model.stopAllForTermination()
     }
 
+    func testR3FrozenPreview() async throws { try await checkCleanup(fail: false) }
+    func testR4RequiresCommittedJournal() async throws { try await checkCleanup(fail: true) }
+
+    private func checkCleanup(fail: Bool) async throws {
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = ApplicationPaths(root: root.appendingPathComponent("State"))
+        try paths.createDirectories()
+        let failed = TranscriptionJob(sourcePath: root.appendingPathComponent("a.wav").path, snapshot: snapshot(), stage: .failed)
+        try JobPersistenceStore(ledgerURL: paths.jobLedger, recentURL: paths.recentJobs).write(
+            .init(revision: 1, jobs: [failed], recentJobs: [], recentHistoryLimit: 10))
+        func folder(_ id: UUID) throws -> URL {
+            let dir = paths.tempRecovery.appendingPathComponent(id.uuidString)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try Data("fixture".utf8).write(to: dir.appendingPathComponent(RecoveryScanner.partialTranscriptFileName))
+            return dir
+        }
+        let first = try folder(failed.id)
+        let model = AppViewModel(paths: paths, systemTempRoot: root.appendingPathComponent("temp"),
+            credentialStore: WorkspaceTestCredentialStore(), jobLedgerSaveOverride: { _ in
+                if fail { throw CocoaError(.fileWriteOutOfSpace) }
+            })
+        await model.waitForCredentialLoading()
+        model.requestUnsuccessfulCleanup()
+        while model.isPreparingUnsuccessfulCleanup { try await Task.sleep(for: .milliseconds(10)) }
+        let later = try folder(UUID())
+        let result = await model.cleanUpUnsuccessfulJobsAndResidualFiles()
+        XCTAssertEqual(result.deletedDirectories, fail ? 0 : 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: later.path))
+        XCTAssertEqual(FileManager.default.fileExists(atPath: first.path), fail)
+        XCTAssertEqual(model.jobs.contains { $0.id == failed.id }, fail)
+        await model.stopAllForTermination()
+    }
+
     private func presentation(active: Bool = false, queued: Bool = false, paused: Bool = false,
                               startup: Bool = false, splitting: Bool = false,
                               savingContinuation: Bool = false, cancelling: Bool = false) -> WorkspacePresentation {

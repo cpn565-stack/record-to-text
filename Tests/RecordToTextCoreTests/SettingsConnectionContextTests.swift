@@ -263,6 +263,26 @@ final class SettingsConnectionContextTests: XCTestCase {
             .localizedDescription.contains("specific CLI failure"))
     }
 
+    func testR2BodyRequired() throws {
+        for text in ["[00:00 - 00:06]", "[00:00 - 00:06]\n講者 1：", "…\u{200B}", "【靜音】", "【摘要】\n只有摘要"] {
+            XCTAssertThrowsError(try OutputContractValidator.validate(text: text, path: "test"))
+        }
+        for text in ["嗯", "不", "OK", "3", "12:30", "2026-12-12", "[00:00 - 00:06]\n甲：不"] {
+            XCTAssertEqual(try OutputContractValidator.validate(text: text, path: "test"), text)
+        }
+    }
+
+    func testR5FailedDraftEntrypoints() {
+        let ctx = studioContext()
+        var state = SettingsConnectionTestState()
+        let token = state.begin(context: ctx)
+        _ = state.complete(generation: token, currentContext: ctx, succeeded: false, message: "failed")
+        var writes = [String]()
+        if let value = GoogleAIStudioAPIKeyDraftPolicy.pendingAutoSaveDraft(
+            normalizedDraft: "bad", normalizedInMemoryAPIKey: "old") { writes.append(value) }
+        XCTAssertTrue(writes.isEmpty)
+    }
+
     private func studioContext(revision: UUID = UUID(), modelID: String = "gemini-test") -> ConnectionProbeContext {
         ConnectionProbeContext(backend: .googleAIStudio, credentialRevision: revision, modelID: modelID)
     }

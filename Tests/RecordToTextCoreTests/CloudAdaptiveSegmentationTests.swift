@@ -435,7 +435,11 @@ final class CloudAdaptiveSegmentationTests: XCTestCase {
         XCTAssertFalse(finalText.contains("synthetic-resume-context"))
     }
 
-    private func assertCheckpointResume(service: Bool) async throws {
+    func testR1ReplacementBeforeAndAfterPreflight() async throws {
+        try await assertCheckpointResume(service: false, replace: true)
+    }
+
+    private func assertCheckpointResume(service: Bool, replace: Bool = false) async throws {
         let completedCount = service ? 3 : 2
         let total = service ? 5 : 3
         let root = try TestSupport.makeTemporaryDirectory()
@@ -496,6 +500,21 @@ final class CloudAdaptiveSegmentationTests: XCTestCase {
         var resumed = try CloudJobContinuation.make(from: originalJob, paths: paths)
         XCTAssertNil(resumed.snapshot.googleAIStudioAPIKey)
         resumed.snapshot = resumed.snapshot.withGoogleAIStudioAPIKey("mock") // execution-only credential
+        if replace {
+            let previousSize = try Data(contentsOf: source).count
+            _ = try await ProcessRunner().run(executableURL: runtime.ffmpeg, arguments: [
+                "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=16000",
+                "-t", "6", "-c:a", "pcm_s16le", source.path])
+            XCTAssertEqual(try Data(contentsOf: source).count, previousSize)
+            XCTAssertThrowsError(try CloudJobContinuation.make(from: originalJob, paths: paths))
+            do {
+                _ = try await engine.run(job: resumed) { _ in }
+                XCTFail("mixed sources")
+            } catch {}
+            XCTAssertTrue(remaining.createdFiles.isEmpty)
+            XCTAssertEqual(try completed.map { try Data(contentsOf: URL(fileURLWithPath: $0.outputPath)) }, original)
+            return
+        }
         let result = try await engine.run(job: resumed, persistCompletion: { _ in false }) { _ in }
         XCTAssertEqual(remaining.createdFiles.count, total - completedCount)
         XCTAssertEqual(remaining.recordedGenerateRequests.count, total - completedCount)
