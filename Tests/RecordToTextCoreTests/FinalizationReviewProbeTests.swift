@@ -107,6 +107,37 @@ final class FinalizationReviewProbeTests: XCTestCase {
         }
     }
 
+    func testLateCredentialsCannotStartAddedJobsOrBlockNextStart() async throws {
+        for action in ["cancel", "remove", "change"] {
+            let root = try TestSupport.makeTemporaryDirectory()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let store = ReviewBlockedCredentialStore()
+            let model = AppViewModel(paths: ApplicationPaths(root: root), credentialStore: store)
+            model.setSetting(\.outputLocationMode, to: .fixedDirectory)
+            model.setSetting(\.defaultOutputDirectory, to: root.path)
+            model.setSetting(\.backendType, to: .googleAIStudio)
+            model.setSetting(\.googleAIStudioModelID, to: "gemini-4-neon")
+            model.addFiles([root.appendingPathComponent("missing-a.wav")])
+            let first = try XCTUnwrap(model.jobs.first?.id)
+            model.startQueuedJobs()
+            model.addFiles([root.appendingPathComponent("missing-b.wav")])
+            model.startQueuedJobs()
+            XCTAssertTrue(model.isWaitingForStartup)
+            switch action {
+            case "cancel": model.cancelCurrentJob()
+            case "remove": model.removeQueuedJob(first)
+            default: model.setSetting(\.googleAIStudioModelID, to: "gemini-4-carbon")
+            }
+            store.gate.signal()
+            await model.waitForCredentialLoading()
+            XCTAssertFalse(model.manualDrainRequested)
+            XCTAssertTrue(model.canRequestStart)
+            XCTAssertTrue(model.jobs.allSatisfy { $0.stage == .queued && $0.startedAt == nil })
+            await model.stopAllForTermination()
+            try await model.flushJobPersistence()
+        }
+    }
+
     func testCancelledRemovedOrTerminatedPendingStartCannotRunLater() async throws {
         for action in ["cancel", "remove", "terminate"] {
             let root = try TestSupport.makeTemporaryDirectory()

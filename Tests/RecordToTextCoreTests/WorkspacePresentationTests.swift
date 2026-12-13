@@ -62,6 +62,12 @@ final class WorkspacePresentationTests: XCTestCase {
         XCTAssertEqual(summary.configuration, .preserved)
 
         settings.vertexAIProjectID = "project-b"
+        let single = QueueSettingsSummary(jobs: [fresh], activeJobID: nil, settings: settings)
+        XCTAssertNotEqual(single.configuration, .different)
+        XCTAssertTrue(single.text.contains("與目前選擇不同"))
+        var locked = fresh
+        locked.keepQueuedEngine = true
+        XCTAssertEqual(QueueSettingsSummary(jobs: [locked], activeJobID: nil, settings: settings).preservedCount, 1)
         var updated = fresh
         updated.snapshot = fresh.snapshot.withEngineSettings(settings)
         summary = QueueSettingsSummary(jobs: [updated, checkpoint], activeJobID: nil, settings: settings)

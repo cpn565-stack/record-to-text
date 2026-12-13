@@ -130,13 +130,13 @@ struct RecordToTextApp: App {
                     viewModel.startQueuedJobs()
                 }
                 .keyboardShortcut(.return, modifiers: .command)
-                .disabled(!viewModel.hasQueuedJobs || viewModel.isWaitingForStartup || viewModel.reader != nil)
+                .disabled(!viewModel.canRequestStart)
 
                 Button("取消目前工作") {
                     viewModel.cancelCurrentJob()
                 }
                 .keyboardShortcut(".", modifiers: .command)
-                .disabled(!viewModel.hasActiveJob)
+                .disabled(!viewModel.canRequestCancel)
 
                 Divider()
 

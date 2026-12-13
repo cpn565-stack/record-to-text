@@ -141,6 +141,13 @@ final class DevelopmentAcceptanceTests: XCTestCase {
                   FileManager.default.fileExists(atPath:root.appendingPathComponent("isolated").path) else {
                 return XCTFail("Missing isolated child directory")
             }
+            // Foundation can ignore TMPDIR on macOS. Refuse to start the
+            // synthetic engine unless its actual work root is isolated.
+            let base = RecoveryScanner.systemTempJobsRoot().deletingLastPathComponent()
+            guard base.standardizedFileURL.path == root.standardizedFileURL.path ||
+                    base.lastPathComponent == env["DIRHELPER_USER_DIR_SUFFIX"] else {
+                return XCTFail("Missing isolated Darwin temporary directory")
+            }
             let f = try await OpenAIFixture(root:root,seconds:6,mode: scenario == "standard" ? .standard : .deep,limit:3)
             var job = f.job
             job.stage = scenario == "review" ? .completed : .transcribing
@@ -179,6 +186,7 @@ final class DevelopmentAcceptanceTests: XCTestCase {
             process.arguments = ["xctest","-XCTest","RecordToTextCoreTests.DevelopmentAcceptanceTests/testProcessExitDuringOpenAIWork",bundle.path]
             var childEnv = env.filter { ["PATH","HOME","LANG","DEVELOPER_DIR","CFFIXED_USER_HOME"].contains($0.key) }
             childEnv["TMPDIR"] = root.path + "/"
+            childEnv["DIRHELPER_USER_DIR_SUFFIX"] = env["DIRHELPER_USER_DIR_SUFFIX"] ?? root.lastPathComponent
             childEnv["RTT_SYNTHETIC_CHILD"] = root.path
             childEnv["RTT_SYNTHETIC_SCENARIO"] = scenario
             process.environment = childEnv

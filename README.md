@@ -194,6 +194,16 @@ scripts/build-app.sh
 dist/record-to-text.app
 ```
 
+建立開發用 DMG 後，請在 DMG 和校驗檔所在目錄核對下載的副本。搬移時兩個檔案都要保留原檔名。
+
+```bash
+scripts/package-development.sh
+source Config/version.env
+(cd dist && shasum -a 256 -c "record-to-text-${MARKETING_VERSION}-development.dmg.sha256")
+```
+
+同版號的開發包可用雜湊區分。最新的重送、復原清理與打包結果見[優化改善驗收紀錄](docs/optimization-acceptance-v1.1.md)。
+
 打包預設使用 macOS 透明檔案壓縮，保留全部編解碼器、資源與執行檔內容；磁碟占用取決於目的地檔案系統。可用 `COMPACT_APP=0 scripts/build-app.sh` 關閉。正式簽章流程若重寫檔案，可在完成簽章後對暫存 App 執行 `scripts/compact-app.sh dist/record-to-text.app`。
 
 開發目錄清理先預覽，再移至垃圾桶：

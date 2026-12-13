@@ -133,13 +133,27 @@ struct RecoveryScanView: View {
         } message: {
             Text("部分稿、可取回或可重新加入的項目會保留。刪除後無法復原。")
         }
+        .sheet(item: $viewModel.partialPreview) { preview in
+            VStack(alignment: .leading, spacing: 16) {
+                Text("本機部分稿").font(.headline)
+                ScrollView {
+                    Text(verbatim: preview.text)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                Button("關閉") { viewModel.partialPreview = nil }
+                    .keyboardShortcut(.cancelAction)
+            }
+            .padding()
+            .frame(width: 560, height: 420)
+        }
         .sheet(isPresented: $isClearAllUnsuccessfulPresented) {
             CleanupSheet(viewModel: viewModel)
         }
     }
 
     private var hasNonRecoverableItems: Bool {
-        viewModel.recoveryScanReport?.items.contains { $0.kind != .recoverable && !$0.hasPartialTranscript } == true
+        viewModel.recoveryScanReport?.items.contains { $0.kind != .recoverable && !$0.hasPartialTranscript && $0.retention == nil } == true
     }
 
     private var deleteDialogTitle: String {
@@ -297,9 +311,11 @@ private struct RecoveryScanRow: View {
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                 }
-                Button("刪除…", role: .destructive, action: onDelete)
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                if item.retention == nil {
+                    Button("刪除…", role: .destructive, action: onDelete)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                }
             }
         }
         .padding(.vertical, AppSpacing.xs)

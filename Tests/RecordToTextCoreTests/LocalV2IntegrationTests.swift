@@ -1,6 +1,7 @@
 import Foundation
 import XCTest
 @testable import RecordToTextCore
+@testable import RecordToTextApp
 
 /// End-to-end exercise of the phase 0 seam, with the real Python helper on the
 /// other side of the contract.
@@ -104,6 +105,10 @@ final class LocalV2IntegrationTests: XCTestCase {
                     log = Path(__file__).with_name("generates.txt")
                     with log.open("a") as f:
                         f.write(str(span.start) + "\\n")
+                    if mode == "wait-second" and plan["order"] == 1:
+                        import threading
+                        threading.Event().wait(30)
+                        raise RuntimeError("cancellation was not delivered")
                     if mode == "fail-second" and plan["order"] == 1:
                         raise RuntimeError("injected second-root failure")
                     if mode == "split-then-fail":
@@ -180,6 +185,7 @@ final class LocalV2IntegrationTests: XCTestCase {
         revision: String?,
         source: URL,
         terms: [String] = ["詞庫"],
+        prompt: String = "會議逐字稿",
         silence: Bool = false,
         context: String = "",
         slice: TranscriptionSourceSlice? = nil
@@ -192,7 +198,7 @@ final class LocalV2IntegrationTests: XCTestCase {
                 glossaryID: nil,
                 glossaryName: nil,
                 terms: terms,
-                prompt: "會議逐字稿",
+                prompt: prompt,
                 cloudRecordingContext: context,
                 outputLocationMode: .fixedDirectory,
                 outputDirectory: root.path,
@@ -580,6 +586,83 @@ final class LocalV2IntegrationTests: XCTestCase {
             let layout = LocalCheckpointLayout(recoveryDirectory: paths.tempRecovery.appendingPathComponent(job.id.uuidString))
             XCTAssertFalse(FileManager.default.fileExists(atPath: layout.manifestURL.path))
         }
+    }
+
+    @MainActor
+    func testR19CancelledSecondRootSurvivesBulkCleanupAlongsideV1() async throws {
+        let engine = try await makeEngine(modelID: "fixture", revision: "rev", maximumRootSeconds: 3)
+        try mode("wait-second")
+        let source = root.appendingPathComponent("cancel.wav")
+        try await synthesizeWAV(seconds: 6, at: source)
+        let job = makeJob(modelID: "fixture", revision: "rev", source: source)
+        let run = Task {
+            try await engine.run(job: job, offline: true, allowMissingPrompt: true, update: { _ in })
+        }
+        defer { run.cancel() }
+        try await TestSupport.eventually { self.generated == ["0", "48000"] }
+        let v2 = paths.tempRecovery.appendingPathComponent(job.id.uuidString)
+        let layout = LocalCheckpointLayout(recoveryDirectory: v2)
+        let manifest = try XCTUnwrap(LocalCheckpointPlanner.loadFrozenManifest(layout: layout))
+        let first = layout.stateURL(rootID: manifest.roots[0].rootID)
+        XCTAssertTrue(LocalCheckpointValidator.containsUsableCheckpointV2(in: v2))
+        let digest = try FileIntegrity.sha256(of: first)
+        run.cancel()
+        engine.cancelCurrentJob()
+        do {
+            _ = try await run.value
+            XCTFail("expected cancellation")
+        } catch is CancellationError {}
+        XCTAssertEqual(try FileIntegrity.sha256(of: first), digest)
+        let v1 = paths.tempRecovery.appendingPathComponent(UUID().uuidString)
+        let old = try CheckpointCleanupTests.writeV1(in: v1)
+        try await CheckpointCleanupTests.checkCleanup(paths: paths, checkpoints: [(v1, old), (v2, first)], source: source)
+    }
+
+    @MainActor
+    func testQueuedLocalChildReloadsAndStartsOnlyOnExplicitRequest() async throws {
+        let engine = try await makeEngine(modelID: "fixture", revision: "rev", maximumRootSeconds: 3)
+        try mode("fail-second")
+        let source = root.appendingPathComponent("restart.wav")
+        try await synthesizeWAV(seconds: 6, at: source)
+        var parent = makeJob(modelID: "fixture", revision: "rev", source: source, terms: [], prompt: "")
+        do {
+            _ = try await engine.run(job: parent, offline: true, allowMissingPrompt: false, update: { _ in })
+            XCTFail("預期第二段失敗")
+        } catch {}
+        let recovery = paths.tempRecovery.appendingPathComponent(parent.id.uuidString)
+        XCTAssertTrue(LocalCheckpointValidator.containsUsableCheckpointV2(in: recovery))
+        parent.stage = .failed
+        parent.failure = .init(stage: .transcribing, userMessage: "fixture", technicalDetails: "fixture",
+                               recoverable: true, recoveryDirectory: recovery.path)
+        var child = TranscriptionJob(sourcePath: source.path, snapshot: parent.snapshot, resumeFromRecoveryDirectory: recovery.path)
+        child.continuationParentJobID = parent.id
+        parent.continuationJobID = child.id
+        parent.continuationPending = true
+        var settings = AppSettings.defaultValue(developerMode: true)
+        settings.customHelperPath = root.appendingPathComponent("helper/qwen_asr_mlx_runner.py").path
+        settings.customPythonPath = try resolve("python3").path
+        settings.showNotificationWhenCompleted = false
+        settings.revealInFinderWhenCompleted = false
+        settings.openTextWhenCompleted = false
+        try JSONRepository<AppSettings>(url: paths.settings).save(settings)
+        try JobPersistenceStore(ledgerURL: paths.jobLedger, recentURL: paths.recentJobs)
+            .write(.init(revision: 1, jobs: [parent, child], recentJobs: [], recentHistoryLimit: 10))
+        let next = try await makeEngine(modelID: "fixture", revision: "rev", maximumRootSeconds: 3)
+        try mode("speech")
+        let before = generated.count
+        let app = AppViewModel(paths: paths, systemTempRoot: root.appendingPathComponent("temp"),
+            credentialStore: IsolatedKey(), engineFactory: { _ in next })
+        await app.waitForCredentialLoading()
+        XCTAssertFalse(app.queuePausedForRecovery)
+        XCTAssertNil(app.activeJobID)
+        XCTAssertEqual(generated.count, before)
+        app.startQueuedJobs()
+        app.startQueuedJobs()
+        try await TestSupport.eventually { !app.manualDrainRequested && app.activeJobID == nil }
+        XCTAssertEqual(app.jobs.first { $0.id == child.id }?.stage, .completed)
+        XCTAssertEqual(Array(generated.dropFirst(before)), ["48000"])
+        await app.stopAllForTermination()
+        try await app.flushJobPersistence()
     }
 
     func testFrozenPlanSurvivesBothSettingChangesWithoutRescanningOrRegeneratingCompletedRoot() async throws {

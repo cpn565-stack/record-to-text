@@ -16,6 +16,14 @@ public enum RecoveryItemLocation: String, Codable, Equatable, Sendable {
     case tempRecovery
 }
 
+/// The reason a directory is excluded from cleanup, independently of whether
+/// there is readable speech or the current model could resume it.
+public enum RecoveryRetention: String, Codable, Sendable {
+    case localCheckpoint
+    case unverified
+    case inUse
+}
+
 public struct RecoveryScanItem: Codable, Equatable, Identifiable, Sendable {
     public var id: String { directoryPath }
     public let jobID: UUID?
@@ -33,6 +41,7 @@ public struct RecoveryScanItem: Codable, Equatable, Identifiable, Sendable {
     public let recognizedFileNames: [String]
     public let unknownEntryNames: [String]
     public let hasPartialTranscript: Bool
+    public let retention: RecoveryRetention?
 
     public init(
         jobID: UUID?,
@@ -49,7 +58,8 @@ public struct RecoveryScanItem: Codable, Equatable, Identifiable, Sendable {
         hasSegmentManifest: Bool,
         recognizedFileNames: [String],
         unknownEntryNames: [String],
-        hasPartialTranscript: Bool = false
+        hasPartialTranscript: Bool = false,
+        retention: RecoveryRetention? = nil
     ) {
         self.jobID = jobID
         self.location = location
@@ -66,6 +76,7 @@ public struct RecoveryScanItem: Codable, Equatable, Identifiable, Sendable {
         self.recognizedFileNames = recognizedFileNames
         self.unknownEntryNames = unknownEntryNames
         self.hasPartialTranscript = hasPartialTranscript
+        self.retention = retention
     }
 }
 
@@ -209,7 +220,7 @@ public enum RecoveryScanner {
         var ignored = 0
 
         let tempScan = scanRoot(
-            root: tempRoot,
+            root: systemTempRoot ?? systemTempJobsRoot(fileManager: fileManager),
             location: .systemTemp,
             fileManager: fileManager
         )
@@ -217,7 +228,7 @@ public enum RecoveryScanner {
         ignored += tempScan.ignoredNonUUID
 
         let recoveryScan = scanRoot(
-            root: recoveryRoot,
+            root: paths.tempRecovery,
             location: .tempRecovery,
             fileManager: fileManager
         )
@@ -277,42 +288,36 @@ public enum RecoveryScanner {
         fileManager: FileManager = .default,
         systemTempRoot: URL? = nil
     ) throws -> URL {
-        let roots = managedRoots(
-            paths: paths,
-            fileManager: fileManager,
-            systemTempRoot: systemTempRoot
-        )
+        let root = item.location == .tempRecovery ? paths.tempRecovery
+            : (systemTempRoot ?? systemTempJobsRoot(fileManager: fileManager))
         let target = URL(fileURLWithPath: item.directoryPath, isDirectory: true)
-            .standardizedFileURL
-            .resolvingSymlinksInPath()
-
-        guard parseJobDirectoryName(target.lastPathComponent) != nil else {
+        let parent = target.deletingLastPathComponent()
+        guard let id = parseJobDirectoryName(target.lastPathComponent) else {
             throw RecoveryCleanupError.notUUIDDirectory(target.path)
         }
-
-        let parent = target.deletingLastPathComponent()
-            .standardizedFileURL
-            .resolvingSymlinksInPath()
-        let parentMatches = roots.contains { root in
-            root.standardizedFileURL.resolvingSymlinksInPath().path == parent.path
-        }
-        guard parentMatches else {
+        guard !item.directoryPath.split(separator: "/").contains(".."),
+              isManagedRoot(root, fileManager),
+              parent.standardizedFileURL.path == root.standardizedFileURL.path,
+              id == item.jobID else {
             throw RecoveryCleanupError.pathOutsideManagedRoots(target.path)
         }
-
-        // Exact match: directory must be direct child of root, not a nested path.
-        guard isPathInsideManagedRoot(target, roots: roots) else {
-            throw RecoveryCleanupError.pathOutsideManagedRoots(target.path)
-        }
-
-        var isDirectory: ObjCBool = false
-        guard fileManager.fileExists(atPath: target.path, isDirectory: &isDirectory),
-              isDirectory.boolValue
-        else {
+        guard isDirectory(target, fileManager) else {
             throw RecoveryCleanupError.directoryMissing(target.path)
         }
-
         return target
+    }
+
+    /// Returns an in-memory partial draft. Never writes a TXT, changes the
+    /// checkpoint, or uses a source path supplied by recovery metadata.
+    public static func localPartialText(_ item: RecoveryScanItem, paths: ApplicationPaths,
+                                        systemTempRoot: URL? = nil) throws -> String {
+        let dir = try validatedManagedJobDirectory(for: item, paths: paths, systemTempRoot: systemTempRoot)
+        guard item.retention == .localCheckpoint,
+              let names = try? checkedContents(dir, fileManager: .default),
+              !names.contains(PrivateJobLease.name),
+              let parts = LocalChunkCheckpoint.recoveredParts(in: dir, fileManager: .default),
+              !parts.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
+        return "【不完整部分稿・僅列出可讀分段，原音身分未核對】\n\n" + parts.joined(separator: "\n\n")
     }
 
     /// Deletes one scanned leftover directory after path validation.
@@ -321,7 +326,8 @@ public enum RecoveryScanner {
         _ item: RecoveryScanItem,
         paths: ApplicationPaths,
         fileManager: FileManager = .default,
-        systemTempRoot: URL? = nil
+        systemTempRoot: URL? = nil,
+        approved: CleanupDirectory? = nil
     ) throws {
         let target = try validatedManagedJobDirectory(
             for: item,
@@ -329,6 +335,12 @@ public enum RecoveryScanner {
             fileManager: fileManager,
             systemTempRoot: systemTempRoot
         )
+        // Discard stale classifications, including pre-fix journal entries.
+        guard let id = item.jobID else { throw CocoaError(.fileWriteNoPermission) }
+        let fresh = classifyDirectory(at: target, expectedJobID: id, location: item.location, fileManager: fileManager)
+        guard let actual = CleanupDirectory(fresh, paths: paths, temp: systemTempRoot),
+              actual.kind == item.kind, approved == nil || actual == approved
+        else { throw CocoaError(.fileWriteNoPermission) }
         try fileManager.removeItem(at: target)
     }
 
@@ -372,18 +384,14 @@ public enum RecoveryScanner {
         location: RecoveryItemLocation,
         fileManager: FileManager
     ) -> (items: [RecoveryScanItem], ignoredNonUUID: Int) {
-        var isDirectory: ObjCBool = false
-        guard fileManager.fileExists(atPath: root.path, isDirectory: &isDirectory),
-              isDirectory.boolValue
-        else {
-            return ([], 0)
-        }
+        guard isManagedRoot(root, fileManager) else { return ([], 0) }
+        let root = root.standardizedFileURL.resolvingSymlinksInPath()
 
         let children: [URL]
         do {
             children = try fileManager.contentsOfDirectory(
                 at: root,
-                includingPropertiesForKeys: [.isDirectoryKey],
+                includingPropertiesForKeys: nil,
                 options: [.skipsHiddenFiles]
             )
         } catch {
@@ -394,13 +402,8 @@ public enum RecoveryScanner {
         var ignored = 0
 
         for child in children {
-            var childIsDirectory: ObjCBool = false
-            guard fileManager.fileExists(
-                atPath: child.path,
-                isDirectory: &childIsDirectory
-            ), childIsDirectory.boolValue else {
-                continue
-            }
+            let type = try? fileManager.attributesOfItem(atPath: child.path)[.type] as? FileAttributeType
+            guard type == .typeDirectory || type == .typeSymbolicLink || type == nil else { continue }
 
             let name = child.lastPathComponent
             guard let jobID = parseJobDirectoryName(name) else {
@@ -427,7 +430,19 @@ public enum RecoveryScanner {
         location: RecoveryItemLocation,
         fileManager: FileManager
     ) -> RecoveryScanItem {
-        let listing = listEntries(at: directory, fileManager: fileManager)
+        func retained(_ reason: RecoveryRetention, _ message: String) -> RecoveryScanItem {
+            makeItem(jobID: expectedJobID, location: location, kind: .damaged, directory: directory,
+                     summary: message, detail: "已保留此目錄，請先核對後再處理。",
+                     hasWAV: false, hasRecoveryJSON: false, hasManifest: false,
+                     recognized: [], unknown: [], retention: reason)
+        }
+        guard let names = try? checkedContents(directory, fileManager: fileManager) else {
+            return retained(.unverified, "無法安全辨識目錄或內含連結")
+        }
+        if names.contains(PrivateJobLease.name) {
+            return retained(.inUse, "工作暫存租約尚未解除")
+        }
+        let listing = (names: names, fileCount: names.count)
         let known: Set<String>
         switch location {
         case .systemTemp:
@@ -442,6 +457,18 @@ public enum RecoveryScanner {
         let hasWAV = listing.names.contains(normalizedWAVFileName)
         let hasRecoveryJSON = listing.names.contains(recoveryJSONFileName)
         let hasManifest = listing.names.contains(segmentManifestFileName)
+
+        if names.contains(where: isCheckpointEntry) {
+            guard let parts = LocalChunkCheckpoint.recoveredParts(in: directory, fileManager: fileManager) else {
+                return retained(.unverified, "無法核對本機分段進度")
+            }
+            return makeItem(jobID: expectedJobID, location: location, kind: .recoverable, directory: directory,
+                summary: parts.isEmpty ? "已保留本機分段進度，尚無文字" : "可取回本機部分稿（不完整）",
+                detail: "分段進度已保留。取回文字不代表已核對原音或可直接續跑。",
+                hasWAV: hasWAV, hasRecoveryJSON: hasRecoveryJSON, hasManifest: hasManifest,
+                recognized: recognized, unknown: unknown, hasPartialTranscript: !parts.isEmpty,
+                retention: .localCheckpoint)
+        }
 
         switch location {
         case .tempRecovery:
@@ -502,7 +529,7 @@ public enum RecoveryScanner {
                         hasRecoveryJSON: true,
                         hasManifest: hasManifest,
                         recognized: recognized,
-                        unknown: unknown
+                        unknown: unknown, retention: .unverified
                     )
                 }
                 if metadata.jobID != expectedJobID {
@@ -520,7 +547,7 @@ public enum RecoveryScanner {
                         hasRecoveryJSON: true,
                         hasManifest: hasManifest,
                         recognized: recognized,
-                        unknown: unknown
+                        unknown: unknown, retention: .unverified
                     )
                 }
                 if metadata.recoveryKind == "cloudCheckpoint" {
@@ -617,7 +644,7 @@ public enum RecoveryScanner {
                     hasRecoveryJSON: true,
                     hasManifest: hasManifest,
                     recognized: recognized,
-                    unknown: unknown
+                    unknown: unknown, retention: .unverified
                 )
             }
         }
@@ -774,22 +801,43 @@ public enum RecoveryScanner {
         )
     }
 
-    private static func listEntries(
-        at directory: URL,
-        fileManager: FileManager
-    ) -> (names: [String], fileCount: Int) {
-        let urls: [URL]
-        do {
-            urls = try fileManager.contentsOfDirectory(
-                at: directory,
-                includingPropertiesForKeys: nil,
-                options: [.skipsHiddenFiles]
-            )
-        } catch {
-            return ([], 0)
+    static func isCheckpointEntry(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        return lower == LocalChunkCheckpoint.directoryName || lower == LocalCheckpointSchema.directoryName
+            || lower.hasSuffix(LocalChunkCheckpoint.fileSuffix)
+    }
+
+    // A symlink in an ancestor is just as ambiguous as one at the leaf.
+    private static func isManagedRoot(_ url: URL, _ fm: FileManager) -> Bool {
+        url.standardizedFileURL.path == url.resolvingSymlinksInPath().standardizedFileURL.path &&
+            isDirectory(url, fm)
+    }
+
+    private static func isDirectory(_ url: URL, _ fm: FileManager) -> Bool {
+        (try? fm.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType) == .typeDirectory
+    }
+
+    /// Check each component before descending or reading any metadata. An
+    /// unreadable listing is not evidence of an empty directory.
+    private static func checkedContents(_ dir: URL, fileManager fm: FileManager, depth: Int = 0) throws -> [String] {
+        guard depth < 10, isDirectory(dir, fm) else { throw CocoaError(.fileReadNoPermission) }
+        let names = try fm.contentsOfDirectory(atPath: dir.path)
+        for name in names {
+            let url = dir.appendingPathComponent(name)
+            let attrs = try fm.attributesOfItem(atPath: url.path)
+            switch attrs[.type] as? FileAttributeType {
+            case .typeDirectory:
+                _ = try checkedContents(url, fileManager: fm, depth: depth + 1)
+            case .typeRegular:
+                guard (attrs[.referenceCount] as? NSNumber)?.intValue == 1,
+                      try url.resourceValues(forKeys: [.isAliasFileKey]).isAliasFile == false else {
+                    throw CocoaError(.fileReadNoPermission)
+                }
+            default:
+                throw CocoaError(.fileReadNoPermission)
+            }
         }
-        let names = urls.map(\.lastPathComponent).sorted()
-        return (names, names.count)
+        return names
     }
 
     /// A filename alone is not enough to promise a retrievable transcript.
@@ -829,15 +877,19 @@ public enum RecoveryScanner {
         hasManifest: Bool,
         recognized: [String],
         unknown: [String],
-        hasPartialTranscript: Bool = false
+        hasPartialTranscript: Bool = false,
+        retention: RecoveryRetention? = nil
     ) -> RecoveryScanItem {
-        RecoveryScanItem(
+        // Recognizing a usable draft does not authorize discarding unfamiliar
+        // files that share its directory.
+        let unverified = retention == nil && !unknown.isEmpty
+        return RecoveryScanItem(
             jobID: jobID,
             location: location,
             kind: kind,
             directoryPath: directory.path,
             summary: summary,
-            detail: detail,
+            detail: unverified ? detail + "\n目錄內有無法辨識的項目，已保留整個目錄。" : detail,
             sourcePath: sourcePath,
             sourceSlice: sourceSlice,
             failureStage: failureStage,
@@ -846,7 +898,8 @@ public enum RecoveryScanner {
             hasSegmentManifest: hasManifest,
             recognizedFileNames: recognized,
             unknownEntryNames: unknown,
-            hasPartialTranscript: hasPartialTranscript
+            hasPartialTranscript: hasPartialTranscript,
+            retention: unverified ? .unverified : retention
         )
     }
 }

@@ -66,6 +66,285 @@ final class AppServiceRecoveryTests: XCTestCase {
         Data(#"{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"[00:00 - 00:02]\n講者 1：測試內容。"}]}}]}"#.utf8)
     }
 
+    func testSplitMustSaveBothSlicesBeforeStarting() async throws {
+        let f = try await fixture(), session = session()
+        defer { session.invalidateAndCancel(); RecoveryURLProtocol.handler = nil }
+        let target = f.job()
+        try save([target], fixture: f)
+        let fail = RecoveryValue(true)
+        let sends = RecoveryValue(0)
+        RecoveryURLProtocol.handler = { _ in sends.value += 1; return (400, Data()) }
+        let backend = GoogleAIStudioBackend(urlSession: session, configuration: .init(apiKey: "fixture", useFilesAPI: false))
+        let app = AppViewModel(paths: f.paths, credentialStore: ServiceCredentialStore(),
+            jobLedgerSaveOverride: { ledger in
+                if fail.value && ledger.jobs.contains(where: { $0.sourceSlice != nil }) {
+                    throw CocoaError(.fileWriteOutOfSpace)
+                }
+            }, engineFactory: { runtime in
+                TranscriptionEngine(runtime: runtime, paths: f.paths, googleAIStudioBackend: backend)
+            })
+        await app.waitForCredentialLoading()
+        let starts = RecoveryValue([UUID]())
+        let token = app.$activeJobID.sink { if let id = $0 { starts.value.append(id) } }
+        defer { token.cancel() }
+        app.splitQueuedAudioFileInHalf(target.id)
+        // Observe the save decision, including the coordinator's own retry
+        // deadline. A newly inserted slice may still be waiting on the writer.
+        _ = await app.$splittingJobIDs.values.first { $0.isEmpty }
+        XCTAssertNotNil(app.jobPersistenceError)
+        XCTAssertTrue(starts.value.isEmpty)
+        XCTAssertFalse(app.manualDrainRequested)
+        XCTAssertEqual(sends.value, 0)
+        XCTAssertEqual(app.jobs.map(\.stage), [.queued, .queued])
+        app.startQueuedJobs()
+        XCTAssertFalse(app.manualDrainRequested, "Explicit Start cannot authorize unsaved slices")
+        app.cancelPendingStart()
+        fail.value = false
+        await app.retryJobPersistence()
+        XCTAssertTrue(starts.value.isEmpty)
+        XCTAssertEqual(sends.value, 0)
+        await app.stopAllForTermination()
+        try await app.flushJobPersistence()
+    }
+
+    func testSplitKeepsBothSlicesQueuedWhenKeyChangesBeforeProbeReturns() async throws {
+        let f = try await fixture(), session = session()
+        defer { session.invalidateAndCancel(); RecoveryURLProtocol.handler = nil }
+        let target = f.job()
+        try save([target], fixture: f)
+        let app = await model(f, session: session)
+        let starts = RecoveryValue([UUID]()), sends = RecoveryValue(0)
+        let token = app.$activeJobID.sink { if let id = $0 { starts.value.append(id) } }
+        defer { token.cancel() }
+        let response = success
+        RecoveryURLProtocol.handler = { _ in sends.value += 1; return (200, response) }
+        app.splitQueuedAudioFileInHalf(target.id)
+        let saved = await app.setGoogleAIStudioAPIKey("fixture-replacement")
+        XCTAssertTrue(saved)
+        try await TestSupport.eventually {
+            app.splittingJobIDs.isEmpty && app.activeJobID == nil && !app.manualDrainRequested
+        }
+        XCTAssertEqual(app.jobs.map(\.stage), [.queued, .queued])
+        XCTAssertTrue(starts.value.isEmpty)
+        XCTAssertEqual(sends.value, 0)
+        await app.stopAllForTermination()
+        try await app.flushJobPersistence()
+    }
+
+    func testSplitStartsOnlyTwoSlicesAndBlocksStartDuringProbe() async throws {
+        let f = try await fixture(), session = session()
+        defer { session.invalidateAndCancel(); RecoveryURLProtocol.handler = nil }
+        let unrelated = f.job(), target = f.job()
+        try save([unrelated, target], fixture: f)
+        let app = await model(f, session: session)
+        let starts = RecoveryValue([UUID]()), sends = RecoveryValue(0)
+        let token = app.$activeJobID.sink { if let id = $0 { starts.value.append(id) } }
+        defer { token.cancel() }
+        let response = success
+        RecoveryURLProtocol.handler = { _ in sends.value += 1; return (200, response) }
+        XCTAssertTrue(app.canPrepareAndStartQueuedWork)
+        app.splitQueuedAudioFileInHalf(target.id)
+        XCTAssertFalse(app.canPrepareQueuedWork)
+        XCTAssertFalse(app.workspacePresentation.canStart)
+        app.startQueuedJobs()
+        try await TestSupport.eventually {
+            app.splittingJobIDs.isEmpty && app.jobs.filter { $0.sourceSlice != nil }.count == 2
+                && app.activeJobID == nil && !app.manualDrainRequested
+        }
+        XCTAssertEqual(starts.value, app.jobs.filter { $0.sourceSlice != nil }.map(\.id))
+        XCTAssertEqual(sends.value, 2)
+        XCTAssertEqual(app.jobs.first?.stage, .queued)
+        await app.stopAllForTermination()
+        try await app.flushJobPersistence()
+    }
+
+    func testUnrelatedResendCannotConsumePausedBatch() async throws {
+        let f = try await fixture(), session = session()
+        defer { session.invalidateAndCancel(); RecoveryURLProtocol.handler = nil }
+        let a = f.job(), b = f.job()
+        var other = f.job()
+        other.stage = .failed
+        try save([a, b, other], fixture: f)
+        let app = await model(f, session: session)
+        RecoveryURLProtocol.handler = { _ in (429, Data(#"{"error":{"message":"Resource exhausted"}}"#.utf8)) }
+        app.startQueuedJobs()
+        try await TestSupport.eventually { app.queuePausedForRecovery && app.activeJobID == nil }
+        let starts = RecoveryValue([UUID]()), sends = RecoveryValue(0)
+        let token = app.$activeJobID.sink { if let id = $0 { starts.value.append(id) } }
+        defer { token.cancel() }
+        let response = success
+        RecoveryURLProtocol.handler = { _ in sends.value += 1; return (200, response) }
+        app.resendCloudJob(other.id)
+        try await TestSupport.eventually { sends.value == 1 && !app.manualDrainRequested && app.activeJobID == nil }
+        let otherChild = try XCTUnwrap(app.jobs.first { $0.id == other.id }?.continuationJobID)
+        XCTAssertEqual(starts.value, [otherChild])
+        XCTAssertTrue(app.queuePausedForRecovery)
+        XCTAssertEqual(app.jobs.first { $0.id == b.id }?.stage, .queued)
+        app.resendCloudJob(a.id)
+        try await TestSupport.eventually { sends.value >= 2 && !app.manualDrainRequested && app.activeJobID == nil }
+        let aChild = try XCTUnwrap(app.jobs.first { $0.id == a.id }?.continuationJobID)
+        XCTAssertEqual(starts.value, [otherChild, aChild, b.id])
+        XCTAssertEqual(sends.value, 3)
+        await app.stopAllForTermination()
+        try await app.flushJobPersistence()
+    }
+
+    func testMismatchedLinkedSourceCannotTurnBIntoResendOfA() async throws {
+        let f = try await fixture(), session = session()
+        defer { session.invalidateAndCancel(); RecoveryURLProtocol.handler = nil }
+        let bURL = f.root.appendingPathComponent("B.wav")
+        try FileManager.default.copyItem(at: f.source, to: bURL)
+        var parent = f.job(paused: true)
+        var b = TranscriptionJob(sourcePath: bURL.path, snapshot: f.snapshot)
+        parent.continuationJobID = b.id
+        parent.continuationPending = true
+        b.continuationParentJobID = parent.id
+        try save([parent, b], fixture: f)
+        let app = await model(f, session: session)
+        let starts = RecoveryValue([UUID]()), sends = RecoveryValue(0)
+        let token = app.$activeJobID.sink { if let id = $0 { starts.value.append(id) } }
+        defer { token.cancel() }
+        let response = success
+        RecoveryURLProtocol.handler = { _ in sends.value += 1; return (200, response) }
+        let before = try XCTUnwrap(app.jobs.first { $0.id == b.id })
+        app.resendCloudJob(parent.id, routeMode: .preserveOriginal)
+        try await TestSupport.eventually {
+            !app.workspacePresentation.isSavingContinuation && !app.manualDrainRequested && app.activeJobID == nil
+        }
+        XCTAssertTrue(starts.value.isEmpty)
+        XCTAssertEqual(sends.value, 0)
+        XCTAssertTrue(app.queuePausedForRecovery)
+        XCTAssertTrue(app.jobs.first { $0.id == b.id } == before)
+        await app.stopAllForTermination()
+        try await app.flushJobPersistence()
+    }
+
+    func testResendCannotStartWithKeyChangedDuringChildSave() async throws {
+        let f = try await fixture(), session = session()
+        defer { session.invalidateAndCancel(); RecoveryURLProtocol.handler = nil }
+        let parent = f.job(paused: true), waiting = f.job()
+        try save([parent, waiting], fixture: f)
+        let gate = DispatchSemaphore(value: 0), saving = RecoveryValue(false)
+        defer { gate.signal() }
+        let backend = GoogleAIStudioBackend(urlSession: session, configuration: .init(apiKey: "fixture", useFilesAPI: false))
+        let app = AppViewModel(paths: f.paths, credentialStore: ServiceCredentialStore(),
+            jobLedgerSaveOverride: { ledger in
+                if !saving.value && ledger.jobs.contains(where: { $0.continuationParentJobID == parent.id }) {
+                    saving.value = true
+                    XCTAssertEqual(gate.wait(timeout: .now() + 5), .success)
+                }
+            }, engineFactory: { runtime in
+                TranscriptionEngine(runtime: runtime, paths: f.paths, googleAIStudioBackend: backend)
+            })
+        await app.waitForCredentialLoading()
+        let starts = RecoveryValue([UUID]()), sends = RecoveryValue(0)
+        let token = app.$activeJobID.sink { if let id = $0 { starts.value.append(id) } }
+        defer { token.cancel() }
+        let response = success
+        RecoveryURLProtocol.handler = { _ in sends.value += 1; return (200, response) }
+
+        XCTAssertTrue(app.canPrepareQueuedWork)
+        XCTAssertFalse(app.canPrepareAndStartQueuedWork)
+        app.resendCloudJob(parent.id, routeMode: .preserveOriginal)
+        try await TestSupport.eventually { saving.value }
+        XCTAssertFalse(app.canPrepareQueuedWork)
+        let child = try XCTUnwrap(app.jobs.first { $0.id == parent.id }?.continuationJobID)
+        let saved = await app.setGoogleAIStudioAPIKey("fixture-replacement")
+        gate.signal()
+        XCTAssertTrue(saved)
+        try await TestSupport.eventually {
+            !app.workspacePresentation.isSavingContinuation && !app.manualDrainRequested && app.activeJobID == nil
+        }
+        XCTAssertTrue(starts.value.isEmpty)
+        XCTAssertEqual(sends.value, 0)
+        XCTAssertTrue(app.queuePausedForRecovery)
+        XCTAssertEqual(app.jobs.first { $0.id == child }?.stage, .queued)
+        app.resendCloudJob(parent.id, routeMode: .preserveOriginal)
+        try await TestSupport.eventually { app.jobs.first { $0.id == child }?.stage == .completed && app.activeJobID == nil }
+        XCTAssertEqual(starts.value, [child])
+        XCTAssertEqual(sends.value, 1)
+        XCTAssertEqual(app.jobs.first { $0.id == waiting.id }?.stage, .queued)
+        await app.stopAllForTermination()
+        try await app.flushJobPersistence()
+    }
+
+    func testFailedResendOnlySendsChild() async throws {
+        try await checkResend(paused: false, batch: false)
+    }
+
+    func testPausedResendOnlySendsChild() async throws {
+        try await checkResend(paused: true, batch: false)
+    }
+
+    func testBatchPauseResumesOriginalRemainderOnly() async throws {
+        try await checkResend(paused: false, batch: true)
+    }
+
+    private func checkResend(paused: Bool, batch: Bool) async throws {
+        let f = try await fixture(), session = session()
+        defer { session.invalidateAndCancel(); RecoveryURLProtocol.handler = nil }
+        let bURL = f.root.appendingPathComponent("B.wav"), cURL = f.root.appendingPathComponent("C.wav")
+        for url in [bURL, cURL] { try FileManager.default.copyItem(at: f.source, to: url) }
+        var a = f.job(paused: paused)
+        if !paused && !batch { a.stage = .failed }
+        let b = TranscriptionJob(sourcePath: bURL.path, snapshot: f.snapshot)
+        try save([a, b], fixture: f)
+        let sleep = QueueCompletionSleepCoordinator(requestSleep: { XCTFail("待轉仍存在") })
+        let app = await model(f, session: session, sleep: sleep)
+        app.setSetting(\.outputLocationMode, to: .fixedDirectory)
+        app.setSetting(\.defaultOutputDirectory, to: f.root.path)
+        app.setSetting(\.backendType, to: .googleAIStudio)
+        app.setSleepAfterCompletion(true)
+        if batch {
+            RecoveryURLProtocol.handler = { _ in (429, Data(#"{"error":{"message":"Resource exhausted"}}"#.utf8)) }
+            app.startQueuedJobs()
+            try await TestSupport.eventually { app.queuePausedForRecovery && app.activeJobID == nil }
+        }
+        let starts = RecoveryValue([UUID]()), sent = RecoveryValue([UUID]()), uploads = RecoveryValue(0)
+        let token = app.$activeJobID.sink { if let id = $0 { starts.value.append(id) } }
+        defer { token.cancel() }
+        let response = success, gate = DispatchSemaphore(value: 0)
+        defer { gate.signal() }
+        RecoveryURLProtocol.handler = { request in
+            guard request.url?.path.hasSuffix(":generateContent") == true else {
+                uploads.value += 1
+                return (400, Data())
+            }
+            sent.value.append(try XCTUnwrap(starts.value.last))
+            if sent.value.count == 1 { XCTAssertEqual(gate.wait(timeout: .now() + 5), .success) }
+            return (200, response)
+        }
+        app.resendCloudJob(a.id, routeMode: .preserveOriginal)
+        try await TestSupport.eventually { sent.value.count == 1 }
+        let child = try XCTUnwrap(app.jobs.first { $0.id == a.id }?.continuationJobID)
+        XCTAssertFalse(app.canPrepareQueuedWork)
+        app.addFiles([cURL])
+        let c = try XCTUnwrap(app.jobs.first { $0.sourcePath == cURL.path }?.id)
+        gate.signal()
+        try await TestSupport.eventually { !app.manualDrainRequested && app.activeJobID == nil }
+        let expected = batch ? [child, b.id] : [child]
+        func labels(_ ids: [UUID]) -> [String] {
+            ids.map { $0 == child ? "A-child" : $0 == b.id ? "B" : $0 == c ? "C" : "unexpected" }
+        }
+        print("R01 batch=\(batch) paused=\(paused) starts=\(labels(starts.value)) files=\(uploads.value) generate=\(labels(sent.value))")
+        XCTAssertEqual(labels(starts.value), labels(expected))
+        XCTAssertEqual(labels(sent.value), labels(expected))
+        XCTAssertEqual(uploads.value, 0)
+        XCTAssertNil(sleep.countdownUntil)
+        for id in expected { XCTAssertEqual(app.jobs.first { $0.id == id }?.stage, .completed) }
+        let waiting = batch ? [c] : [b.id, c]
+        XCTAssertEqual(app.jobs.filter { $0.stage == .queued }.map(\.id), waiting)
+        XCTAssertTrue(app.canPrepareAndStartQueuedWork)
+        await app.stopAllForTermination()
+        try await app.saveLatestJobsForTermination()
+        let reopened = await model(f, session: session)
+        XCTAssertEqual(reopened.jobs.filter { $0.stage == .queued }.map(\.id), waiting)
+        XCTAssertFalse(reopened.manualDrainRequested)
+        XCTAssertNil(reopened.activeJobID)
+        await reopened.stopAllForTermination()
+        try await reopened.flushJobPersistence()
+    }
+
     func testRealPipelinePausesThenManualResendOnceAndSleepsAfterDurableQueueCompletion() async throws {
         let fixture = try await fixture(), session = session()
         defer { session.invalidateAndCancel(); RecoveryURLProtocol.handler = nil }
@@ -294,7 +573,8 @@ final class AppServiceRecoveryTests: XCTestCase {
         XCTAssertEqual(model.cloudResendStatus(parent.id), "正在重送")
         model.resendCloudJob(parent.id)
         XCTAssertEqual(model.jobs.count, 2)
-        model.cancelCurrentJob()
+        for _ in 0..<3 { model.cancelCurrentJob() }
+        XCTAssertEqual(model.activeJob?.logLines.filter { $0.contains("正在取消工作") }.count, 1)
         try await TestSupport.eventually { model.activeJobID == nil }
         XCTAssertEqual(model.jobs.first { $0.id == childID }?.stage, .cancelled)
         await model.stopAllForTermination()

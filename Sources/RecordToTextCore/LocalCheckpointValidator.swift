@@ -214,11 +214,17 @@ public enum LocalCheckpointValidator {
         in recoveryDirectory: URL,
         fileManager: FileManager = .default
     ) -> Bool {
+        !recoveredLeaves(in: recoveryDirectory, fileManager: fileManager, firstOnly: true).isEmpty
+    }
+
+    static func recoveredLeaves(in recoveryDirectory: URL, fileManager: FileManager,
+                                firstOnly: Bool = false) -> [LocalCheckpointNode] {
+        var leaves: [LocalCheckpointNode] = []
         let layout = LocalCheckpointLayout(recoveryDirectory: recoveryDirectory)
         guard fileManager.fileExists(atPath: layout.identityURL.path),
               fileManager.fileExists(atPath: layout.manifestURL.path)
         else {
-            return false
+            return []
         }
         do {
             let loadedIdentity = try loadIdentity(
@@ -252,17 +258,15 @@ public enum LocalCheckpointValidator {
                     manifest: manifest,
                     silence: silence
                 )
-                let leaves = effectiveLeaves(in: rootState)
-                if leaves.contains(where: {
-                    $0.state == .completed || $0.state == .verifiedSilence || $0.state == .gap
-                }) {
-                    return true
-                }
+                let committed = orderedCompletedLeaves(in: rootState)
+                if firstOnly && !committed.isEmpty { return committed }
+                leaves.append(contentsOf: committed)
             }
-            return false
         } catch {
-            return false
+            // Do not infer anything from a corrupt root. Earlier validated roots
+            // are still available for manual retrieval.
         }
+        return leaves
     }
 
     // MARK: Manifest validation

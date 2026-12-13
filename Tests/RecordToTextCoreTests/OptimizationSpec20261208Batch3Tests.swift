@@ -547,6 +547,20 @@ final class OptimizationSpec20261208Batch3Tests: XCTestCase {
         await model.stopAllForTermination()
         await model.waitForCredentialLoading()
 
+        var linkedParent = parent
+        linkedParent.continuationJobID = child.id
+        try JobPersistenceStore(ledgerURL: paths.jobLedger, recentURL: paths.recentJobs)
+            .write(.init(revision: 50, jobs: [linkedParent, child], recentJobs: [], recentHistoryLimit: 10))
+        for _ in 0..<2 {
+            let queued = AppViewModel(paths: paths, credentialStore: Batch3CredentialStore())
+            await queued.waitForCredentialLoading()
+            XCTAssertFalse(queued.queuePausedForRecovery)
+            XCTAssertNil(queued.activeJobID)
+            XCTAssertEqual(queued.jobs.first { $0.id == child.id }?.stage, .queued)
+            XCTAssertEqual(queued.jobs.first { $0.id == child.id }?.resumeFromRecoveryDirectory, child.resumeFromRecoveryDirectory)
+            try await queued.flushJobPersistence()
+        }
+
         // Simulate app restart while 2nd-gen child was in `.transcribing`.
         var interruptedChild = child
         interruptedChild.stage = .transcribing

@@ -49,7 +49,7 @@ public enum LocalChunkCheckpoint {
         }
         return entries.contains { url in
             url.lastPathComponent.hasSuffix(fileSuffix)
-                && isStructurallyUsable(url, fileManager: fileManager)
+                && readPayload(url, fileManager: fileManager) != nil
         }
     }
 
@@ -79,10 +79,35 @@ public enum LocalChunkCheckpoint {
         let completedChunks: [CompletedChunk]
     }
 
-    private static func isStructurallyUsable(
+    /// Read-only salvage. Neither a model identity nor permission to resume is inferred.
+    /// An empty list represents progress (e.g. verified silence) without readable speech.
+    static func recoveredParts(in directory: URL, fileManager: FileManager) -> [String]? {
+        var parts: [String] = []
+        if let files = try? fileManager.contentsOfDirectory(at: self.directory(in: directory),
+                                                            includingPropertiesForKeys: nil) {
+            for file in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
+                where file.lastPathComponent.hasSuffix(fileSuffix) {
+                if let payload = readPayload(file, fileManager: fileManager) {
+                    parts.append(contentsOf: payload.completedChunks.map(\.text))
+                }
+            }
+        }
+        let leaves = LocalCheckpointValidator.recoveredLeaves(in: directory, fileManager: fileManager)
+        guard !parts.isEmpty || !leaves.isEmpty else { return nil }
+        for leaf in leaves where leaf.state == .completed {
+            if let text = leaf.result?.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let start = LocalAudioCoordinates.formatTimestamp(samples: leaf.startSample)
+                let end = LocalAudioCoordinates.formatTimestamp(samples: leaf.endSample)
+                parts.append("[\(start) - \(end)]\n" + text)
+            }
+        }
+        return parts
+    }
+
+    private static func readPayload(
         _ url: URL,
         fileManager: FileManager
-    ) -> Bool {
+    ) -> Payload? {
         var isDirectory: ObjCBool = false
         guard fileManager.fileExists(atPath: url.path, isDirectory: &isDirectory),
               !isDirectory.boolValue,
@@ -95,13 +120,14 @@ public enum LocalChunkCheckpoint {
               payload.fingerprint.count == 64,
               payload.fingerprint.allSatisfy({ $0.isHexDigit })
         else {
-            return false
+            return nil
         }
 
-        return payload.completedChunks.enumerated().allSatisfy { offset, chunk in
+        let valid = payload.completedChunks.enumerated().allSatisfy { offset, chunk in
             chunk.index == offset && !chunk.text.trimmingCharacters(
                 in: .whitespacesAndNewlines
             ).isEmpty
         }
+        return valid ? payload : nil
     }
 }

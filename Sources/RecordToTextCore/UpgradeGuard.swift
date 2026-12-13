@@ -57,9 +57,16 @@ public enum UpgradeGuard {
             }
             if let failure { throw failure }
         }
+        var removedCredential = false
         func stripped(_ value: Any) -> Any {
             if let dictionary = value as? [String: Any] {
-                return dictionary.filter { !["googleAIStudioAPIKey","openAIKey","openAIAPIKey","access_token"].contains($0.key) }.mapValues(stripped)
+                return dictionary.filter { key, _ in
+                    if ["googleAIStudioAPIKey","openAIKey","openAIAPIKey","access_token"].contains(key) {
+                        removedCredential = true
+                        return false
+                    }
+                    return true
+                }.mapValues(stripped)
             }
             if let list = value as? [Any] { return list.map(stripped) }
             return value
@@ -77,8 +84,18 @@ public enum UpgradeGuard {
             let data = try Data(contentsOf: url)
             if url.pathExtension == "json" {
                 guard let json = try? JSONSerialization.jsonObject(with: data) else { incomplete = true; continue }
-                let safe = try JSONSerialization.data(withJSONObject: stripped(json), options: [.sortedKeys])
-                try AtomicFileWriter.writeNew(safe, to: destination)
+                removedCredential = false
+                let sanitized = stripped(json)
+                // A manifest binds the original bytes of the identity and silence
+                // plan. Re-encoding an already clean checkpoint breaks rollback.
+                let checkpoint = relative.first == paths.tempRecovery.lastPathComponent
+                    && relative.dropFirst(2).first.map(RecoveryScanner.isCheckpointEntry) == true
+                if checkpoint && !removedCredential {
+                    try AtomicFileWriter.writeNew(data, to: destination)
+                } else {
+                    let safe = try JSONSerialization.data(withJSONObject: sanitized, options: [.sortedKeys])
+                    try AtomicFileWriter.writeNew(safe, to: destination)
+                }
             } else { try AtomicFileWriter.writeNew(data, to: destination) }
             checksums[relative.joined(separator: "/")] = try FileIntegrity.sha256(of: destination)
         }

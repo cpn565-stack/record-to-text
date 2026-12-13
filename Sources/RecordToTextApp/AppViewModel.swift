@@ -73,6 +73,8 @@ final class AppViewModel: ObservableObject {
     private var credentialLoadingTask: Task<Void, Never>?
     private var credentialMutationTask: Task<Bool, Never>?
     private var activeCredentialMutationCount = 0
+    // Invalidate work still preparing a start, before it has entered runScope.
+    private var googleKeyGeneration = UUID()
     @Published private(set) var isGoogleAIStudioCredentialSaving = false { didSet { refreshQueueSleep() } }
     @Published private(set) var googleAIStudioCredentialStorageState:
         GoogleAIStudioCredentialStorageState = .absent
@@ -285,9 +287,12 @@ final class AppViewModel: ObservableObject {
     private var queuePausedForPromptConsent = false { didSet { refreshQueueSleep() } }
     private var resumeQueueAfterPromptConsent = false
     private var queuePausedForEnvironment = false { didSet { refreshQueueSleep() } }
-    private var continuationInFlight = Set<UUID>()
-    /// Authorization lasts only for this process. A queued continuation after
-    /// restart needs another explicit click, even if its journal was durable.
+    @Published private var continuationInFlight = Set<UUID>()
+    // A start authorizes exact queued versions, never future additions. Paused
+    // batches are only recoverable in this process through their own parent.
+    private var runScope = [UUID: TranscriptionJob]()
+    private var pausedRemainders = [UUID: [UUID: TranscriptionJob]]()
+    private var queuedAlongsideContinuation = Set<UUID>()
     private var authorizedContinuations = Set<UUID>()
     private var terminatingForNetwork = Set<UUID>()
     private(set) var isTerminating = false
@@ -490,6 +495,13 @@ final class AppViewModel: ObservableObject {
             let continuationNotStarted = job.cloudContinuationID.map { id in
                 loadedLedger.jobs.contains { $0.id == id && $0.stage == .queued }
             } == true
+            if job.snapshot.backendType == .localQwen {
+                if job.continuationPending == true {
+                    loadedLedger.jobs[index].continuationPending = false
+                    didInterruptJobs = true
+                }
+                continue
+            }
             if continuationNotStarted { loadedLedger.jobs[index].continuationPending = true }
             if job.serviceRecovery?.state == .unknown || continuationNotStarted {
                 loadedLedger.jobs[index].serviceRecovery?.state = .paused
@@ -836,8 +848,19 @@ final class AppViewModel: ObservableObject {
         jobs.reduce(0) { $0 + ($1.stage.isTerminal ? 0 : 1) }
     }
 
+    /// A split, resend or checkpoint resume must not replace an existing start.
+    var canPrepareQueuedWork: Bool {
+        !isTerminating && !isUnsuccessfulCleanupRunning && !hasActiveJob && !manualDrainRequested &&
+            !confirmingAudio && !queuePausedForPromptConsent && reviewID == nil &&
+            continuationInFlight.isEmpty && splittingJobIDs.isEmpty
+    }
+
+    var canPrepareAndStartQueuedWork: Bool {
+        canPrepareQueuedWork && !queuePausedForRecovery
+    }
+
     var splittableQueuedJobs: [TranscriptionJob] {
-        jobs.filter { $0.canUpdateQueuedEngine(activeJobID: activeJobID) && $0.sourceSlice == nil }
+        jobs.filter { $0.followsQueuedEngine(activeJobID: activeJobID) && $0.sourceSlice == nil }
     }
 
     var hasSplittableQueuedJobs: Bool {
@@ -955,14 +978,14 @@ final class AppViewModel: ObservableObject {
     private func synchronizeQueuedEngineSettings() {
         defer { approvedRoutes.removeAll() }
         var changed = false
-        for index in jobs.indices where jobs[index].canUpdateQueuedEngine(activeJobID: activeJobID)
-            && jobs[index].keepQueuedEngine != true {
+        for index in jobs.indices where jobs[index].followsQueuedEngine(activeJobID: activeJobID) {
             let previous = jobs[index].snapshot
             let next = previous.withEngineSettings(settings)
             if previous.backendType.recipient != next.backendType.recipient || previous.outputContract != next.outputContract {
                 guard approvedRoutes.contains(jobs[index].id) else { continue }
             }
             if previous != next {
+                revokeQueuedStart(jobs[index].id)
                 jobs[index].snapshot = next
                 changed = true
             }
@@ -1026,6 +1049,13 @@ final class AppViewModel: ObservableObject {
     /// copy for UI display and transient request execution.
     @discardableResult
     func setGoogleAIStudioAPIKey(_ apiKey: String?) async -> Bool {
+        if isGoogleAIStudioCredentialLoading || isGoogleAIStudioCredentialSaving ||
+            Self.normalizedAPIKey(apiKey) != Self.normalizedAPIKey(settings.googleAIStudioAPIKey) {
+            googleKeyGeneration = UUID()
+            for job in jobs where job.stage == .queued && job.snapshot.backendType.google {
+                revokeQueuedStart(job.id)
+            }
+        }
         let previousMutation = credentialMutationTask
         let loadingTask = credentialLoadingTask
         activeCredentialMutationCount += 1
@@ -1452,7 +1482,7 @@ final class AppViewModel: ObservableObject {
         let protected = protectedRecoveryScope(for: jobs.filter {
             protectedIDs.contains($0.id)
         })
-        return report.items.filter { !Self.isRecoveryItemProtected($0, scope: protected) }.count
+        return report.items.filter { $0.retention == nil && !Self.isRecoveryItemProtected($0, scope: protected) }.count
     }
 
     var hasUnsuccessfulItemsToClean: Bool {
@@ -1483,25 +1513,33 @@ final class AppViewModel: ObservableObject {
             let directories = await Task.detached(priority: .utility) {
                 report.items.compactMap { CleanupDirectory($0, paths: scanPaths, temp: scanSystemTemp) }
             }.value
+            self.recoveryScanReport = report
             self.removalPlan = self.plan(directories)
             self.isPreparingUnsuccessfulCleanup = false
             self.isRecoveryScanRunning = false
             guard !self.isTerminating else { return }
-            self.recoveryScanReport = report
             if let onPrepared { onPrepared() }
             else { self.isUnsuccessfulCleanupConfirmationPresented = true }
         }
     }
 
-    private func plan(_ directories: [CleanupDirectory]) -> RemovalPlan {
+    private func plan(_ directories: [CleanupDirectory], requireUnreferenced: Bool = false) -> RemovalPlan {
         let protected = protectedJobIDsForUnsuccessfulCleanup()
-        let scope = protectedRecoveryScope(for: jobs.filter { protected.contains($0.id) })
+        let scope = protectedRecoveryScope(for: jobs.filter { requireUnreferenced || protected.contains($0.id) })
+        // Even a terminal child can refer to a different job's checkpoint. Its
+        // directory is never an orphan, including when replaying a legacy intent.
+        let references = Set(jobs.flatMap { job in
+            [job.checkpointOwnerID, job.continuationParentJobID, job.continuationJobID, job.networkContinuationJobID,
+             job.resumeFromRecoveryDirectory.flatMap { UUID(uuidString: URL(fileURLWithPath: $0).lastPathComponent) }]
+                .compactMap { $0 }
+        })
         let excluded = (jobs.flatMap { [$0.sourcePath, $0.outputPath, $0.rawOutputPath].compactMap { $0 } }
             + recentJobs.flatMap { [$0.sourcePath, $0.outputPath].compactMap { $0 } })
             .map { URL(fileURLWithPath: $0).standardizedFileURL.resolvingSymlinksInPath().path }
         let allowed = directories.filter { entry in
             let path = URL(fileURLWithPath: entry.path).resolvingSymlinksInPath().path
-            return !scope.jobIDs.contains(entry.jobID) && !scope.standardizedPaths.contains(path)
+            return !references.contains(entry.jobID) && !scope.jobIDs.contains(entry.jobID)
+                && !scope.standardizedPaths.contains(path)
                 && !excluded.contains(where: { $0.hasPrefix(path + "/") })
         }
         return RemovalPlan(jobs: jobs, recent: recentJobs, targets: unsuccessfulCleanupTargets, directories: allowed)
@@ -1513,7 +1551,9 @@ final class AppViewModel: ObservableObject {
         while count != ids.count {
             count = ids.count
             for job in jobs {
-                let family = [job.id, job.continuationParentJobID, job.cloudContinuationID, job.checkpointOwnerID,
+                let family = [job.id, job.continuationParentJobID, job.continuationJobID,
+                              job.networkContinuationJobID, job.checkpointOwnerID,
+                              job.resumeFromRecoveryDirectory.flatMap { UUID(uuidString: URL(fileURLWithPath: $0).lastPathComponent) },
                               job.failure?.recoveryDirectory.flatMap { UUID(uuidString: URL(fileURLWithPath: $0).lastPathComponent) }]
                     .compactMap { $0 }
                 if !ids.isDisjoint(with: family) { ids.formUnion(family) }
@@ -1548,10 +1588,12 @@ final class AppViewModel: ObservableObject {
 
     func reconcileCleanup() async {
         guard let pending = pendingCleanup else { return }
-        _ = await commitRemoval(frozen: plan(pending.remaining), ids: [], directories: pending.remaining)
+        _ = await commitRemoval(frozen: plan(pending.remaining), ids: [], directories: pending.remaining,
+                                requireUnreferenced: true)
     }
 
-    private func commitRemoval(frozen: RemovalPlan, ids: Set<UUID>, directories: [CleanupDirectory])
+    private func commitRemoval(frozen: RemovalPlan, ids: Set<UUID>, directories: [CleanupDirectory],
+                               requireUnreferenced: Bool = false)
         async -> (removedRecords: Int, deletedDirectories: Int) {
         guard reviewID == nil, !isUnsuccessfulCleanupRunning, !isTerminating, continuationInFlight.isEmpty,
               activeJobID == nil, splittingJobIDs.isEmpty else {
@@ -1561,11 +1603,13 @@ final class AppViewModel: ObservableObject {
         isUnsuccessfulCleanupRunning = true
         defer { isUnsuccessfulCleanupRunning = false; runRecoveryScan(presentIfNonEmpty: false) }
         let paths = paths, temp = systemTempRoot
-        let (items, current) = await Task.detached(priority: .utility) {
+        let (report, current) = await Task.detached(priority: .utility) {
             let report = RecoveryScanner.scan(paths: paths, fileManager: FileManager(), systemTempRoot: temp)
-            return (report.items, report.items.compactMap { CleanupDirectory($0, paths: paths, temp: temp) })
+            return (report, report.items.compactMap { CleanupDirectory($0, paths: paths, temp: temp) })
         }.value
-        let latest = plan(current)
+        recoveryScanReport = report
+        let items = report.items
+        let latest = plan(current, requireUnreferenced: requireUnreferenced)
         let allowed = latest.targets.liveIDs.union(latest.targets.recentIDs)
         var changed = Set(directories.filter { !latest.directories.contains($0) }.map(\.jobID))
         for item in items where !directories.contains(where: { $0.path == item.directoryPath }) {
@@ -1607,11 +1651,15 @@ final class AppViewModel: ObservableObject {
         for target in targets {
             if isTerminating || Task.isCancelled { break }
             guard let item = items.first(where: { $0.directoryPath == target.path }),
-                  plan([target]).directories.contains(target) else { continue }
+                  plan([target], requireUnreferenced: requireUnreferenced).directories.contains(target) else {
+                pendingCleanup?.remaining.removeAll { $0 == target }
+                continue
+            }
             let outcome = await Task.detached(priority: .utility) { () -> Int in
                 guard CleanupDirectory(item, paths: paths, temp: temp) == target else { return 0 }
                 do {
-                    try RecoveryScanner.deleteItem(item, paths: paths, fileManager: FileManager(), systemTempRoot: temp)
+                    try RecoveryScanner.deleteItem(item, paths: paths, fileManager: FileManager(),
+                                                   systemTempRoot: temp, approved: target)
                     return 1
                 } catch { return -1 }
             }.value
@@ -1662,6 +1710,10 @@ final class AppViewModel: ObservableObject {
         )
 
         var protected = continuationInFlight
+        if let report = recoveryScanReport {
+            let retained = Set(report.items.compactMap { $0.retention == nil ? nil : $0.jobID })
+            if !retained.isEmpty { protected.formUnion(linkedIDs(retained)) }
+        }
         for job in jobs {
             if job.stage == .completed {
                 protected.insert(job.id)
@@ -1703,6 +1755,7 @@ final class AppViewModel: ObservableObject {
 
         for job in retainedJobs {
             ids.insert(job.id)
+            if let owner = job.checkpointOwnerID { ids.insert(owner) }
             insertPath(paths.tempRecovery.appendingPathComponent(job.id.uuidString, isDirectory: true).path)
             insertPath(tempBase.appendingPathComponent(job.id.uuidString, isDirectory: true).path)
             if let resumeDir = job.resumeFromRecoveryDirectory, !resumeDir.isEmpty {
@@ -1922,23 +1975,21 @@ final class AppViewModel: ObservableObject {
     }
 
     func splitQueuedAudioFileInHalf(_ id: UUID, autoStart: Bool = true) {
-        guard !isUnsuccessfulCleanupRunning else { return }
-        guard !splittingJobIDs.contains(id),
-              let job = jobs.first(where: { $0.id == id }),
-              job.stage == .queued,
-              job.sourceSlice == nil
+        guard autoStart ? canPrepareAndStartQueuedWork : canPrepareQueuedWork,
+              splittableQueuedJobs.contains(where: { $0.id == id }),
+              splittingJobIDs.insert(id).inserted
         else {
             return
         }
 
+        let requestedKeyGeneration = googleKeyGeneration
         Task { @MainActor [weak self] in
-            await self?.prepareAndSplitQueuedJob(id, autoStart: autoStart)
+            await self?.prepareAndSplitQueuedJob(id, autoStart: autoStart, keyGeneration: requestedKeyGeneration)
         }
     }
 
-    private func prepareAndSplitQueuedJob(_ id: UUID, autoStart: Bool) async {
-        guard !splittingJobIDs.contains(id) else { return }
-        splittingJobIDs.insert(id)
+    private func prepareAndSplitQueuedJob(_ id: UUID, autoStart: Bool, keyGeneration: UUID) async {
+        let generation = terminationGeneration
         defer { splittingJobIDs.remove(id) }
 
         do {
@@ -1973,8 +2024,9 @@ final class AppViewModel: ObservableObject {
             let slices = TranscriptionSourceSlice
                 .splitInHalf(durationSeconds: metadata.duration)
             guard let index = jobs.firstIndex(where: { $0.id == id }),
-                  jobs[index].stage == .queued,
-                  jobs[index].sourceSlice == nil
+                  !isTerminating, generation == terminationGeneration,
+                  splittableQueuedJobs.contains(where: { $0.id == id }),
+                  !autoStart || jobs[index] == job
             else {
                 return
             }
@@ -1993,15 +2045,19 @@ final class AppViewModel: ObservableObject {
             }
             queueSleep.replaceWork(id, with: splitJobs.map(\.id))
             jobs.replaceSubrange(index...index, with: splitJobs)
-            splittingJobIDs.remove(id)
             persistJobs()
-            if autoStart {
-                // Toolbar/action-bar variant starts the first slice immediately
-                // and keeps the second ordered behind it in the queue.
-                startQueuedJobs()
-            } else {
-                scheduleQueueIfNeeded()
+            guard autoStart else { return }
+            // A successful probe alone does not authorize unsaved or replaced slices.
+            do {
+                try await flushJobPersistence()
+            } catch {
+                alert = UserFacingAlert(title: "切片尚未儲存", message: "已停止啟動，請先重試儲存。")
+                return
             }
+            guard generation == terminationGeneration, !isTerminating, !queuePausedForRecovery,
+                  splitJobs.allSatisfy({ jobs.contains($0) }),
+                  !job.snapshot.backendType.google || canStartGoogle(with: keyGeneration) else { return }
+            beginRun(splitJobs)
         } catch {
             alert = UserFacingAlert(
                 title: "無法切分音檔",
@@ -2159,6 +2215,8 @@ final class AppViewModel: ObservableObject {
     private var previewKey: UUID?
 
     func cancelAudioBatch() {
+        runScope.removeAll()
+        authorizedContinuations.removeAll()
         previewID = nil
         previewKey = nil
         previewTask?.cancel()
@@ -2176,8 +2234,7 @@ final class AppViewModel: ObservableObject {
             return
         }
         let selected = jobs.filter {
-            $0.stage == .queued && $0.snapshot.backendType == .openAI && !splittingJobIDs.contains($0.id) &&
-                (!queuePausedForRecovery || authorizedContinuations.contains($0.id))
+            isRunnable($0) && $0.snapshot.backendType == .openAI
         }
         guard selected.first?.id == first else { return }
         let token = UUID(), paths = paths, options = settings.openAI
@@ -2211,20 +2268,29 @@ final class AppViewModel: ObservableObject {
     }
 
     func confirmAudioBatch() {
-        guard confirmingAudio, !batchPreview.isEmpty, !isTerminating, reviewID == nil,
+        guard confirmingAudio, !batchPreview.isEmpty else { return }
+        let rows = batchPreview.filter { row in
+            jobs.contains { isRunnable($0) && row.scope.matches($0) }
+        }
+        guard !rows.isEmpty, !isTerminating, reviewID == nil,
               !isUnsuccessfulCleanupRunning, !keyBusy, let key = openAIKey, previewKey == keyGeneration,
-              previewOptions == settings.openAI, nextRunnableJobID == batchPreview.first?.id,
-              batchPreview.allSatisfy({ row in jobs.contains { $0.stage == .queued && row.scope.matches($0) } })
+              previewOptions == settings.openAI, nextRunnableJobID == rows.first?.id
         else {
             cancelAudioBatch()
             alert = UserFacingAlert(title: "工作或設定已變更", message: "請重新開始，核對本次傳送內容。")
             return
         }
-        let rows = batchPreview
+        let approved = runScope.filter { id, job in
+            job.snapshot.backendType != .openAI || rows.contains { $0.id == id }
+        }
+        let continuations = authorizedContinuations
         cancelAudioBatch()
+        runScope = approved
+        authorizedContinuations = continuations
         let client = OpenAIClient(key: key, transport: openAITransport, allowance: .init(settings.openAI.budgetUSD))
         for row in rows { grants[row.id] = OpenAIExecution(scope: row.scope, client: client, pending: row.pending) }
-        startQueuedJobs()
+        manualDrainRequested = true
+        scheduleQueueIfNeeded()
     }
 
     var openAITransport: any OpenAITransport = OfficialTransport()
@@ -2291,7 +2357,7 @@ final class AppViewModel: ObservableObject {
     private func applyRoute(_ next: AppSettings) -> Bool {
         if settings.backendType != next.backendType || settings.openAI != next.openAI { grants.removeAll() }
         guard settings.backendType != next.backendType || settings.openAI.mode != next.openAI.mode else { return true }
-        let eligible = jobs.filter { $0.canUpdateQueuedEngine(activeJobID: activeJobID) && $0.keepQueuedEngine != true }
+        let eligible = jobs.filter { $0.followsQueuedEngine(activeJobID: activeJobID) }
         let affected = eligible.filter {
             $0.snapshot.backendType.recipient != next.backendType.recipient ||
             ($0.snapshot.backendType == .openAI && $0.snapshot.openAI.mode != next.openAI.mode)
@@ -2329,6 +2395,7 @@ final class AppViewModel: ObservableObject {
 
     func applyCurrentEngine(_ id: UUID) {
         guard let index = jobs.firstIndex(where: { $0.id == id && $0.canUpdateQueuedEngine(activeJobID: activeJobID) }) else { return }
+        revokeQueuedStart(id)
         jobs[index].keepQueuedEngine = nil
         jobs[index].snapshot = jobs[index].snapshot.withEngineSettings(settings)
         persistJobs()
@@ -2357,19 +2424,49 @@ final class AppViewModel: ObservableObject {
         }
     }
 
+    var canRequestStart: Bool {
+        workspacePresentation.canStart && !isTerminating && !isUnsuccessfulCleanupRunning &&
+            !confirmingAudio && !queuePausedForPromptConsent && reader == nil && reviewID == nil &&
+            !jobPersistenceLoadBlocked && jobPersistenceError == nil && queueTask == nil && !manualDrainRequested
+    }
+
+    var canRequestCancel: Bool {
+        !isTerminating && (isWaitingForStartup || (hasActiveJob && !isCancellingCurrentJob))
+    }
+
     func startQueuedJobs() {
-        guard !confirmingAudio, reviewID == nil, !jobPersistenceLoadBlocked else { return }
-        guard !isUnsuccessfulCleanupRunning else { return }
-        guard continuationInFlight.isEmpty else {
-            return
-        }
-        if jobs.contains(where: \.isCloudRecoveryPaused), nextRunnableJobID == nil {
+        guard canRequestStart else { return }
+        if queuePausedForRecovery {
             focusPausedRequest = UUID()
             alert = UserFacingAlert(
                 title: "請先處理暫停中的雲端工作",
                 message: "目前有雲端工作因連線或服務限流暫停中。請先對該工作點「重送未完成片段」或「取消」，佇列中的其他待轉工作即可開始執行。"
             )
             return
+        }
+        let candidates = jobs.filter { $0.stage == .queued && eligibleForStart($0) }
+        guard !candidates.isEmpty else {
+            alert = UserFacingAlert(title: "請確認續跑資料", message: "檢查點或工作關係無法核對，請先確認原工作。")
+            return
+        }
+        if candidates.contains(where: { $0.snapshot.backendType.google }),
+           !canStartGoogle(with: googleKeyGeneration) { return }
+        beginRun(candidates)
+    }
+
+    private func canStartGoogle(with generation: UUID) -> Bool {
+        guard !isGoogleAIStudioCredentialSaving, generation == googleKeyGeneration else {
+            alert = UserFacingAlert(title: "請重新確認金鑰", message: "金鑰已變更或正在儲存，請確認後重新開始或重送。")
+            return false
+        }
+        return true
+    }
+
+    private func beginRun(_ selected: [TranscriptionJob]) {
+        runScope.removeAll()
+        for job in selected { runScope[job.id] = job }
+        if selected.contains(where: { $0.continuationParentJobID != nil }) {
+            queuedAlongsideContinuation.formUnion(jobs.filter { $0.stage == .queued }.map(\.id))
         }
         queuePausedForEnvironment = false
         manualDrainRequested = true
@@ -2381,7 +2478,8 @@ final class AppViewModel: ObservableObject {
     }
 
     func cancelPendingStart() {
-        manualDrainRequested = false
+        guard activeJobID == nil else { return }
+        cancelAudioBatch()
     }
 
     func canRetryNetworkImmediately(_ jobID: UUID) -> Bool {
@@ -2397,14 +2495,22 @@ final class AppViewModel: ObservableObject {
     }
 
     func cancelCurrentJob() {
-        if let activeJobID { queueSleep.cancelWork(activeJobID) }
-        guard let activeJobID else {
-            return
-        }
-        cancellationRequested.insert(activeJobID)
+        guard canRequestCancel else { return }
+        guard let activeJobID else { cancelPendingStart(); return }
+        guard cancellationRequested.insert(activeJobID).inserted else { return }
+        queueSleep.cancelWork(activeJobID)
         appendLog("正在取消工作…", to: activeJobID)
         activeExecutionTask?.cancel()
         activeEngine?.cancelCurrentJob()
+    }
+
+    private func revokeQueuedStart(_ id: UUID) {
+        runScope[id] = nil
+        for parent in pausedRemainders.keys { pausedRemainders[parent]?[id] = nil }
+        authorizedContinuations.remove(id)
+        grants[id] = nil
+        allowMissingPrompt.remove(id)
+        if runScope.isEmpty && activeJobID == nil { manualDrainRequested = false }
     }
 
     func removeQueuedJob(_ id: UUID) {
@@ -2412,9 +2518,10 @@ final class AppViewModel: ObservableObject {
         guard let job = jobs.first(where: { $0.id == id }), job.stage == .queued else {
             return
         }
+        revokeQueuedStart(id)
         if let parent = jobs.firstIndex(where: { $0.cloudContinuationID == id }) {
             manualDrainRequested = false
-            authorizedContinuations.remove(id)
+            pausedRemainders[jobs[parent].id] = nil
             jobs[parent].continuationJobID = nil
             jobs[parent].networkContinuationJobID = nil
             jobs[parent].continuationPending = false
@@ -2484,6 +2591,7 @@ final class AppViewModel: ObservableObject {
             allowMissingPrompt.insert(retry.id)
         }
         persistJobs()
+        if permittingMissingPrompt { runScope[retry.id] = retry }
         scheduleQueueIfNeeded()
     }
 
@@ -2538,19 +2646,29 @@ final class AppViewModel: ObservableObject {
         return nil
     }
 
+    // A stale forward link must never turn an unrelated recording into a resend.
+    private func matchesContinuation(_ child: TranscriptionJob, of parent: TranscriptionJob) -> Bool {
+        parent.id != child.id && child.continuationParentJobID == parent.id &&
+            parent.cloudContinuationID == child.id && parent.stage.isTerminal &&
+            parent.sourcePath == child.sourcePath && parent.sourceSlice == child.sourceSlice &&
+            (parent.snapshot.backendType == .localQwen) == (child.snapshot.backendType == .localQwen)
+    }
+
     func resendCloudJob(
         _ requestedID: UUID,
         routeMode: CloudResendRouteMode = .automatic,
         permittingMissingPrompt: Bool = false
     ) {
-        guard !isUnsuccessfulCleanupRunning else { return }
-        guard !isTerminating, cloudResendStatus(requestedID) == nil else { return }
+        guard canPrepareQueuedWork, cloudResendStatus(requestedID) == nil else { return }
         let requestedJob = jobs.first(where: { $0.id == requestedID })
         var id = requestedID
         var visited = Set<UUID>()
         while let parent = jobs.first(where: { $0.id == id }), let childID = parent.cloudContinuationID,
               let child = jobs.first(where: { $0.id == childID }) {
-            guard visited.insert(id).inserted else { return }
+            guard visited.insert(id).inserted, matchesContinuation(child, of: parent) else {
+                alert = UserFacingAlert(title: "已停止重送", message: "工作關係、錄音或切片無法核對，請先確認原工作。")
+                return
+            }
             if child.stage == .queued && parent.continuationPending == true { break }
             if !child.stage.isTerminal || (child.stage == .completed && !child.hasPendingGapRecovery) { return }
             id = childID
@@ -2558,6 +2676,8 @@ final class AppViewModel: ObservableObject {
         guard !continuationInFlight.contains(id), let index = jobs.firstIndex(where: { $0.id == id }),
               jobs[index].snapshot.backendType != .localQwen, jobs[index].stage.isTerminal else { return }
         let original = jobs[index]
+        let requestedKeyGeneration = googleKeyGeneration
+        guard !original.snapshot.backendType.google || canStartGoogle(with: requestedKeyGeneration) else { return }
         let preferredCloudSettings: AppSettings?
         let preservedSnapshot: JobSnapshot?
         switch routeMode {
@@ -2596,7 +2716,8 @@ final class AppViewModel: ObservableObject {
                 guard let self else { return }
                 self.continuationInFlight.remove(original.id)
                 guard !self.isTerminating, generation == self.terminationGeneration,
-                      !self.isUnsuccessfulCleanupRunning else { return }
+                      !self.isUnsuccessfulCleanupRunning,
+                      !original.snapshot.backendType.google || self.canStartGoogle(with: requestedKeyGeneration) else { return }
                 self.enqueueContinuation(result, from: original, permittingMissingPrompt: permittingMissingPrompt)
             }
         } else {
@@ -2615,7 +2736,9 @@ final class AppViewModel: ObservableObject {
                let queuedIndex = jobs.firstIndex(where: { $0.id == existing && $0.stage == .queued })
             {
                 var updatedQueued = jobs[queuedIndex]
+                guard matchesContinuation(updatedQueued, of: original) else { return }
                 updatedQueued.snapshot = recomputed.snapshot
+                updatedQueued.checkpointOwnerID = recomputed.checkpointOwnerID
                 updatedQueued.serviceRecovery = recomputed.serviceRecovery
                 updatedQueued.resumeFromRecoveryDirectory = recomputed.resumeFromRecoveryDirectory
                 updatedQueued.logLines = recomputed.logLines
@@ -2641,14 +2764,16 @@ final class AppViewModel: ObservableObject {
         }
         persistJobs()
         let requestedTerminationGeneration = terminationGeneration
+        let requestedKeyGeneration = googleKeyGeneration
         Task { [weak self] in
             guard let self else { return }
             do {
                 try await self.flushJobPersistence()
                 guard !self.isTerminating,
                       self.terminationGeneration == requestedTerminationGeneration,
-                      self.jobs.contains(where: { $0.id == continuation.id && $0.stage == .queued }),
-                      self.jobs.contains(where: { $0.id == id && $0.cloudContinuationID == continuation.id })
+                      self.jobs.contains(continuation),
+                      self.jobs.contains(where: { $0.id == id && self.matchesContinuation(continuation, of: $0) }),
+                      !continuation.snapshot.backendType.google || self.canStartGoogle(with: requestedKeyGeneration)
                 else { self.continuationInFlight.remove(id); return }
                 if let parent = self.jobs.firstIndex(where: { $0.id == id }) {
                     self.jobs[parent].continuationPending = false
@@ -2659,8 +2784,7 @@ final class AppViewModel: ObservableObject {
                 self.authorizedContinuations.insert(continuation.id)
                 self.persistJobs()
                 guard self.jobs.contains(where: { $0.id == continuation.id && $0.stage == .queued }) else { return }
-                self.manualDrainRequested = true
-                self.scheduleQueueIfNeeded()
+                self.beginRun([continuation])
             } catch {
                 self.continuationInFlight.remove(id)
                 self.manualDrainRequested = false
@@ -2675,6 +2799,8 @@ final class AppViewModel: ObservableObject {
         guard !continuationInFlight.contains(id), let index = jobs.firstIndex(where: { $0.id == id }),
               jobs[index].isCloudRecoveryPaused else { return }
         manualDrainRequested = false
+        pausedRemainders[id] = nil
+        runScope.removeAll()
         let continuationID = jobs[index].cloudContinuationID
         jobs[index].stage = .cancelled
         jobs[index].networkRecovery = nil
@@ -2731,17 +2857,14 @@ final class AppViewModel: ObservableObject {
     }
 
     func resumeLocalQwenJobFromCheckpoint(_ requestedID: UUID) {
-        guard !isUnsuccessfulCleanupRunning else { return }
-        guard localResumeStatus(requestedID) == nil else {
-            return
-        }
+        guard canPrepareAndStartQueuedWork, localResumeStatus(requestedID) == nil else { return }
         var id = requestedID
         var visited = Set<UUID>()
         while let parent = jobs.first(where: { $0.id == id }),
               let childID = parent.continuationJobID,
               let child = jobs.first(where: { $0.id == childID })
         {
-            guard visited.insert(id).inserted else { return }
+            guard visited.insert(id).inserted, matchesContinuation(child, of: parent) else { return }
             if !child.stage.isTerminal
                 || (child.stage == .completed && child.resolvedOutputCompleteness == .complete)
             {
@@ -2786,9 +2909,22 @@ final class AppViewModel: ObservableObject {
         jobs[index].continuationJobID = resumed.id
         jobs[index].continuationCompleted = false
         jobs.insert(resumed, at: min(index + 1, jobs.count))
+        continuationInFlight.insert(id)
         persistJobs()
-        manualDrainRequested = true
-        scheduleQueueIfNeeded()
+        let generation = terminationGeneration
+        Task {
+            do {
+                try await flushJobPersistence()
+                continuationInFlight.remove(id)
+                guard !isTerminating, generation == terminationGeneration,
+                      jobs.contains(resumed), jobs.contains(where: { $0.id == id && $0.continuationJobID == resumed.id })
+                else { return }
+                beginRun([resumed])
+            } catch {
+                continuationInFlight.remove(id)
+                jobPersistenceError = error.localizedDescription
+            }
+        }
     }
 
     func retryWithoutGlossaryPrompt() {
@@ -2844,13 +2980,20 @@ final class AppViewModel: ObservableObject {
         ])
     }
 
-    func freezeRecovery(_ job: TranscriptionJob) {
+    func freezeRecovery(_ job: TranscriptionJob) -> Bool {
         discardDirectoryPreview()
-        guard let path = job.failure?.recoveryDirectory else { return }
+        guard let path = job.failure?.recoveryDirectory else { return false }
         let report = RecoveryScanner.scan(paths: paths, fileManager: fileManager, systemTempRoot: systemTempRoot)
-        let targets = report.items.filter { $0.directoryPath == path }
+        let targets = report.items.filter {
+            URL(fileURLWithPath: $0.directoryPath).standardizedFileURL.path == URL(fileURLWithPath: path).standardizedFileURL.path
+        }
             .compactMap { CleanupDirectory($0, paths: paths, temp: systemTempRoot) }
+        guard !targets.isEmpty else {
+            alert = UserFacingAlert(title: "已保留復原資料", message: "有本機分段或無法核對目錄，請在復原掃描查看。")
+            return false
+        }
         directoryPreview = (.job(job.id, path), targets)
+        return true
     }
 
     func deleteRecovery(for job: TranscriptionJob) {
@@ -2930,6 +3073,8 @@ final class AppViewModel: ObservableObject {
         setSleepAfterCompletion(false)
         cancelIdleEngineRelease()
         isTerminating = true
+        pausedRemainders.removeAll()
+        resumeQueueAfterPromptConsent = false
         cancelAudioBatch()
         reader?.close()
         refreshDockBadge()
@@ -2940,7 +3085,11 @@ final class AppViewModel: ObservableObject {
             ($0.snapshot.backendType == .openAI && !$0.stage.isTerminal) ||
             $0.networkRecovery?.state == .waiting || $0.networkRecovery?.state == .retrying || $0.serviceRecovery != nil
         }
-        for index in jobs.indices where jobs[index].stage == .queued && !preserveNetworkQueue {
+        let preserveQueued = preserveNetworkQueue || jobs.contains {
+            ($0.stage == .queued || $0.id == activeJobID) && $0.continuationParentJobID != nil
+        }
+        for index in jobs.indices where jobs[index].stage == .queued && !preserveQueued
+            && !queuedAlongsideContinuation.contains(jobs[index].id) {
             jobs[index].stage = .cancelled
             jobs[index].completedAt = Date()
         }
@@ -2990,6 +3139,7 @@ final class AppViewModel: ObservableObject {
     }
 
     func dismissRecoveryScan() {
+        partialPreview = nil
         discardDirectoryPreview()
         isRecoveryScanPresented = false
     }
@@ -3011,7 +3161,25 @@ final class AppViewModel: ObservableObject {
         }
     }
 
+    struct PartialPreview: Identifiable {
+        let id = UUID()
+        let text: String
+    }
+    @Published var partialPreview: PartialPreview?
+
     func openRecoveryPartialTranscript(_ item: RecoveryScanItem) {
+        if item.retention == .localCheckpoint {
+            let paths = paths, temp = systemTempRoot, generation = recoveryScanGeneration
+            Task {
+                let text = await Task.detached(priority: .userInitiated) {
+                    try? RecoveryScanner.localPartialText(item, paths: paths, systemTempRoot: temp)
+                }.value
+                guard generation == recoveryScanGeneration, isRecoveryScanPresented, !isTerminating else { return }
+                if let text { partialPreview = PartialPreview(text: text) }
+                else { alert = UserFacingAlert(title: "分段無法讀取", message: "已保留復原資料，請重新掃描。") }
+            }
+            return
+        }
         do {
             let targetDir = try RecoveryScanner.validatedManagedJobDirectory(
                 for: item,
@@ -3020,7 +3188,7 @@ final class AppViewModel: ObservableObject {
                 systemTempRoot: systemTempRoot
             )
             let partialURL = targetDir.appendingPathComponent(RecoveryScanner.partialTranscriptFileName)
-            guard fileManager.fileExists(atPath: partialURL.path) else {
+            guard (try? fileManager.attributesOfItem(atPath: partialURL.path)[.type] as? FileAttributeType) == .typeRegular else {
                 alert = UserFacingAlert(
                     title: "找不到部分稿",
                     message: "此復原目錄內未找到 \(RecoveryScanner.partialTranscriptFileName)。"
@@ -3068,9 +3236,9 @@ final class AppViewModel: ObservableObject {
 
     func requestBulkCleanupNonRecoverable() {
         discardDirectoryPreview()
-        let candidates = (recoveryScanReport?.items ?? []).filter { $0.kind != .recoverable }
+        let candidates = (recoveryScanReport?.items ?? []).filter { $0.kind != .recoverable && $0.retention == nil }
             .compactMap { CleanupDirectory($0, paths: paths, temp: systemTempRoot) }.filter { !$0.partial }
-        let targets = plan(candidates).directories
+        let targets = plan(candidates, requireUnreferenced: true).directories
         guard !targets.isEmpty else {
             alert = UserFacingAlert(title: "沒有可清除的目錄", message: "已保留部分稿、使用中或無法核對的項目。")
             return
@@ -3086,9 +3254,16 @@ final class AppViewModel: ObservableObject {
     private func commitDirectorySelection(_ action: DirectoryAction) {
         guard let preview = directoryPreview, preview.action == action else { return }
         discardDirectoryPreview()
-        let frozen = plan(preview.targets)
-        guard !frozen.directories.isEmpty else { return }
-        Task { _ = await commitRemoval(frozen: frozen, ids: [], directories: frozen.directories) }
+        let orphansOnly = action == .nonRecoverable
+        let frozen = plan(preview.targets, requireUnreferenced: orphansOnly)
+        guard !frozen.directories.isEmpty else {
+            alert = UserFacingAlert(title: "已保留復原資料", message: "工作引用或保護範圍已變更，請重新掃描。")
+            return
+        }
+        Task {
+            _ = await commitRemoval(frozen: frozen, ids: [], directories: frozen.directories,
+                                    requireUnreferenced: orphansOnly)
+        }
     }
 
     /// Re-enqueue the original source audio if it still exists on disk.
@@ -3288,18 +3463,15 @@ final class AppViewModel: ObservableObject {
 
     private func scheduleQueueIfNeeded() {
         guard !isUnsuccessfulCleanupRunning else { return }
-        guard !confirmingAudio, reviewID == nil, !isTerminating, queueTask == nil, nextRunnableJobID != nil else {
+        guard !confirmingAudio, reviewID == nil, !isTerminating, queueTask == nil,
+              manualDrainRequested, !queuePausedForEnvironment, !queuePausedForPromptConsent else { return }
+        guard let next = nextRunnableJobID else {
+            manualDrainRequested = false
+            runScope.removeAll()
+            grants.removeAll()
             return
         }
-        guard !queuePausedForEnvironment, !queuePausedForPromptConsent else {
-            return
-        }
-        // Always require an explicit start (manualDrainRequested).
-        guard manualDrainRequested else {
-            return
-        }
-
-        if isGoogleAIStudioCredentialLoading && jobs.first(where: { $0.id == nextRunnableJobID })?.snapshot.backendType != .openAI {
+        if isGoogleAIStudioCredentialLoading && jobs.first(where: { $0.id == next })?.snapshot.backendType != .openAI {
             return
         }
         queueTask = Task { [weak self] in
@@ -3307,16 +3479,26 @@ final class AppViewModel: ObservableObject {
         }
     }
 
+    private func eligibleForStart(_ job: TranscriptionJob) -> Bool {
+        guard job.continuationParentJobID != nil || job.resumeFromRecoveryDirectory != nil else { return true }
+        guard let parent = jobs.first(where: { $0.id == job.continuationParentJobID }),
+              matchesContinuation(job, of: parent) else { return false }
+        if job.snapshot.backendType != .localQwen { return true }
+        guard parent.snapshot == job.snapshot, parent.failure?.recoveryDirectory == job.resumeFromRecoveryDirectory,
+              let directory = paths.managedTempRecoveryDirectory(at: job.resumeFromRecoveryDirectory)
+        else { return false }
+        return LocalChunkCheckpoint.containsUsableCheckpoint(in: directory, fileManager: fileManager)
+    }
+
+    private func isRunnable(_ job: TranscriptionJob) -> Bool {
+        job.stage == .queued && runScope[job.id] == job && !splittingJobIDs.contains(job.id)
+            && (!queuePausedForRecovery || authorizedContinuations.contains(job.id))
+            && eligibleForStart(job)
+    }
+
     private var nextRunnableJobID: UUID? {
         guard continuationInFlight.isEmpty else { return nil }
-        if queuePausedForRecovery {
-            return jobs.first {
-                $0.stage == .queued
-                    && !splittingJobIDs.contains($0.id)
-                    && authorizedContinuations.contains($0.id)
-            }?.id
-        }
-        return jobs.first { $0.stage == .queued && !splittingJobIDs.contains($0.id) }?.id
+        return jobs.first(where: isRunnable)?.id
     }
 
     private func drainQueue() async {
@@ -3341,10 +3523,26 @@ final class AppViewModel: ObservableObject {
                     break
                 }
             }
+            let parent = runScope.removeValue(forKey: nextJobID)?.continuationParentJobID
             await runJob(nextJobID, openAI: grant)
+            let finished = jobs.first { $0.id == nextJobID }
+            if parent != nil {
+                queuedAlongsideContinuation.formUnion(jobs.filter { $0.stage == .queued }.map(\.id))
+            }
+            guard !isTerminating, !Task.isCancelled else { break }
+            if let parent, let remainder = pausedRemainders.removeValue(forKey: parent) {
+                if finished?.stage == .completed || jobs.contains(where: { $0.id == parent && $0.continuationCompleted == true }) {
+                    runScope = remainder
+                } else if finished?.isCloudRecoveryPaused == true {
+                    pausedRemainders[nextJobID] = remainder
+                }
+            } else if finished?.isCloudRecoveryPaused == true {
+                pausedRemainders[nextJobID] = runScope
+            }
         }
 
         grants.removeAll()
+        if !confirmingAudio && !queuePausedForPromptConsent { runScope.removeAll() }
         manualDrainRequested = false
         queueTask = nil
         refreshQueueSleep()
@@ -3377,6 +3575,9 @@ final class AppViewModel: ObservableObject {
             return
         }
 
+        // After activation, an unrelated edit during the journal flush must not
+        // substitute a new credential into this execution.
+        let executionKey = jobs[initialIndex].snapshot.backendType.google ? settings.googleAIStudioAPIKey : nil
         jobs[initialIndex].stage = .validating
         jobs[initialIndex].startedAt = Date()
         jobs[initialIndex].completedAt = nil
@@ -3416,9 +3617,7 @@ final class AppViewModel: ObservableObject {
             activeEngine = engine
 
             if currentJob.snapshot.backendType.google {
-                currentJob.snapshot = currentJob.snapshot.withGoogleAIStudioAPIKey(
-                    settings.googleAIStudioAPIKey
-                )
+                currentJob.snapshot = currentJob.snapshot.withGoogleAIStudioAPIKey(executionKey)
             }
 
             let permitsMissingPrompt = allowMissingPrompt.contains(id)

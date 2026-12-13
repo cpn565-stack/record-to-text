@@ -33,7 +33,7 @@ codesign --verify --verbose=2 "${DMG_PATH}"
 xcrun stapler validate "${DMG_PATH}"
 
 CHECKSUM_PATH="${DMG_PATH}.sha256"
-shasum -a 256 "${DMG_PATH}" > "${CHECKSUM_PATH}"
+"${SCRIPT_DIR}/write-dmg-checksum.sh" "${DMG_PATH}"
 
 gh release create "v${VERSION}" \
   "${DMG_PATH}" \

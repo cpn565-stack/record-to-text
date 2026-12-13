@@ -52,6 +52,73 @@ final class OpenAIIntegrationTests: XCTestCase {
         await reopened.stopAllForTermination()
     }
 
+    func testConfirmOnlyOriginalPreviewAfterInsertionAndRepeatedConfirmation() async throws {
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let f = try await OpenAIFixture(root: root, seconds: 4, mode: .deep)
+        let app = AppViewModel(paths: f.paths, systemTempRoot: root.appendingPathComponent("temp"), credentialStore: IsolatedKey())
+        await app.waitForCredentialLoading()
+        let mock = FixtureOpenAI([try responseFixture(#"{"result":"speech","turns":[{"speaker":"S1","start_ms":150,"end_ms":1250,"text":"離線測試","uncertain":false}]}"#)])
+        app.openAITransport = mock
+        await app.updateOpenAIKey("fixture", action: .session)
+        app.setSetting(\.showNotificationWhenCompleted, to: false)
+        app.setSetting(\.revealInFinderWhenCompleted, to: false)
+        app.setSetting(\.openTextWhenCompleted, to: false)
+        app.setSetting(\.outputLocationMode, to: .fixedDirectory)
+        app.setSetting(\.defaultOutputDirectory, to: root.path)
+        app.setSetting(\.openAI.enableDeep, to: true)
+        app.selectQuickTranscriptionChoice(.openAIDeep)
+        app.addFiles([f.job.sourceURL])
+        let original = try XCTUnwrap(app.jobs.first?.id)
+        app.startQueuedJobs()
+        try await TestSupport.eventually { app.batchPreview.map(\.id) == [original] }
+        app.addFiles([f.job.sourceURL], allowingDuplicates: true)
+        app.confirmAudioBatch()
+        app.confirmAudioBatch()
+        try await TestSupport.eventually { !app.manualDrainRequested && app.activeJobID == nil }
+        XCTAssertEqual(app.jobs.map(\.stage), [.completed, .queued])
+        XCTAssertFalse(app.confirmingAudio)
+        let sent = await mock.requests
+        XCTAssertEqual(sent.map { $0.url?.path }, ["/v1/responses"])
+        await app.stopAllForTermination()
+    }
+
+    func testChangedKeyBudgetModeOrRecipientRevokesPendingPreview() async throws {
+        for change in ["key", "budget", "mode", "recipient"] {
+            let root = try TestSupport.makeTemporaryDirectory()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let f = try await OpenAIFixture(root: root, seconds: 4, mode: .deep)
+            let app = AppViewModel(paths: f.paths, systemTempRoot: root.appendingPathComponent("temp"),
+                                   credentialStore: IsolatedKey())
+            await app.waitForCredentialLoading()
+            let mock = FixtureOpenAI([])
+            app.openAITransport = mock
+            await app.updateOpenAIKey("first", action: .session)
+            app.setSetting(\.outputLocationMode, to: .fixedDirectory)
+            app.setSetting(\.defaultOutputDirectory, to: root.path)
+            app.setSetting(\.openAI.enableDeep, to: true)
+            app.selectQuickTranscriptionChoice(.openAIDeep)
+            app.addFiles([f.job.sourceURL])
+            app.startQueuedJobs()
+            try await TestSupport.eventually { app.batchPreview.count == 1 }
+            app.routeDecision = { _ in .apply }
+            switch change {
+            case "key": await app.updateOpenAIKey("replacement", action: .session)
+            case "budget": app.setSetting(\.openAI.budgetUSD, to: 1)
+            case "mode": app.selectQuickTranscriptionChoice(.openAIText)
+            default: app.selectQuickTranscriptionChoice(.aiStudioGemini4Neon)
+            }
+            app.confirmAudioBatch()
+            XCTAssertFalse(app.confirmingAudio, change)
+            XCTAssertFalse(app.manualDrainRequested, change)
+            XCTAssertTrue(app.jobs.allSatisfy { $0.stage == .queued && $0.startedAt == nil }, change)
+            await app.stopAllForTermination()
+            try await app.flushJobPersistence()
+            let requests = await mock.requests
+            XCTAssertEqual(requests.count, 0, change)
+        }
+    }
+
     func testManualDeepQueueConsentSleepAndDisabledHistory() async throws {
         let root = try TestSupport.makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }

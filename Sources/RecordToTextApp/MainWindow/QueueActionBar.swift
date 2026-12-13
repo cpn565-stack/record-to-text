@@ -196,7 +196,7 @@ struct QueueActionBar: View {
             Label(hasCloudRecoveryPausedJob ? "處理暫停工作" : "開始轉文字", systemImage: hasCloudRecoveryPausedJob ? "arrow.up.circle" : "play.fill")
         }
         .controlSize(.large)
-        .disabled(!viewModel.workspacePresentation.canStart || viewModel.isUnsuccessfulCleanupRunning)
+        .disabled(!viewModel.canRequestStart)
         .help("開始依序處理佇列中等待的錄音（⌘↩）；若有暫停工作，會先提供處理指引")
         .accessibilityIdentifier("workspace-start-transcription")
     }
@@ -248,7 +248,7 @@ struct QueueActionBar: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.regular)
-                .disabled(viewModel.isCancellingCurrentJob)
+                .disabled(!viewModel.canRequestCancel)
                 .help("停止目前進行中的轉錄工作（⌘.）")
             }
             .fixedSize()
@@ -314,7 +314,7 @@ struct QueueActionBar: View {
             }
             .buttonStyle(.bordered)
             .controlSize(viewModel.hasActiveJob ? .regular : .large)
-            .disabled(isSplittingAudio)
+            .disabled(!viewModel.canPrepareAndStartQueuedWork)
             .help("把已加入佇列的錄音切成前後兩段；第一段先處理，第二段排在後面")
         } else if viewModel.hasSplittableQueuedJobs {
             Menu {
@@ -330,7 +330,7 @@ struct QueueActionBar: View {
             }
             .buttonStyle(.bordered)
             .controlSize(viewModel.hasActiveJob ? .regular : .large)
-            .disabled(isSplittingAudio)
+            .disabled(!viewModel.canPrepareAndStartQueuedWork)
             .help("選擇已加入佇列的錄音，切成前後兩段並依序處理")
         }
     }

@@ -199,6 +199,9 @@ struct JobRowView: View {
             }
 
             if isDetailsExpanded {
+                if job.stage == .queued {
+                    Text(job.queuedEngineStatus(activeJobID: viewModel.activeJobID, settings: viewModel.settings))
+                }
                 HistoryRowDetails(presentation: HistoryRowPresentation(job: job))
                     .transition(AppMotion.transition(.opacity, reduceMotion: reduceMotion))
             }
@@ -324,11 +327,11 @@ struct JobRowView: View {
     }
 
     private func queuedMetadataString(backendAndModel: String) -> String {
-        let followsSelection = job.keepQueuedEngine != true && job.canUpdateQueuedEngine(activeJobID: viewModel.activeJobID)
-            && QueuedEngineConfiguration(job.snapshot)
-                == QueuedEngineConfiguration(job.snapshot.withEngineSettings(viewModel.settings))
+        let followsSelection = job.followsQueuedEngine(activeJobID: viewModel.activeJobID)
+            && job.matchesCurrentEngine(viewModel.settings)
         let position = queuePosition.map { "第 \($0) 筆等待" } ?? "等待中"
-        var parts = followsSelection ? [position, "使用目前選擇"] : [position, "保留原設定", backendAndModel]
+        var parts = [position, job.queuedEngineStatus(activeJobID: viewModel.activeJobID, settings: viewModel.settings)]
+        if !followsSelection { parts.append(backendAndModel) }
         if !followsSelection, let thinking = JobModelDisplayHelper.thinkingBadgeText(for: job.snapshot) {
             parts.append(thinking)
         }
@@ -579,7 +582,7 @@ struct JobRowView: View {
         } else if job.stage == .queued {
             if viewModel.splittableQueuedJobs.contains(where: { $0.id == job.id }) {
                 Button("切分") { viewModel.splitQueuedAudioFileInHalf(job.id, autoStart: false) }
-                    .disabled(!viewModel.splittingJobIDs.isEmpty)
+                    .disabled(!viewModel.canPrepareQueuedWork)
                     .help("切成前後兩份，保留待轉")
             }
             RowOverflowMenu(help: "更多佇列操作") {
@@ -594,7 +597,7 @@ struct JobRowView: View {
                     } label: {
                         Label("切成前後兩段（保留待轉）", systemImage: "scissors")
                     }
-                    .disabled(viewModel.splittingJobIDs.contains(job.id))
+                    .disabled(!viewModel.canPrepareQueuedWork)
                 }
                 detailsMenuItem
                 Button { isPromptPresented = true } label: {
@@ -698,7 +701,7 @@ struct JobRowView: View {
                 )
             }
             .controlSize(.small)
-            .disabled(resendStatus != nil)
+            .disabled(!viewModel.canPrepareQueuedWork || resendStatus != nil)
         } else if localQwenResumeIsAvailable {
             let resumeStatus = viewModel.localResumeStatus(job.id)
             Button {
@@ -707,7 +710,8 @@ struct JobRowView: View {
                 Label(resumeStatus ?? "從檢查點續跑", systemImage: "arrow.clockwise")
             }
             .controlSize(.small)
-            .disabled(resumeStatus != nil || viewModel.isRecoveryDirectoryInUse(for: job))
+            .disabled(!viewModel.canPrepareAndStartQueuedWork || resumeStatus != nil
+                || viewModel.isRecoveryDirectoryInUse(for: job))
         } else {
             Button {
                 viewModel.retryJob(job.id)
@@ -729,7 +733,7 @@ struct JobRowView: View {
         return Button(resendStatus ?? (cloudResumeIsAvailable ? "重送未完成片段" : "重新送出")) {
             viewModel.resendCloudJob(job.id)
         }
-        .disabled(resendStatus != nil)
+        .disabled(!viewModel.canPrepareQueuedWork || resendStatus != nil)
     }
 
     @ViewBuilder
@@ -887,7 +891,8 @@ struct JobRowView: View {
                 } label: {
                     Label(resumeStatus ?? "從檢查點續跑", systemImage: "arrow.clockwise")
                 }
-                .disabled(resumeStatus != nil || viewModel.isRecoveryDirectoryInUse(for: job))
+                .disabled(!viewModel.canPrepareAndStartQueuedWork || resumeStatus != nil
+                    || viewModel.isRecoveryDirectoryInUse(for: job))
             case .restartLocalFromScratch:
                 Button {
                     viewModel.retryJob(job.id)
@@ -908,7 +913,7 @@ struct JobRowView: View {
                 } label: {
                     Label("改用目前雲端設定續跑／重試（\(currentSummary)）", systemImage: "arrow.triangle.2.circlepath")
                 }
-                .disabled(resendStatus != nil)
+                .disabled(!viewModel.canPrepareQueuedWork || resendStatus != nil)
             case .resendWithOriginalCloud:
                 let resendStatus = viewModel.cloudResendStatus(job.id)
                 let title = cloudJobDiffersFromCurrentCloudSettings
@@ -919,7 +924,7 @@ struct JobRowView: View {
                 } label: {
                     Label(title, systemImage: "arrow.clockwise")
                 }
-                .disabled(resendStatus != nil)
+                .disabled(!viewModel.canPrepareQueuedWork || resendStatus != nil)
             }
         }
     }
@@ -994,8 +999,7 @@ struct JobRowView: View {
                     Label("在 Finder 顯示復原資料", systemImage: "folder")
                 }
                 Button(role: .destructive) {
-                    viewModel.freezeRecovery(job)
-                    isDeleteRecoveryPresented = true
+                    isDeleteRecoveryPresented = viewModel.freezeRecovery(job)
                 } label: {
                     Label("刪除保留資料…", systemImage: "trash.slash")
                 }
@@ -1018,11 +1022,11 @@ struct JobRowView: View {
             detailsMenuItem
             Button("檢視轉錄提示") { isPromptPresented = true }
             if job.stage == .queued {
-                if job.sourceSlice == nil {
+                if viewModel.splittableQueuedJobs.contains(where: { $0.id == job.id }) {
                     Button("切成前後兩段（保留待轉）") {
                         viewModel.splitQueuedAudioFileInHalf(job.id, autoStart: false)
                     }
-                    .disabled(viewModel.splittingJobIDs.contains(job.id))
+                    .disabled(!viewModel.canPrepareQueuedWork)
                 }
                 Button("從佇列移除") { viewModel.removeQueuedJob(job.id) }
             }

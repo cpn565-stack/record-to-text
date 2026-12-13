@@ -2,6 +2,8 @@
 
 2026-12-12 · Apple Silicon · macOS 14 以上 · 本機 Release 組態
 
+> 這份紀錄與下方雜湊對應 12 月 12 日的 Astra 測試件。12 月 13 日的 R01、R19 開發包沿用同一版號，請查閱[新開發包的驗收紀錄](optimization-acceptance-v1.1.md)，並在副本所在目錄執行校驗。
+
 **先試本機讀稿。** 搜尋、回聽和另存校訂稿都能離線使用。Astra 選段覆聽與兩種整場轉錄已通過本機模擬流程。需要實際帳號的模型存取、辨識品質、用量與帳單仍待小額試驗。本次沒有安裝、使用私人錄音、呼叫付費模型或發布。
 
 [離線看 57 張原生畫面](../dist/acceptance-0.2.2-33/index.html)　[離線驗收 Q01–Q44](acceptance-0.2.2-33.md)　[傳送內容與估價](openai-contracts-2026-12-12.md)　[隱私說明](../SECURITY.md)　[回退程序](#rollback)
@@ -30,7 +32,7 @@ shasum -a 256 -c dist/record-to-text-0.2.2-development.dmg.sha256
 hdiutil verify dist/record-to-text-0.2.2-development.dmg
 ```
 
-校驗檔記錄本機打包時的絕對路徑。若已複製到別處，請用 `shasum -a 256` 指定手上的 DMG 並逐字比對上表的雜湊，避免檢查到原位置的檔案。
+12 月 12 日的舊校驗檔記錄本機打包時的絕對路徑。若已複製到別處，請用 `shasum -a 256` 指定手上的 DMG 並逐字比對上表的雜湊，避免檢查到原位置的檔案。
 
 ## 第一次試用
 

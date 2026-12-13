@@ -540,7 +540,7 @@ final class OptimizationSpec20261208Build28Tests: XCTestCase {
             keepRawTranscript: false,
             backendType: .localQwen
         )
-        let localChild = TranscriptionJob(
+        var localChild = TranscriptionJob(
             sourcePath: sourceURL.path,
             snapshot: localSnapshot,
             stage: .queued,
@@ -550,6 +550,38 @@ final class OptimizationSpec20261208Build28Tests: XCTestCase {
         try JobPersistenceStore(ledgerURL: paths.jobLedger, recentURL: paths.recentJobs)
             .write(.init(revision: 1, jobs: [cloudChild, localChild], recentJobs: [], recentHistoryLimit: 10))
 
+        // The old fixture omitted both parents. The new scheduler must retain the
+        // recoverable data without treating missing links as authority to run.
+        let unlinked = AppViewModel(
+            paths: paths,
+            credentialStore: Build28FixedCredentialStore(key: "AIzaFixtureKey"),
+            includeSystemAudioTools: false
+        )
+        await unlinked.waitForCredentialLoading()
+        unlinked.startQueuedJobs()
+        XCTAssertFalse(unlinked.manualDrainRequested)
+        XCTAssertNil(unlinked.activeJobID)
+        XCTAssertEqual(unlinked.jobs.filter { $0.stage == .queued && $0.startedAt == nil }.count, 2)
+        await unlinked.stopAllForTermination()
+
+        // Restore a valid ledger and require explicit consent for the pending cloud child.
+        var cloudParent = TranscriptionJob(id: cloudParentID, sourcePath: sourceURL.path,
+            snapshot: cloudSnapshot, stage: .failed)
+        cloudParent.failure = JobFailure(stage: .transcribing, userMessage: "fixture", technicalDetails: "",
+            recoverable: true, recoveryDirectory: cloudParentCP.directory.path,
+            partialTranscriptPath: cloudParentCP.partialURL.path)
+        cloudParent.continuationJobID = cloudChild.id
+        cloudParent.continuationPending = true
+        var localParent = TranscriptionJob(id: localParentID, sourcePath: sourceURL.path,
+            snapshot: localSnapshot, stage: .failed)
+        localParent.failure = JobFailure(stage: .transcribing, userMessage: "fixture", technicalDetails: "",
+            recoverable: true, recoveryDirectory: localParentDir.path)
+        localParent.continuationJobID = localChild.id
+        localChild.continuationParentJobID = localParentID
+        try JobPersistenceStore(ledgerURL: paths.jobLedger, recentURL: paths.recentJobs)
+            .write(.init(revision: 20, jobs: [cloudParent, cloudChild, localParent, localChild],
+                         recentJobs: [], recentHistoryLimit: 10))
+
         // Pass includeSystemAudioTools: false so RuntimeEnvironment.resolve fails before TranscriptionEngine.
         let model = AppViewModel(
             paths: paths,
@@ -558,9 +590,13 @@ final class OptimizationSpec20261208Build28Tests: XCTestCase {
         )
         await model.waitForCredentialLoading()
 
+        XCTAssertTrue(model.queuePausedForRecovery)
         model.startQueuedJobs()
+        XCTAssertFalse(model.manualDrainRequested)
+        model.resendCloudJob(cloudParentID, routeMode: .preserveOriginal)
         try await TestSupport.eventually {
-            model.jobs.first(where: { $0.id == cloudChild.id })?.stage == .failed && model.activeJobID == nil
+            model.jobs.first(where: { $0.id == cloudChild.id })?.stage == .failed &&
+                model.activeJobID == nil && model.canRequestStart
         }
 
         let failedCloud = try XCTUnwrap(model.jobs.first(where: { $0.id == cloudChild.id }))

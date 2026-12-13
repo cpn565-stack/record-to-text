@@ -122,6 +122,14 @@ final class OpenAIPipelineTests: XCTestCase {
         model.confirmAudioBatch()
         try await TestSupport.eventually { model.jobs.first?.stage.isTerminal == true }
         XCTAssertEqual(model.jobs.first?.stage,.completed,model.jobs.first?.failure?.userMessage ?? "")
+        try await TestSupport.eventually { model.activeJobID == nil && !model.manualDrainRequested }
+        XCTAssertTrue(model.batchPreview.isEmpty)
+        XCTAssertFalse(model.confirmingAudio)
+        XCTAssertEqual(model.jobs.last?.stage, .queued)
+        let priorRequests = await mock.requests
+        XCTAssertEqual(priorRequests.count, 1)
+        // A new file needs its own Start action as well as fresh consent.
+        model.startQueuedJobs()
         try await TestSupport.eventually { model.batchPreview.first?.id == model.jobs.last?.id }
         XCTAssertEqual(model.jobs.last?.stage,.queued)
         model.cancelAudioBatch()

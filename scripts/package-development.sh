@@ -31,7 +31,7 @@ CHECK_APP_SIZE=1 \
 MAX_APP_BYTES="${MAX_APP_BYTES:-157286400}" \
   "${SCRIPT_DIR}/verify-release.sh" "${APP_PATH}" "${DMG_PATH}"
 
-shasum -a 256 "${DMG_PATH}" > "${CHECKSUM_PATH}"
+"${SCRIPT_DIR}/write-dmg-checksum.sh" "${DMG_PATH}"
 
 print "Development delivery artifacts:"
 print "  ${DMG_PATH}"

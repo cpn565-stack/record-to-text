@@ -43,6 +43,7 @@ struct QueuedEngineConfiguration: Equatable {
     let backend: ASRBackendType
     let modelID: String
     let revision: String?
+    let openAI: OpenAIOptions?
     let thinking: GeminiThinkingLevel?
     let project: String?
     let location: String?
@@ -57,6 +58,7 @@ struct QueuedEngineConfiguration: Equatable {
     init(_ snapshot: JobSnapshot) {
         backend = snapshot.backendType
         modelID = snapshot.requestedModelID
+        openAI = backend == .openAI ? snapshot.openAI : nil
         revision = backend == .localQwen ? snapshot.modelRevision : nil
         thinking = backend.google ? snapshot.effectiveThinkingLevel(forModelID: modelID) : nil
         project = backend == .vertexAI ? snapshot.vertexAIProjectID : nil
@@ -76,9 +78,27 @@ struct QueuedEngineConfiguration: Equatable {
     }
 }
 
+extension TranscriptionJob {
+    func followsQueuedEngine(activeJobID: UUID?) -> Bool {
+        keepQueuedEngine != true && canUpdateQueuedEngine(activeJobID: activeJobID)
+    }
+
+    func matchesCurrentEngine(_ settings: AppSettings) -> Bool {
+        QueuedEngineConfiguration(snapshot) == QueuedEngineConfiguration(snapshot.withEngineSettings(settings))
+    }
+
+    func queuedEngineStatus(activeJobID: UUID?, settings: AppSettings) -> String {
+        guard followsQueuedEngine(activeJobID: activeJobID) else {
+            return continuationParentJobID != nil || resumeFromRecoveryDirectory != nil
+                ? "續跑，保留原設定" : "保留原設定"
+        }
+        return matchesCurrentEngine(settings) ? "使用目前選擇" : "與目前選擇不同，套用至待轉時會更新"
+    }
+}
+
 struct QueueSettingsSummary: Equatable {
     enum Configuration: Equatable {
-        case currentSelection, preserved, partiallyPreserved, different
+        case currentSelection, differsFromSelection, preserved, partiallyPreserved, different
     }
 
     let count: Int
@@ -88,20 +108,20 @@ struct QueueSettingsSummary: Equatable {
     init(jobs: [TranscriptionJob], activeJobID: UUID?, settings: AppSettings) {
         let queued = jobs.filter { $0.stage == .queued }
         count = queued.count
-        preservedCount = queued.filter { !$0.canUpdateQueuedEngine(activeJobID: activeJobID) }.count
+        preservedCount = queued.filter { !$0.followsQueuedEngine(activeJobID: activeJobID) }.count
         let configurations = queued.map { QueuedEngineConfiguration($0.snapshot) }
         let isHomogeneous = configurations.first.map { first in configurations.allSatisfy { $0 == first } } ?? true
         let usesCurrentSelection = queued.allSatisfy {
-            QueuedEngineConfiguration($0.snapshot) == QueuedEngineConfiguration($0.snapshot.withEngineSettings(settings))
+            $0.matchesCurrentEngine(settings)
         }
-        if !isHomogeneous || (preservedCount == 0 && !usesCurrentSelection) {
+        if !isHomogeneous {
             configuration = .different
         } else if count > 0 && preservedCount == count {
             configuration = .preserved
         } else if preservedCount > 0 {
             configuration = .partiallyPreserved
         } else {
-            configuration = .currentSelection
+            configuration = usesCurrentSelection ? .currentSelection : .differsFromSelection
         }
     }
 
@@ -109,6 +129,7 @@ struct QueueSettingsSummary: Equatable {
         let detail: String
         switch configuration {
         case .currentSelection: detail = "使用目前選擇"
+        case .differsFromSelection: detail = "與目前選擇不同，套用至待轉時會更新"
         case .preserved: detail = "保留原工作設定"
         case .partiallyPreserved: detail = "其中 \(preservedCount) 筆保留原設定"
         case .different: detail = "使用不同工作設定"
