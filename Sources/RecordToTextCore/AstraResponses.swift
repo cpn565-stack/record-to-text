@@ -3,11 +3,17 @@ import Foundation
 enum AstraResponses {
     static func usage(_ json: [String: Any]) -> CloudUsageMetadata? {
         guard let usage = json["usage"] as? [String: Any] else { return nil }
-        func count(_ key: String) -> Int? {
-            guard let number = usage[key] as? Int, (0...100_000_000).contains(number) else { return nil }
+        func count(_ key: String, in source: [String:Any]? = nil) -> Int? {
+            guard let raw = (source ?? usage)[key] as? NSNumber, CFGetTypeID(raw) != CFBooleanGetTypeID(),
+                  let number = raw as? Int, (0...100_000_000).contains(number) else { return nil }
             return number
         }
-        return .init(promptTokenCount: count("input_tokens"), candidatesTokenCount: count("output_tokens"),
+        let output = count("output_tokens")
+        let reasoning = (usage["output_tokens_details"] as? [String:Any]).flatMap {
+            count("reasoning_tokens", in:$0)
+        }.flatMap { n in n <= (output ?? Int.max) ? n : nil }
+        // Reasoning is a subset of the reported output and is never added again.
+        return .init(promptTokenCount: count("input_tokens"), candidatesTokenCount: output, thoughtsTokenCount: reasoning,
                      totalTokenCount: count("total_tokens"))
     }
 
@@ -63,34 +69,70 @@ enum AstraResponses {
     }
 }
 
+/// The confirmation sheet and the sender share the serialized text input and
+/// the output ceiling. Only regular transcription can retry or split a segment.
+struct AstraRequest: Sendable {
+    enum Purpose: Sendable { case transcription, trial, review }
+    let purpose: Purpose
+    let ms: Int
+    let params: Data
+    let profile: AstraProfile
+    let instructions: String
+    var effort: String { profile.effort }
+    let format: String
+    var maxOutput: Int { purpose == .review ? 8192 : 32768 }
+    var inputEstimate: Int { params.count + instructions.utf8.count + format.utf8.count + 256 }
+    var reservation: Decimal { OpenAIPricing.usd(.deep, ms: ms, input: inputEstimate, output: maxOutput) }
+
+    init(_ purpose: Purpose, ms: Int, context: [String: Any], profile: AstraProfile = .init(),
+         withPeople: Bool = false, carryTerms: Bool = false) throws {
+        self.profile = purpose == .review ? .init() : profile
+        guard self.profile.supported else { throw OpenAIError.parameters }
+        var rules = profile.instructions
+        if carryTerms {
+            rules += "\nrecent_keyword_indexes 為前段出現的 keywords 索引，從 0 起算。僅本段有明確原音佐證才採用。"
+        }
+        if withPeople {
+            rules += "\npeople 的 keyword_index 從 0 起算。只在本段本人自報該姓名時填 speaker_links，引用完整原句片段 quote 和從 0 起算的 turn_index、speaker、person_id。轉述、否認、稱呼他人或無把握時回傳空陣列。"
+        }
+        instructions = purpose == .review ? AstraContract.instructions : rules
+        format = purpose == .review ? AstraContract.format : (withPeople ? AstraTurns.linkedFormat : AstraTurns.format)
+        let limit = purpose == .review ? OpenAIMode.reviewLimitMS : profile.segmentSeconds * 1000
+        guard ms > 0, ms <= limit, ms * 32 <= 64 << 20,
+              purpose != .trial || ms == AstraTrial.durationMS else { throw OpenAIError.size }
+        self.purpose = purpose
+        self.ms = ms
+        params = try JSONSerialization.data(withJSONObject: context, options: .sortedKeys)
+        guard params.count < 131072 else { throw OpenAIError.parameters }
+    }
+}
+
 extension OpenAIClient {
-    func respond<T: Decodable & Sendable>(audio: Data, ms: Int, context: [String: Any],
-            instructions: String, format: String, review: Bool, budget: CloudSegmentBudget,
-            as: T.Type) async throws -> (T, CloudUsageMetadata?) {
+    func respond<T: Decodable & Sendable>(audio: Data, request specRequest: AstraRequest,
+            budget: CloudSegmentBudget, as: T.Type) async throws -> (T, CloudUsageMetadata?) {
         try Task.checkCancellation()
         let prefix = "data:audio/mpeg;base64,"
-        guard ms > 0, ms <= 900_000, ms * 32 <= 64 << 20, !audio.isEmpty,
+        guard !audio.isEmpty,
               (audio.count + 2) / 3 * 4 + prefix.utf8.count <= 50 << 20 else { throw OpenAIError.size }
-        let params = try JSONSerialization.data(withJSONObject: context, options: .sortedKeys)
-        guard params.count < 131072, let spec = try JSONSerialization.jsonObject(with: Data(format.utf8)) as? [String: Any],
+        guard let spec = try JSONSerialization.jsonObject(with: Data(specRequest.format.utf8)) as? [String: Any],
               let schema = spec["schema"] as? [String: Any] else { throw OpenAIError.parameters }
-        let maxOutput = review ? 8192 : 32768
         let content = [["type":"input_audio", "audio_url":prefix + audio.base64EncodedString()],
-                       ["type":"input_text", "text":String(decoding: params, as: UTF8.self)]]
+                       ["type":"input_text", "text":String(decoding: specRequest.params, as: UTF8.self)]]
         let message: [String: Any] = ["role":"user", "content":content]
         let payload: [String: Any] = [
-            "model":OpenAIMode.deep.rawValue, "store":false, "stream":false, "instructions":instructions,
-            "input":[message], "reasoning":["effort":"low"], "max_output_tokens":maxOutput, "text":["format":spec]
+            "model":OpenAIMode.deep.rawValue, "store":false, "stream":true, "instructions":specRequest.instructions,
+            "input":[message], "reasoning":["effort":specRequest.effort], "max_output_tokens":specRequest.maxOutput, "text":["format":spec]
         ]
         var req = try request("responses")
+        req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
-        let cost = OpenAIPricing.usd(.deep, ms: ms, input: params.count + instructions.utf8.count + format.utf8.count + 256, output: maxOutput)
-        let data = try await send(req, amount: cost, budget: budget, limit: review ? 1 : 4)
+        let data = try await send(req, amount: specRequest.reservation, budget: budget,
+                                  limit: specRequest.purpose == .transcription ? 4 : 1)
         try Task.checkCancellation()
         let body: Data
         let usage: CloudUsageMetadata?
         do { (body, usage) = try AstraResponses.unpack(data) }
-        catch OpenAIError.size where !review {
+        catch OpenAIError.size where specRequest.purpose == .transcription {
             let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
             throw CloudOutputTruncatedError(partialText: "", usage: raw.flatMap(AstraResponses.usage),
                                             effectiveModelID: OpenAIMode.deep.rawValue)

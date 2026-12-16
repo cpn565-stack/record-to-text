@@ -40,11 +40,13 @@ final class RecordToTextAppDelegate: NSObject, NSApplicationDelegate, UNUserNoti
             return .terminateNow
         }
         guard viewModel.mayLeaveReader() else { return .terminateCancel }
-        if viewModel.hasActiveJob {
+        if viewModel.hasActiveJob || viewModel.trialState.isRunning {
             let alert = NSAlert()
             alert.alertStyle = .warning
             alert.messageText = "轉錄仍在進行"
-            alert.informativeText = "現在離開會停止目前工作。佇列中的其他工作也不會繼續執行。"
+            alert.informativeText = viewModel.trialState.isRunning
+                ? "離開會停止試轉。若 OpenAI 已收到請求，仍可能計費。"
+                : "現在離開會停止目前工作。佇列中的其他工作也不會繼續執行。"
             alert.addButton(withTitle: "繼續轉錄")
             alert.addButton(withTitle: "停止工作並離開")
 
@@ -150,6 +152,11 @@ struct RecordToTextApp: App {
                 }
                 .keyboardShortcut("m", modifiers: [.command, .shift])
 
+                if let reader = viewModel.reader, reader.edition != nil {
+                    Divider()
+                    ReaderModeCommand(session: reader)
+                }
+
                 Divider()
 
                 Button("環境檢查…") {
@@ -172,5 +179,17 @@ struct RecordToTextApp: App {
             SettingsView(viewModel: viewModel)
                 .tint(AppColors.accent)
         }
+    }
+}
+
+private struct ReaderModeCommand: View {
+    @ObservedObject var session: ReaderSession
+
+    var body: some View {
+        Button(session.isReading ? "切換至核對版" : "切換至閱讀版") {
+            session.setReading(!session.isReading)
+        }
+        .keyboardShortcut("r", modifiers: [.command, .option])
+        .disabled(!session.canNavigateEdition)
     }
 }

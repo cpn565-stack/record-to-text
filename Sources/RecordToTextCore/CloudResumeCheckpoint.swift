@@ -177,6 +177,7 @@ public enum CloudResumeCheckpointLoader {
         }
         guard let origin = manifest.origin, origin.version == 1,
               origin.coordinate == "absolute-seconds", origin.contract == job.snapshot.outputContract,
+              origin.matchesProfile(job.snapshot),
               origin.backend == metadata.backendType,
               origin.backend != .openAI || origin.model == job.snapshot.requestedModelID,
               UUID(uuidString: resolvedDirectory.lastPathComponent) == metadata.jobID,
@@ -198,10 +199,13 @@ public enum CloudResumeCheckpointLoader {
                 "來源長度已改變"
             )
         }
-        guard abs(
-            manifest.maximumSegmentDurationSeconds
-                - maximumSegmentDuration
-        ) <= 0.001 else {
+        // Build 33 recorded 15-minute segments. New long plans also have a
+        // request digest. Apply an approved shorter cap only to pending audio.
+        let storedLimit = manifest.maximumSegmentDurationSeconds
+        let shortenPending = job.snapshot.backendType == .openAI && job.snapshot.openAI.mode == .deep
+            && (storedLimit == OpenAIMode.legacyDeepSegmentSeconds || (origin.astraRequestDigest != nil && storedLimit == 600))
+            && maximumSegmentDuration == OpenAIMode.deep.limit
+        guard shortenPending || abs(storedLimit - maximumSegmentDuration) <= 0.001 else {
             throw CloudResumeCheckpointError.incompatibleRecovery(
                 "分段上限已改變"
             )
@@ -237,7 +241,7 @@ public enum CloudResumeCheckpointLoader {
                 )
             }
             let duration = record.endSeconds - record.startSeconds
-            guard duration <= maximumSegmentDuration + 0.001 else {
+            guard duration <= (shortenPending ? storedLimit : maximumSegmentDuration) + 0.001 else {
                 throw CloudResumeCheckpointError.invalidManifest(
                     "第 \(record.segmentIndex) 段超過目前上限"
                 )
@@ -248,22 +252,22 @@ public enum CloudResumeCheckpointLoader {
                     "第 \(record.segmentIndex) 段起點早於來源範圍"
                 )
             }
-            planSegments.append(
-                PlannedAudioSegment(
-                    index: record.segmentIndex,
-                    startSeconds: max(relativeStart, 0),
-                    durationSeconds: duration
-                )
-            )
-            rootSegmentIDs[record.segmentIndex] = record.rootSegmentID
-            splitDepths[record.segmentIndex] = max(record.splitDepth ?? 0, 0)
+            let completed = record.status == .completed || record.status == .completedWithGaps
+            let plannedIndex = planSegments.count + 1
+            let pieces = shortenPending && !completed ? max(1, Int(ceil(duration / maximumSegmentDuration))) : 1
+            for piece in 0..<pieces {
+                let index = planSegments.count + 1
+                let start = duration * Double(piece) / Double(pieces)
+                let end = duration * Double(piece + 1) / Double(pieces)
+                planSegments.append(.init(index: index, startSeconds: max(relativeStart, 0) + start,
+                                          durationSeconds: end - start))
+                // Keep the root allowance and any prior discarded usage shared.
+                rootSegmentIDs[index] = record.rootSegmentID
+                splitDepths[index] = max(record.splitDepth ?? 0, 0)
+            }
             expectedAbsoluteStart = record.endSeconds
 
-            guard
-                (record.status == .completed
-                    || record.status == .completedWithGaps),
-                record.completedEventCount == 1
-            else {
+            guard completed, record.completedEventCount == 1 else {
                 continue
             }
             let transcriptURL = URL(fileURLWithPath: record.outputPath)
@@ -286,8 +290,14 @@ public enum CloudResumeCheckpointLoader {
             } catch {
                 throw CloudResumeCheckpointError.noReusableSegments
             }
-            reusable[record.segmentIndex] = ReusableCloudSegment(
-                segmentIndex: record.segmentIndex,
+            if job.snapshot.openAI.references?.carryTerms == true, job.snapshot.backendType == .openAI {
+                let inputs = AstraPriorSegment.inputs(ordered,before:zeroBasedIndex)
+                guard record.astraPrior == inputs, inputs.count == min(2, zeroBasedIndex) else {
+                    throw CloudResumeCheckpointError.incompatibleRecovery("詞彙參照的來源片段已變更，請先取回已完成的內容。")
+                }
+            }
+            reusable[plannedIndex] = ReusableCloudSegment(
+                segmentIndex: plannedIndex,
                 transcript: transcript,
                 status: record.status,
                 metadata: record.cloudMetadata,
@@ -314,7 +324,8 @@ public enum CloudResumeCheckpointLoader {
             recoveryDirectory: resolvedDirectory,
             plan: AudioSegmentationPlan(
                 sourceDurationSeconds: sourceDuration,
-                maximumSegmentDurationSeconds: maximumSegmentDuration,
+                // A resumed manifest can still contain long verified segments.
+                maximumSegmentDurationSeconds: shortenPending ? storedLimit : maximumSegmentDuration,
                 segments: planSegments
             ),
             reusableSegments: reusable,
@@ -342,7 +353,7 @@ public enum CloudResumeCheckpointLoader {
                 let rootIDs = Set(covering.compactMap(\.rootSegmentID))
                 guard rootIDs.count == 1, let rootID = rootIDs.first else { continue }
                 let alreadyAbsorbed = covering.contains { record in
-                    guard reusable[record.segmentIndex] != nil else { return false }
+                    guard record.status == .completed || record.status == .completedWithGaps else { return false }
                     return record.cloudMetadata?.discardedTruncatedUsage != nil
                         || !(record.cloudMetadata?.discardedTruncatedByModel?.isEmpty ?? true)
                 }

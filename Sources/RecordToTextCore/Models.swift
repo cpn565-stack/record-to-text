@@ -655,6 +655,7 @@ public struct JobSnapshot: Codable, Equatable, Sendable {
         case glossaryID
         case glossaryName
         case terms
+        case termSources
         case prompt
         case cloudRecordingContext
         case outputLocationMode
@@ -692,8 +693,29 @@ public struct JobSnapshot: Codable, Equatable, Sendable {
     public let language: String
     public let glossaryID: String?
     public let glossaryName: String?
-    public let terms: [String]
-    public let prompt: String
+    public private(set) var terms: [String]
+    public private(set) var termSources: [[String]]?
+    public private(set) var prompt: String
+
+    public func sources(for word: String) -> [String] {
+        guard let i = terms.firstIndex(of:word) else { return ["本筆"] }
+        guard let termSources, termSources.indices.contains(i) else { return ["加入時"] }
+        return termSources[i]
+    }
+
+    public func revisingAstra(profile: AstraProfile, terms: [String], references: AstraReferences?,
+                             sources newSources: [[String]]? = nil) throws -> JobSnapshot {
+        guard backendType == .openAI, openAI.mode == .deep, profile.supported else { throw OpenAIError.parameters }
+        let effective = try PromptBuilder.build(commonTerms: [], glossaryTerms: terms, temporaryTerms: [])
+        var copy = self
+        copy.terms = effective.terms
+        copy.termSources = newSources ?? effective.terms.map { sources(for: $0) }
+        copy.prompt = effective.prompt
+        copy.openAI.profile = profile
+        copy.openAI.references = references == AstraReferences() ? nil : references
+        _ = try AstraRequest.transcription(snapshot:copy,ms:1)
+        return copy
+    }
     public let cloudRecordingContext: String
     public let outputLocationMode: OutputLocationMode
     public let outputDirectory: String
@@ -726,6 +748,7 @@ public struct JobSnapshot: Codable, Equatable, Sendable {
         glossaryName: String?,
         terms: [String],
         prompt: String,
+        termSources: [[String]]? = nil,
         cloudRecordingContext: String = "",
         outputLocationMode: OutputLocationMode,
         outputDirectory: String,
@@ -753,6 +776,7 @@ public struct JobSnapshot: Codable, Equatable, Sendable {
         self.glossaryID = glossaryID
         self.glossaryName = glossaryName
         self.terms = terms
+        self.termSources = termSources
         self.prompt = prompt
         self.cloudRecordingContext = cloudRecordingContext
         self.outputLocationMode = outputLocationMode
@@ -792,6 +816,7 @@ public struct JobSnapshot: Codable, Equatable, Sendable {
         glossaryID = try container.decodeIfPresent(String.self, forKey: .glossaryID)
         glossaryName = try container.decodeIfPresent(String.self, forKey: .glossaryName)
         terms = try container.decode([String].self, forKey: .terms)
+        termSources = try container.decodeIfPresent([[String]].self, forKey: .termSources)
         prompt = try container.decode(String.self, forKey: .prompt)
         cloudRecordingContext = try container.decodeIfPresent(String.self, forKey: .cloudRecordingContext) ?? ""
         outputLocationMode = try container.decode(
@@ -865,6 +890,7 @@ public struct JobSnapshot: Codable, Equatable, Sendable {
         try container.encodeIfPresent(glossaryID, forKey: .glossaryID)
         try container.encodeIfPresent(glossaryName, forKey: .glossaryName)
         try container.encode(terms, forKey: .terms)
+        try container.encodeIfPresent(termSources, forKey: .termSources)
         try container.encode(prompt, forKey: .prompt)
         try container.encode(cloudRecordingContext, forKey: .cloudRecordingContext)
         try container.encode(outputLocationMode, forKey: .outputLocationMode)
@@ -914,6 +940,7 @@ public struct JobSnapshot: Codable, Equatable, Sendable {
             glossaryName: glossaryName,
             terms: terms,
             prompt: prompt,
+            termSources: termSources,
             cloudRecordingContext: cloudRecordingContext,
             outputLocationMode: outputLocationMode,
             outputDirectory: outputDirectory,
@@ -1192,6 +1219,8 @@ public struct TranscriptionJob: Codable, Equatable, Identifiable, Sendable {
 
 public struct RecentJobSummary: Codable, Equatable, Identifiable, Sendable {
     public var evidence: TranscriptEvidence?
+    public var astraProfile: AstraProfile?
+    public var astraUsageIncomplete: Bool?
     public let id: UUID
     public let sourcePath: String
     public let sourceSlice: TranscriptionSourceSlice?
@@ -1303,6 +1332,10 @@ public struct RecentJobSummary: Codable, Equatable, Identifiable, Sendable {
             cloudDiagnostics: job.cloudDiagnostics
         )
         evidence = job.evidence
+        if job.snapshot.backendType == .openAI, job.snapshot.openAI.mode == .deep {
+            astraProfile = job.snapshot.openAI.profile
+            astraUsageIncomplete = cloudMetadata.contains { $0.usage?.hasFullAstraUsage != true }
+        }
     }
 
     public var displayName: String {

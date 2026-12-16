@@ -20,11 +20,15 @@ public enum OpenAIAudio {
         }
     }
 
-    static func validated(_ url: URL, ms: Int, ffmpeg: URL, ffprobe: URL, mode: OpenAIMode) async throws -> Data {
+    static func validated(_ url: URL, ms: Int, ffmpeg: URL, ffprobe: URL, mode: OpenAIMode,
+                          review: Bool = false, profile: AstraProfile = .init()) async throws -> Data {
+        if mode == .deep && !review && !profile.supported { throw OpenAIError.parameters }
+        let limit = mode == .deep ? profile.segmentSeconds : Int(mode.limit)
         let fm = FileManager.default
         try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
         guard let bytes = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
-              bytes <= (mode == .standard ? 24_000_000 : 37_000_000), ms <= Int(mode.limit * 1000) else { throw OpenAIError.size }
+              bytes <= (mode == .standard ? 24_000_000 : 37_000_000),
+              ms <= (review ? OpenAIMode.reviewLimitMS : limit * 1000) else { throw OpenAIError.size }
         let info = try await AudioProbeService(executableURL: ffprobe).probe(url)
         guard bytes > 100, ms > 0, info.codecName == "mp3", info.sampleRate == 16000, info.channels == 1,
               abs(info.duration - Double(ms) / 1000) <= 0.15 else { throw OpenAIError.invalid }
@@ -42,7 +46,14 @@ public enum OpenAIAudio {
 
     public static func prepareReview(source: URL, identity: RecordingID, clip: AudioRange,
                                      ffmpeg: URL, ffprobe: URL, paths: ApplicationPaths) async throws -> Data {
-        guard (1000...900000).contains(clip.duration) else { throw OpenAIError.size }
+        guard (1000...OpenAIMode.reviewLimitMS).contains(clip.duration) else { throw OpenAIError.size }
+        return try await prepareClip(source: source, identity: identity, clip: clip,
+                                     ffmpeg: ffmpeg, ffprobe: ffprobe, paths: paths, review: true)
+    }
+
+    static func prepareClip(source: URL, identity: RecordingID, clip: AudioRange,
+                            ffmpeg: URL, ffprobe: URL, paths: ApplicationPaths, review: Bool) async throws -> Data {
+        try Task.checkCancellation()
         let fm = FileManager.default, folder = root(paths)
         try fm.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         guard try folder.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == false else { throw ReaderError.invalid }
@@ -61,6 +72,6 @@ public enum OpenAIAudio {
         try await FFmpegService(executableURL: ffmpeg, runner: ProcessRunner())
             .extractSegmentForCloud(sourceURL: local, destinationURL: mp3,
                                     startSeconds: Double(clip.start)/1000, durationSeconds: Double(clip.duration)/1000)
-        return try await validated(mp3, ms: clip.duration, ffmpeg: ffmpeg, ffprobe: ffprobe, mode: .deep)
+        return try await validated(mp3, ms: clip.duration, ffmpeg: ffmpeg, ffprobe: ffprobe, mode: .deep, review: review)
     }
 }

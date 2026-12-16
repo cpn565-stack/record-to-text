@@ -2,6 +2,81 @@ import AppKit
 import SwiftUI
 import RecordToTextCore
 
+final class TranscriptTextView: NSTextView {
+    weak var session: ReaderSession?
+    private var installedActions: [String] = []
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        // SwiftUI menu items can lose their key equivalents when the toolbar
+        // collapses. Keep these available while the transcript has focus.
+        if window?.firstResponder === self, let session, session.canNavigateEdition {
+            let flags = event.modifierFlags.intersection([.command, .option, .control, .shift, .function])
+            switch (flags, event.charactersIgnoringModifiers?.lowercased()) {
+            case ([.command, .option], "r"):
+                if !event.isARepeat { session.setReading(!session.isReading) }
+                return true
+            case ([.command, .option], "s") where session.canMarkSpeakers:
+                session.showingSpeakers = true
+                return true
+            case ([.command, .shift], "e"):
+                session.showingExport = true
+                return true
+            default: break
+            }
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    func updateReadingActions() {
+        guard let session, session.canNavigateEdition, let edition = session.edition else {
+            if !installedActions.isEmpty {
+                setAccessibilityCustomActions(nil)
+                installedActions = []
+            }
+            return
+        }
+        let next = !session.isReading
+        var actions: [(String, (ReaderSession) -> Void)] = [
+            (next ? "切換至閱讀版" : "切換至核對版", { $0.setReading(next) })
+        ]
+        if !edition.questions.isEmpty {
+            actions.append(("上一處待確認", { $0.jumpQuestion(-1) }))
+            actions.append(("下一處待確認", { $0.jumpQuestion(1) }))
+        }
+        if session.canMarkSpeakers {
+            actions.append(("核對講者", { $0.showingSpeakers = true }))
+        }
+        actions.append(("另存閱讀版", { $0.showingExport = true }))
+        let names = actions.map(\.0)
+        guard names != installedActions else { return }
+        installedActions = names
+        // Register stable actions with AppKit. A sheet can open after discovery.
+        setAccessibilityCustomActions(actions.map { name, perform in
+            NSAccessibilityCustomAction(name: name) { [weak self] in
+                guard let session = self?.session, session.canNavigateEdition else { return false }
+                perform(session)
+                return true
+            }
+        })
+    }
+
+    override func copy(_ sender: Any?) {
+        guard let session, session.isReading, let edition = session.edition,
+              edition.segmentCount > 1, !session.selected.isEmpty,
+              let turn = edition.turn(at: session.selection.location, reading: true) else {
+            super.copy(sender)
+            return
+        }
+        let selected = session.selected
+        let tag = "第 \(turn.segment + 1) 段・"
+        let prefix = session.selection.location >= turn.display.location ? tag + turn.label + "：" : tag
+        let copy = selected.hasPrefix("[") && selected.contains("　片段 ") || session.selection.location == 0
+            ? selected : prefix + selected
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(copy, forType: .string)
+    }
+}
+
 struct ReadingText: NSViewRepresentable {
     @ObservedObject var session: ReaderSession
     func makeCoordinator() -> Coordinator { Coordinator(session) }
@@ -13,16 +88,32 @@ struct ReadingText: NSViewRepresentable {
         var visible: NSRange?
         var revision: UUID?
         init(_ session: ReaderSession) { self.session = session }
+        @MainActor @objc func boundsChanged(_ notification: Notification) {
+            guard !syncing, let clip = notification.object as? NSClipView,
+                  let view = clip.documentView as? NSTextView, view.string.utf16.count > 0 else { return }
+            let first = view.characterIndexForInsertion(at: CGPoint(x: 20, y: view.visibleRect.minY + 1))
+            guard first != NSNotFound else { return }
+            session.topOffset = first + offset
+        }
+        @MainActor func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
+            session.focusQuestion(at: offset + charIndex)
+            return true
+        }
         @MainActor func textViewDidChangeSelection(_ notification: Notification) {
             guard !syncing, let view = notification.object as? NSTextView else { return }
             let r = view.selectedRange()
             guard r.location != NSNotFound else { return }
+            session.topOffset = nil
             session.selection = NSRange(location: r.location + offset, length: r.length)
         }
     }
     func makeNSView(context: Context) -> NSScrollView {
-        let scroll = NSTextView.scrollableTextView()
+        let scroll = TranscriptTextView.scrollableTextView()
         let text = scroll.documentView as! NSTextView
+        (text as? TranscriptTextView)?.session = session
+        scroll.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(context.coordinator,
+            selector: #selector(Coordinator.boundsChanged(_:)), name: NSView.boundsDidChangeNotification, object: scroll.contentView)
         text.isEditable = false
         text.isSelectable = true
         text.textContainerInset = NSSize(width: 18, height: 16)
@@ -33,6 +124,7 @@ struct ReadingText: NSViewRepresentable {
     }
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         guard let view = scroll.documentView as? NSTextView else { return }
+        (view as? TranscriptTextView)?.updateReadingActions()
         let range = session.displayRange
         context.coordinator.syncing = true
         defer { context.coordinator.syncing = false }
@@ -41,17 +133,28 @@ struct ReadingText: NSViewRepresentable {
             context.coordinator.highlight = nil
             context.coordinator.visible = range
             context.coordinator.revision = session.revision
-            let chunk = (session.text as NSString).substring(with: range)
+            let chunk = (session.displayText as NSString).substring(with: range)
             let style = NSMutableParagraphStyle()
-            style.lineHeightMultiple = 1.55
+            style.lineHeightMultiple = session.isReading ? 1.23 : 1.55
             let size = max(16, NSFont.preferredFont(forTextStyle: .body).pointSize)
             let attributed = NSMutableAttributedString(string: chunk, attributes: [
                 .font: NSFont.systemFont(ofSize: size), .paragraphStyle: style, .foregroundColor: NSColor.textColor])
             for (pattern, font) in [(#"(?m)^\[\d+:[^\]\n]+\]"#, NSFont.monospacedDigitSystemFont(ofSize: size - 2, weight: .medium)),
-                                    (#"(?m)^[^\s：:\[\]【】]{1,20}[：:]"#, NSFont.systemFont(ofSize: size, weight: .semibold))] {
+                                    (#"(?m)^(?:講者 [0-9]+|[^\s：:\[\]【】]{1,20})[：:]"#, NSFont.systemFont(ofSize: size, weight: .semibold))] {
                 let re = try! NSRegularExpression(pattern: pattern)
                 for m in re.matches(in: chunk, range: NSRange(location: 0, length: attributed.length)) {
                     attributed.addAttribute(.font, value: font, range: m.range)
+                }
+            }
+            if let edition = session.edition, session.hasEdition {
+                for question in edition.questions {
+                    let start = question.span(reading: session.isReading).location
+                    let length = "〔待確認〕".utf16.count
+                    let marker = NSIntersectionRange(range, NSRange(location: start - length, length: length))
+                    if marker.length > 0 {
+                        attributed.addAttribute(.link, value: NSNumber(value: start),
+                            range: NSRange(location: marker.location - range.location, length: marker.length))
+                    }
                 }
             }
             view.textStorage?.setAttributedString(attributed)
@@ -111,6 +214,12 @@ struct TranscriptReader: View {
                         Spacer()
                         Button("搜尋", systemImage: "magnifyingglass") { session.finding = true; Task { @MainActor in focused = true } }.keyboardShortcut("f")
                         Menu("更多") {
+                            if session.hasEdition {
+                                Button(session.isReading ? "切換至核對版" : "切換至閱讀版") {
+                                    session.setReading(!session.isReading)
+                                }.disabled(!session.canNavigateEdition)
+                                Divider()
+                            }
                             Button("快速查看") { quickLook = session.doc.file }
                             Button("重新載入") { viewModel.read(session.job) }
                             Button("打開文字檔") { viewModel.openOutput(for: session.job) }
@@ -127,6 +236,9 @@ struct TranscriptReader: View {
                         }
                     }
                     if !session.message.isEmpty { Text(session.message).font(.callout).textSelection(.enabled).lineLimit(2).help(session.message) }
+                    if let edition = session.edition {
+                        AstraReadingControls(session: session, edition: edition)
+                    }
                     ReadingText(session: session).clipShape(RoundedRectangle(cornerRadius: 8))
                     HStack {
                         if session.pages.count > 1 {
@@ -134,7 +246,11 @@ struct TranscriptReader: View {
                                 ForEach(session.pages.indices, id: \.self) { Text("\($0+1)").tag($0) }
                             }.frame(width: 90)
                         }
-                        Button("校訂選文") { session.editDraft = session.selected; session.editing = true }
+                        Button("校訂選文") {
+                            guard session.prepareOriginal() else { return }
+                            session.editDraft = session.selected
+                            session.editing = true
+                        }
                         Button("復原") { session.undo() }.disabled(!session.canUndo)
                         Button("重做") { session.redo() }.disabled(!session.canRedo)
                         Spacer()
@@ -169,6 +285,7 @@ struct TranscriptReader: View {
             Spacer()
             if session.audio != nil {
                 Button(session.selection.length == 0 ? "聽取此區間…" : "以 Astra 覆聽…") {
+                    guard session.prepareOriginal() else { return }
                     session.stop()
                     session.reviewing = true
                 }.disabled(session.saving || session.job.resolvedOutputCompleteness == .hasGaps)

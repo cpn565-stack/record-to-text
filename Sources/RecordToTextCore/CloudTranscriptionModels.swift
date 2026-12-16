@@ -417,6 +417,9 @@ public extension TranscriptionJob {
             return nil
         }
         let usage = CloudTranscriptionMetadataAggregator.totalUsage(metadata)
+        if snapshot.backendType == .openAI, snapshot.openAI.mode == .deep {
+            return CloudUsageMetadata.astraSummary(usage,partial:metadata.contains { $0.usage?.hasFullAstraUsage != true })
+        }
         if snapshot.backendType == .openAI {
             let reported = usage?.summaryDisplay(modelID: snapshot.requestedModelID) ?? ""
             let incomplete = metadata.contains { $0.usage?.totalTokenCount == nil }
@@ -448,6 +451,9 @@ public extension RecentJobSummary {
             return nil
         }
         let model = effectiveModelIDs?.first ?? modelID
+        if backendType == .openAI, modelID == OpenAIMode.deep.rawValue {
+            return CloudUsageMetadata.astraSummary(cloudUsage,partial:astraUsageIncomplete == true)
+        }
         return cloudUsage?.summaryDisplay(
             modelID: model,
             estimatedCostOverride: cloudEstimatedCostUSD
@@ -456,6 +462,17 @@ public extension RecentJobSummary {
 }
 
 public extension CloudUsageMetadata {
+    var hasFullAstraUsage: Bool {
+        promptTokenCount != nil && candidatesTokenCount != nil && thoughtsTokenCount != nil && totalTokenCount != nil
+    }
+
+    static func astraSummary(_ usage: CloudUsageMetadata?, partial: Bool = false) -> String {
+        func amount(_ n: Int?) -> String { n.map(String.init) ?? "未知" }
+        guard let usage else { return "服務未回報用量" }
+        let detail = "輸入 \(amount(usage.promptTokenCount)) · 輸出 \(amount(usage.candidatesTokenCount))（含推理 \(amount(usage.thoughtsTokenCount))）· 總計 \(amount(usage.totalTokenCount)) tokens"
+        return (partial || !usage.hasFullAstraUsage) ? detail + " · 部分用量未知" : detail
+    }
+
     /// 依據 Google 官方定價（美元 / 1M Tokens）估算任務成本
     func estimatedCostUSD(modelID: String) -> Double? {
         // Gemini 4 models and unknown custom models do not have fixed universal

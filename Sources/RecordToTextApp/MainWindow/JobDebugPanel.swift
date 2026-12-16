@@ -104,6 +104,34 @@ struct ExpandableDebugTextPanel: View {
 }
 
 enum JobDebugClipboard {
+    static func streamMetrics(_ attempt: CloudAttemptDiagnostic) -> String {
+        var fields = [String]()
+        if let seconds = attempt.firstResponseByteSeconds {
+            fields.append(String(format: "首個回應位元組 %.2f 秒", seconds))
+        }
+        if let events = attempt.sseEventCount { fields.append("串流事件 \(events)") }
+        if let bytes = attempt.receivedByteCount { fields.append("接收 \(bytes) bytes") }
+        if let seconds = attempt.completedSeconds { fields.append(String(format: "耗時 %.2f 秒", seconds)) }
+        return fields.joined(separator: "　")
+    }
+
+    static func dump(_ report: AstraTrial.Report) -> String {
+        var lines = ["record-to-text \(bundleVersionLabel) · OpenAI · \(OpenAIMode.deep.rawValue) · 30 秒試轉"]
+        if let attempt = report.attempt {
+            lines.append(attempt.httpStatus.map { "HTTP \($0)" } ?? "未記錄 HTTP 狀態")
+            lines.append(streamMetrics(attempt))
+        }
+        if let failure = report.diagnostic {
+            lines.append(failure.debugSummary)
+            lines.append("請求結果未知")
+        } else if let failure = report.failure {
+            lines.append(failure)
+        } else {
+            lines.append("試轉完成")
+        }
+        return lines.filter { !$0.isEmpty }.joined(separator: "\n")
+    }
+
     static func copy(_ summary: RecentJobSummary) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(dump(summary), forType: .string)
@@ -503,11 +531,25 @@ enum JobDebugClipboard {
             "狀態：\(job.stage == .completed ? job.resolvedOutputCompleteness.completionLabel : job.stage.displayName)"
         ]
         if job.snapshot.backendType == .openAI {
+            if job.snapshot.openAI.mode == .deep { lines.append(job.snapshot.openAI.profile.label) }
             // Restrict clipboard content to application-generated fields and counters.
             for (index, segment) in (job.cloudDiagnostics?.segments ?? []).enumerated() {
                 let statuses = (segment.attempts ?? []).compactMap(\.httpStatus).map(String.init).joined(separator: ", ")
-                lines.append("分段 \(index + 1)　App 發送 \(segment.generationRequestCount ?? 0)　HTTP \(statuses)")
+                var line = "分段 \(index + 1)　App 發送 \(segment.generationRequestCount ?? 0)"
+                if !statuses.isEmpty { line += "　HTTP \(statuses)" }
+                if let failure = segment.failure {
+                    line += "　\(failure.stage.rawValue)　\(failure.category.rawValue)"
+                    if let code = failure.errorChain.first(where: { $0.domain == NSURLErrorDomain }) {
+                        line += "　NSURLErrorDomain:\(code.code)"
+                    }
+                }
+                if let last = segment.attempts?.last, last.responseMode == .openAISSE {
+                    let metrics = streamMetrics(last)
+                    if !metrics.isEmpty { line += "　" + metrics }
+                }
+                lines.append(line)
             }
+            if job.networkRecovery?.resultUnknown == true { lines.append("請求結果未知") }
             return lines.joined(separator: "\n")
         }
         if let failure = job.failure {

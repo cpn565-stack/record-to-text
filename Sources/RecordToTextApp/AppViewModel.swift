@@ -135,12 +135,13 @@ final class AppViewModel: ObservableObject {
         readToken = token
         Task {
             do {
-                let doc = try await Task.detached(priority: .userInitiated) {
+                let (doc, edition) = try await Task.detached(priority: .userInitiated) {
                     guard HistoryOutputResolver.isRegularFile(path) else { throw CocoaError(.fileReadNoSuchFile) }
-                    return try ReadingDocument(file: URL(fileURLWithPath: path))
+                    let doc = try ReadingDocument(file: URL(fileURLWithPath: path))
+                    return (doc, AstraReadingEdition(job: summary, document: doc))
                 }.value
                 guard readToken == token, !isTerminating else { return }
-                let session = ReaderSession(job: summary, document: doc)
+                let session = ReaderSession(job: summary, document: doc, edition: edition)
                 session.activityChanged = { [weak self] in self?.refreshQueueSleep() }
                 reader = session
             } catch {
@@ -151,7 +152,21 @@ final class AppViewModel: ObservableObject {
 
     func mayLeaveReader() -> Bool {
         guard let reader else { return true }
-        guard !reader.saving else { return false }
+        guard !reader.saving, !reader.editing, !reader.reviewing,
+              !reader.showingSpeakers, !reader.showingExport else { return false }
+        if reader.namesPending {
+            let alert = NSAlert()
+            alert.messageText = "講者標記尚未另存"
+            alert.informativeText = "離開後會清除這次標記，原稿保持不變。"
+            alert.addButton(withTitle:"另存閱讀版")
+            alert.addButton(withTitle:"放棄這次標記")
+            alert.addButton(withTitle:"繼續核對")
+            switch alert.runModal() {
+            case .alertFirstButtonReturn: reader.showingExport = true; return false
+            case .alertSecondButtonReturn: break
+            default: return false
+            }
+        }
         if reader.dirty {
             let alert = NSAlert()
             alert.messageText = "校訂尚未另存"
@@ -353,7 +368,7 @@ final class AppViewModel: ObservableObject {
         }
 
         OpenAIAudio.sweep(paths)
-        do { try UpgradeGuard.prepare(paths) } catch {
+        do { try UpgradeGuard.prepare(paths, backupFor:.astra) } catch {
             settingsPersistenceLoadBlocked = true
             glossaryPersistenceLoadBlocked = true
             jobPersistenceLoadBlocked = true
@@ -980,7 +995,12 @@ final class AppViewModel: ObservableObject {
         var changed = false
         for index in jobs.indices where jobs[index].followsQueuedEngine(activeJobID: activeJobID) {
             let previous = jobs[index].snapshot
-            let next = previous.withEngineSettings(settings)
+            var next = previous.withEngineSettings(settings)
+            if previous.backendType == .openAI, previous.openAI.mode == .deep,
+               next.backendType == .openAI, next.openAI.mode == .deep {
+                // A budget or language edit cannot silently replace a queued experiment.
+                next.openAI.preserveAstraSettings(from: previous.openAI)
+            }
             if previous.backendType.recipient != next.backendType.recipient || previous.outputContract != next.outputContract {
                 guard approvedRoutes.contains(jobs[index].id) else { continue }
             }
@@ -1819,6 +1839,7 @@ final class AppViewModel: ObservableObject {
         id: String,
         name: String,
         termsText: String,
+        parsedTerms: [String]? = nil,
         suppressAlert: Bool = false
     ) -> Bool {
         guard let index = glossaryCollection.glossaries.firstIndex(where: { $0.id == id }) else {
@@ -1845,7 +1866,7 @@ final class AppViewModel: ObservableObject {
         }
 
         glossaryCollection.glossaries[index].name = trimmedName
-        glossaryCollection.glossaries[index].terms = TermParser.parse(termsText)
+        glossaryCollection.glossaries[index].terms = parsedTerms ?? TermParser.parse(termsText)
         glossaryCollection.glossaries[index].updatedAt = Date()
         persistGlossaries()
         return true
@@ -1929,8 +1950,8 @@ final class AppViewModel: ObservableObject {
         }
     }
 
-    func updateCommonTerms(_ termsText: String) {
-        glossaryCollection.commonTerms = TermParser.parse(termsText)
+    func updateCommonTerms(_ termsText: String, parsedTerms: [String]? = nil) {
+        glossaryCollection.commonTerms = parsedTerms ?? TermParser.parse(termsText)
         persistGlossaries()
     }
 
@@ -2207,6 +2228,8 @@ final class AppViewModel: ObservableObject {
     @Published var reviewID: UUID? { didSet { refreshQueueSleep() } }
     @Published private(set) var batchPreview: [OpenAIPreview] = []
     @Published private(set) var confirmingAudio = false { didSet { refreshQueueSleep() } }
+    @Published private(set) var astraTrial: AstraTrial?
+    @Published private(set) var trialState: AstraTrialState = .ready
     private var previewTask: Task<Void,Never>?
     private var previewID: UUID?
     private var grants = [UUID:OpenAIExecution]()
@@ -2221,10 +2244,25 @@ final class AppViewModel: ObservableObject {
         previewKey = nil
         previewTask?.cancel()
         previewTask = nil
+        astraTrial = nil
+        trialState = .ready
         batchPreview = []
         confirmingAudio = false
         grants.removeAll()
         manualDrainRequested = false
+    }
+
+    private func audioTool(_ component: RuntimeComponent, settings: AppSettings) throws -> URL {
+        try RuntimeEnvironment.resolveComponent(component, paths: paths, settings: settings,
+            bundledHelperURL: bundledHelperURL, bundledFFmpegURL: bundledFFmpegURL,
+            bundledFFprobeURL: bundledFFprobeURL, includeSystemAudioTools: includeSystemAudioTools,
+            fileManager: fileManager)
+    }
+
+    private func preparePreview(_ job: TranscriptionJob, ffprobe: URL) async throws -> OpenAIPreview {
+        let paths = paths
+        let worker = Task.detached { try await OpenAIPreview.prepare(job, paths: paths, ffprobe: ffprobe) }
+        return try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
     }
 
     private func previewAudioBatch() {
@@ -2237,7 +2275,7 @@ final class AppViewModel: ObservableObject {
             isRunnable($0) && $0.snapshot.backendType == .openAI
         }
         guard selected.first?.id == first else { return }
-        let token = UUID(), paths = paths, options = settings.openAI
+        let token = UUID(), options = settings.openAI
         previewID = token
         previewOptions = options
         previewKey = keyGeneration
@@ -2249,11 +2287,8 @@ final class AppViewModel: ObservableObject {
                     guard job.snapshot.openAI.mode == .standard || options.enableDeep else {
                         throw OpenAIPreview.Disabled()
                     }
-                    let ffprobe = try RuntimeEnvironment.resolveComponent(.ffprobe, paths: paths, settings: runtimeSettings(for: job.snapshot),
-                        bundledHelperURL: bundledHelperURL, bundledFFmpegURL: bundledFFmpegURL, bundledFFprobeURL: bundledFFprobeURL,
-                        includeSystemAudioTools: includeSystemAudioTools, fileManager: fileManager)
-                    let worker = Task.detached { try await OpenAIPreview.prepare(job, paths: paths, ffprobe: ffprobe) }
-                    let row = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
+                    let ffprobe = try audioTool(.ffprobe, settings: runtimeSettings(for: job.snapshot))
+                    let row = try await preparePreview(job, ffprobe: ffprobe)
                     try Task.checkCancellation()
                     rows.append(row)
                 }
@@ -2267,14 +2302,130 @@ final class AppViewModel: ObservableObject {
         }
     }
 
+    private var confirmedPreviewKey: String? {
+        guard confirmingAudio, !isTerminating, reviewID == nil, !isUnsuccessfulCleanupRunning,
+              !keyBusy, previewKey == keyGeneration, previewOptions == settings.openAI else { return nil }
+        return openAIKey
+    }
+
+    func currentAstraVocabulary() throws -> PromptBuildResult { try buildPrompt() }
+
+    /// Re-probe the same source before replacing exactly one unsubmitted
+    /// snapshot. A canceled sheet, another edit or a changed key wins the race.
+    func reviseAstra(_ row: OpenAIPreview, profile: AstraProfile, terms: [String],
+                     references: AstraReferences?, useCurrentSources: Bool = false) async throws {
+        guard let token = previewID, confirmedPreviewKey != nil, astraTrial == nil,
+              !hasActiveJob, settings.openAI.enableDeep, row.scope.snapshot.openAI.mode == .deep,
+              let job = jobs.first(where: { isRunnable($0) && row.scope.matches($0) }),
+              batchPreview.contains(where: { $0.scope == row.scope }) else { throw OpenAIError.authorization }
+        var revised = job
+        if job.canUpdateQueuedEngine(activeJobID:activeJobID) {
+            let current = useCurrentSources ? try buildPrompt() : nil
+            guard current == nil || current?.terms == terms else { throw OpenAIError.authorization }
+            revised.snapshot = try job.snapshot.revisingAstra(profile:profile, terms:terms, references:references,
+                                                               sources:current?.sources)
+            revised.keepQueuedEngine = true
+        } else {
+            var shorter = job.snapshot.openAI.profile
+            guard row.scope.resume != nil, shorter.segmentSeconds > 300 else { throw OpenAIError.authorization }
+            shorter.segmentSeconds = 300
+            guard profile == shorter, terms == job.snapshot.terms, references == job.snapshot.openAI.references
+            else { throw OpenAIError.authorization }
+            revised.snapshot.openAI.profile = shorter
+        }
+        let ffprobe = try audioTool(.ffprobe, settings: runtimeSettings(for: revised.snapshot))
+        let fresh = try await preparePreview(revised, ffprobe: ffprobe)
+        try Task.checkCancellation()
+        guard token == previewID, confirmedPreviewKey != nil, astraTrial == nil, !hasActiveJob,
+              fresh.scope.identity == row.scope.identity, fresh.scope.range == row.scope.range,
+              let i = jobs.firstIndex(where: { $0 == job && isRunnable($0) }),
+              let p = batchPreview.firstIndex(where: { $0.scope == row.scope }) else { throw OpenAIError.authorization }
+        grants[job.id] = nil
+        previewID = UUID()
+        runScope[job.id] = revised
+        jobs[i] = revised
+        batchPreview[p] = fresh
+        persistJobs()
+    }
+
+    func previewAstraTrial(_ id: UUID) {
+        guard astraTrial == nil, confirmingAudio, let row = batchPreview.first(where: { $0.id == id }),
+              row.canTrial else { return }
+        do {
+            astraTrial = try AstraTrial(scope: row.scope, pending: row.pending)
+            trialState = .ready
+        } catch {
+            cancelAudioBatch()
+            alert = UserFacingAlert(title: "無法準備試轉", message: error.localizedDescription)
+        }
+    }
+
+    func selectTrialStart(_ startMS: Int) {
+        guard case .ready = trialState else { return }
+        try? astraTrial?.select(startMS: startMS)
+    }
+
+    func returnToBatchPreview() {
+        guard !trialState.isRunning else { return }
+        astraTrial = nil
+        trialState = .ready
+    }
+
+    func cancelAstraTrial() {
+        guard trialState.isRunning else { return }
+        previewTask?.cancel()
+        trialState = .stopped("已取消試轉。若 OpenAI 已收到請求，仍可能計費。")
+    }
+
+    private func validTrialJob(_ trial: AstraTrial) -> TranscriptionJob? {
+        guard settings.openAI.enableDeep, confirmedPreviewKey != nil, !hasActiveJob,
+              let job = jobs.first(where: { $0.id == trial.scope.id }),
+              isRunnable(job), trial.scope.matches(job) else { return nil }
+        return job
+    }
+
+    func confirmAstraTrial() {
+        guard case .ready = trialState, let trial = astraTrial, let token = previewID else { return }
+        guard let key = confirmedPreviewKey, let job = validTrialJob(trial) else {
+            trialState = .stopped("工作、設定或金鑰已變更。請關閉後重新開始，核對傳送內容。")
+            return
+        }
+        let client = OpenAIClient(key: key, transport: openAITransport, allowance: .init(settings.openAI.budgetUSD))
+        trialState = .running
+        previewTask = Task {
+            do {
+                let local = runtimeSettings(for: trial.scope.snapshot)
+                let ffprobe = try audioTool(.ffprobe, settings: local)
+                if trial.scope.resume != nil {
+                    let fresh = try await preparePreview(job, ffprobe: ffprobe)
+                    guard fresh.scope == trial.scope, fresh.pending.contains(where: {
+                        $0.start <= trial.clip.start && trial.clip.end <= $0.end
+                    }) else { throw OpenAIError.authorization }
+                }
+                let ffmpeg = try audioTool(.ffmpeg, settings: local)
+                let report = try await trial.run(paths: paths, ffmpeg: ffmpeg, ffprobe: ffprobe, client: client) {
+                    guard self.previewID == token, self.trialState.isRunning, self.validTrialJob(trial) != nil
+                    else { throw OpenAIError.authorization }
+                }
+                guard !Task.isCancelled, previewID == token else { return }
+                guard validTrialJob(trial) != nil else {
+                    trialState = .stopped("工作或設定已變更。這次試轉可能已計費，請重新核對。")
+                    return
+                }
+                trialState = .finished(report)
+            } catch {
+                guard !Task.isCancelled, previewID == token else { return }
+                trialState = .stopped("尚未送出試轉。" + error.localizedDescription)
+            }
+        }
+    }
+
     func confirmAudioBatch() {
-        guard confirmingAudio, !batchPreview.isEmpty else { return }
+        guard confirmingAudio, astraTrial == nil, !batchPreview.isEmpty else { return }
         let rows = batchPreview.filter { row in
             jobs.contains { isRunnable($0) && row.scope.matches($0) }
         }
-        guard !rows.isEmpty, !isTerminating, reviewID == nil,
-              !isUnsuccessfulCleanupRunning, !keyBusy, let key = openAIKey, previewKey == keyGeneration,
-              previewOptions == settings.openAI, nextRunnableJobID == rows.first?.id
+        guard !rows.isEmpty, let key = confirmedPreviewKey, nextRunnableJobID == rows.first?.id
         else {
             cancelAudioBatch()
             alert = UserFacingAlert(title: "工作或設定已變更", message: "請重新開始，核對本次傳送內容。")
@@ -2287,8 +2438,20 @@ final class AppViewModel: ObservableObject {
         cancelAudioBatch()
         runScope = approved
         authorizedContinuations = continuations
-        let client = OpenAIClient(key: key, transport: openAITransport, allowance: .init(settings.openAI.budgetUSD))
-        for row in rows { grants[row.id] = OpenAIExecution(scope: row.scope, client: client, pending: row.pending) }
+        let generation = keyGeneration, cap = settings.openAI.budgetUSD
+        let allowance = OpenAIAllowance(cap)
+        for row in rows {
+            // Retry and split attempts share the batch allowance. An old client
+            // cannot issue further POSTs after key or spending approval changes.
+            let client = OpenAIClient(key:key,transport:openAITransport,allowance:allowance,authorizePost: { @MainActor [weak self] in
+                guard let self, !self.isTerminating, !self.keyBusy, self.keyGeneration == generation,
+                      self.settings.openAI.budgetUSD == cap, self.activeJobID == row.id,
+                      !self.cancellationRequested.contains(row.id), self.jobs.contains(where: row.scope.matches),
+                      row.scope.snapshot.openAI.mode == .standard || self.settings.openAI.enableDeep
+                else { throw OpenAIError.authorization }
+            })
+            grants[row.id] = OpenAIExecution(scope: row.scope, client: client, pending: row.pending)
+        }
         manualDrainRequested = true
         scheduleQueueIfNeeded()
     }
@@ -2299,7 +2462,7 @@ final class AppViewModel: ObservableObject {
             !isTerminating && !jobPersistenceLoadBlocked && !keyBusy
     }
     func review(_ session: ReaderSession, id: UUID, keywords: [String], background: String) async throws -> AstraReview {
-        guard canReview, session === reader, session.reviewing, let source = session.audio,
+        guard canReview, session === reader, session.reviewing, !session.isReading, let source = session.audio,
               let identity = session.recording, let clip = session.interval, let key = openAIKey else { throw OpenAIError.authorization }
         reviewID = id
         defer { if reviewID == id { reviewID = nil } }
@@ -2314,14 +2477,8 @@ final class AppViewModel: ObservableObject {
         var local = settings
         local.backendType = .openAI
         // Clip review never performs the full transcript's OpenCC conversion.
-        func tool(_ component: RuntimeComponent) throws -> URL {
-            try RuntimeEnvironment.resolveComponent(component, paths: paths, settings: local,
-                bundledHelperURL: bundledHelperURL, bundledFFmpegURL: bundledFFmpegURL,
-                bundledFFprobeURL: bundledFFprobeURL, includeSystemAudioTools: includeSystemAudioTools,
-                fileManager: fileManager)
-        }
         let data = try await OpenAIAudio.prepareReview(source: source, identity: identity, clip: clip,
-            ffmpeg: tool(.ffmpeg), ffprobe: tool(.ffprobe), paths: paths)
+            ffmpeg: audioTool(.ffmpeg, settings: local), ffprobe: audioTool(.ffprobe, settings: local), paths: paths)
         try await Task.detached { try doc.verify() }.value
         try check()
         let client = OpenAIClient(key: key, transport: openAITransport, allowance: .init(options.budgetUSD))
@@ -3417,6 +3574,7 @@ final class AppViewModel: ObservableObject {
                 glossaryName: intake.glossaryName,
                 terms: promptResult.terms,
                 prompt: promptResult.prompt,
+                termSources: promptResult.sources,
                 cloudRecordingContext: intake.recordingContext,
                 outputLocationMode: batchSettings.outputLocationMode,
                 outputDirectory: outputDirectory,
@@ -3713,7 +3871,6 @@ final class AppViewModel: ObservableObject {
         }
         let cancellationArrivedTooLate = cancellationRequested.contains(id)
             if let index = jobs.firstIndex(where: { $0.id == id }) {
-                jobs[index].stage = .completed
                 jobs[index].outputCompleteness = result.containsSkippedAudio ? .hasGaps : .complete
                 jobs[index].progressCurrent = nil
                 jobs[index].progressTotal = nil
@@ -3758,6 +3915,7 @@ final class AppViewModel: ObservableObject {
                 } else {
                     jobs[index].failure = nil
                 }
+                jobs[index].stage = .completed
                 appendCloudResultSummary(result, to: index)
                 let duration = Self.durationFormatter.string(from: result.duration) ?? "—"
                 if !result.incompleteCloudSegmentIndices.isEmpty {

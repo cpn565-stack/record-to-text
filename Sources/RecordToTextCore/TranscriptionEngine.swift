@@ -36,6 +36,9 @@ public struct PipelineExecutionError: LocalizedError {
     }
 
     public var errorDescription: String? {
+        if let recovery = networkRecovery, recovery.stopReason == .resultUnknown {
+            return (recovery.lastFailure?.openAIMessage ?? "") + recovery.message
+        }
         if underlying is CloudSegmentExecutionError { return underlying.localizedDescription }
         return failureDiagnostic?.userMessage ?? underlying.localizedDescription
     }
@@ -527,21 +530,20 @@ public final class TranscriptionEngine {
                     update(.log(level: "info", message: "靜音分析統計：\(silenceAnalysisCache.metricsSummary)"))
                 }
             }
+            let cloudResult: PipelineResult?
             switch job.snapshot.backendType {
             case .openAI:
                 guard let openAI, let verified = job.verifiedRecording, openAI.scope.matches(job),
                       try OpenAIScope(job: job, duration: sourceMetadata.duration, identity: verified) == openAI.scope
                 else { throw OpenAIError.authorization }
-                let result = try await runCloudPipeline(job: job, startedAt: startedAt, sourceURL: processingSource,
+                cloudResult = try await runCloudPipeline(job: job, startedAt: startedAt, sourceURL: processingSource,
                     workingDirectory: workingDirectory, outputDirectory: outputDirectory, metadata: metadata,
                     currentStage: currentStage, serviceDisplay: "OpenAI", modelDisplay: job.snapshot.openAI.mode.label,
-                    update: update, silenceAnalysisCache: silenceAnalysisCache) { [runtime] audio, start, end, _, _ in
-                        try await openAI.transcribe(url: audio, start: start, end: end, runtime: runtime)
+                    update: update, silenceAnalysisCache: silenceAnalysisCache) { [runtime] audio, start, end, _, _, recent in
+                        try await openAI.transcribe(url: audio, start: start, end: end, runtime: runtime, recent: recent)
                     }
-                if let persistCompletion { shouldKeepWorkingDirectory = !(await persistCompletion(result)) }
-                return result
             case .googleAIStudio:
-                let result = try await runGoogleAIStudioPipeline(
+                cloudResult = try await runGoogleAIStudioPipeline(
                     job: job,
                     startedAt: startedAt,
                     sourceURL: processingSource,
@@ -552,10 +554,8 @@ public final class TranscriptionEngine {
                     update: update,
                     silenceAnalysisCache: silenceAnalysisCache
                 )
-                if let persistCompletion { shouldKeepWorkingDirectory = !(await persistCompletion(result)) }
-                return result
             case .vertexAI:
-                let result = try await runVertexAIPipeline(
+                cloudResult = try await runVertexAIPipeline(
                     job: job,
                     startedAt: startedAt,
                     sourceURL: processingSource,
@@ -566,9 +566,19 @@ public final class TranscriptionEngine {
                     update: update,
                     silenceAnalysisCache: silenceAnalysisCache
                 )
+            case .localQwen: cloudResult = nil
+            }
+            if let result = cloudResult {
+                // The app verifies the output and attaches its evidence here.
+                // Never report completion while that check is still pending.
                 if let persistCompletion { shouldKeepWorkingDirectory = !(await persistCompletion(result)) }
+                if !shouldKeepWorkingDirectory {
+                    update(.log(level: "info", message: result.incompleteCloudSegmentIndices.isEmpty
+                        ? "轉錄完成！已儲存至：\(result.outputURL.lastPathComponent)"
+                        : "其餘片段已完成，未完成片段已在稿件中標記。已儲存至：\(result.outputURL.lastPathComponent)"))
+                    update(.stage(.completed))
+                }
                 return result
-            case .localQwen: break
             }
 
             if job.resumeFromRecoveryDirectory != nil,
@@ -1428,7 +1438,7 @@ public final class TranscriptionEngine {
             modelDisplay: modelDisplay,
             update: update,
             silenceAnalysisCache: silenceAnalysisCache
-        ) { audioFileURL, timeOffset, timeEnd, segmentLabel, speakerRoster in
+        ) { audioFileURL, timeOffset, timeEnd, segmentLabel, speakerRoster, _ in
             try await self.transcribeGoogleAIStudioWithStatus(
                 audioFileURL: audioFileURL,
                 job: job,
@@ -1656,7 +1666,7 @@ public final class TranscriptionEngine {
                     update: update
                 )
             },
-            transcribe: { audioFileURL, timeOffset, timeEnd, segmentLabel, speakerRoster in
+            transcribe: { audioFileURL, timeOffset, timeEnd, segmentLabel, speakerRoster, _ in
                 try await self.transcribeVertexSegmentWithFailover(
                     audioFileURL: audioFileURL,
                     job: job,
@@ -2263,7 +2273,7 @@ public final class TranscriptionEngine {
     }
 
     func cloudSegmentLimit(for job: TranscriptionJob) -> TimeInterval {
-        job.snapshot.backendType == .openAI ? min(maximumASRSegmentDuration, job.snapshot.openAI.mode.limit) : maximumASRSegmentDuration
+        job.snapshot.backendType == .openAI ? min(maximumASRSegmentDuration, job.snapshot.openAI.segmentLimit) : maximumASRSegmentDuration
     }
 
     private func makeCloudSegmentPlan(
@@ -2439,12 +2449,14 @@ public final class TranscriptionEngine {
             _ timeOffset: Double,
             _ timeEnd: Double,
             _ segmentLabel: String,
-            _ speakerRoster: SpeakerRoster
+            _ speakerRoster: SpeakerRoster,
+            _ recent: [Int]
         ) async throws -> CloudTranscriptionResult
     ) async throws -> PipelineResult {
         let fileManager = FileManager.default
         let segmentLimit = cloudSegmentLimit(for: job)
         let openAI = job.snapshot.backendType == .openAI
+        let carryTerms = openAI && job.snapshot.openAI.mode == .deep && job.snapshot.openAI.references?.carryTerms == true
         let validationPrompt = openAI ? job.snapshot.cloudRecordingContext : job.snapshot.prompt
         let validationTerms = job.snapshot.terms
         let validationContext = try CloudRecordingContext.referenceBlock(job.snapshot.cloudRecordingContext)
@@ -2583,6 +2595,10 @@ public final class TranscriptionEngine {
                 segmentManifest.segments[segmentIndex - 1].cloudMetadata =
                     reusable.metadata
                 segmentManifest.segments[segmentIndex - 1].reusedFromCheckpoint = true
+                if carryTerms {
+                    let refs = AstraPriorSegment.inputs(segmentManifest.segments,before:segmentIndex-1)
+                    segmentManifest.segments[segmentIndex-1].astraPrior = refs
+                }
                 if !openAI {
                     speakerRoster.observe(transcript: checked.text, segmentIndex: segmentIndex, knownTerms: job.snapshot.terms)
                 }
@@ -2798,12 +2814,18 @@ public final class TranscriptionEngine {
                 let cloudStart = ContinuousClock.now
                 let result: CloudTranscriptionResult
                 do {
+                    let recent = carryTerms ? try AstraPriorSegment.terms(segmentManifest.segments, before: zeroBasedIndex,
+                                                                          vocabulary:TermParser.merge([job.snapshot.terms])) : []
+                    if carryTerms {
+                        let refs = AstraPriorSegment.inputs(segmentManifest.segments,before:zeroBasedIndex)
+                        segmentManifest.segments[zeroBasedIndex].astraPrior = refs
+                    }
                     result = try await CloudDiagnosticContext.$current.withValue(diagnosticCollector) {
                         try await CloudNetworkContext.$current.withValue(network) {
                         try await CloudBudgetContext.$current.withValue(budget) {
                             try budget.checkRemaining(stage: "transcribe")
                             return try await transcribe(
-                                audioURL, absoluteStart, record.endSeconds, segmentLabel, speakerRoster
+                                audioURL, absoluteStart, record.endSeconds, segmentLabel, speakerRoster, recent
                             )
                         }
                         }
@@ -3013,7 +3035,16 @@ public final class TranscriptionEngine {
                 )
                 try? writeSegmentManifest(segmentManifest, to: segmentManifestURL)
                 throw CancellationError()
-            } catch {
+            } catch let cause {
+                // Keep one typed reason for the event, checkpoint and UI. A
+                // dispatched OpenAI POST is never retried by network recovery.
+                let error: Error
+                if openAI, let uncertain = cause as? OpenAIResultUnknown {
+                    network.noteFailure(uncertain.diagnostic, generation: true)
+                    error = network.exhausted(.resultUnknown)
+                } else {
+                    error = cause
+                }
                 captureFailure(error, outcome: Self.isExplicitGoogleSafetyBlock(error) ? .blocked : .failed)
                 if Self.isExplicitGoogleSafetyBlock(error) {
                     segmentManifest.segments[segmentIndex - 1].diagnostic = diagnosticCollector.snapshot(
@@ -3055,14 +3086,7 @@ public final class TranscriptionEngine {
                     error: error,
                     to: workingDirectory
                 )
-                if openAI {
-                    if error as? OpenAIError == .unknown {
-                        throw CloudNetworkRecoveryExhausted(recovery: .init(state: .paused, stopReason: .unknown,
-                            waitedSeconds: 0, remainingWaitSeconds: 0, segmentIndex: segmentIndex, segmentCount: totalSegments,
-                            completedSegmentCount: segmentManifest.segments.filter { $0.completedEventCount == 1 }.count, resultUnknown: true))
-                    }
-                    throw error
-                }
+                if openAI { throw error }
                 throw CloudSegmentExecutionError(segmentIndex: segmentIndex, segmentCount: totalSegments,
                     underlying: error, diagnostic: CloudFailureDiagnostic.classify(error,
                         stage: .init(rawValue: budget.stage) ?? .unknown))
@@ -3207,15 +3231,6 @@ public final class TranscriptionEngine {
             publicationResult: { .init(outputURL: $0, rawOutputURL: nil, duration: Date().timeIntervalSince(startedAt), containsSkippedAudio: !blockedSegments.isEmpty, cloudSegmentMetadata: segmentMetadata, incompleteCloudSegmentIndices: blockedSegments.map(\.segmentIndex), recoveryDirectory: gapRecoveryDirectory, cloudDiagnostics: cloudDiagnostics, evidence: evidence) }
         )
 
-        update(
-            .log(
-                level: "info",
-                message: blockedSegments.isEmpty
-                    ? "轉錄完成！已儲存至：\(finalOutputURL.lastPathComponent)"
-                    : "其餘片段已完成，未完成片段已在稿件中標記。已儲存至：\(finalOutputURL.lastPathComponent)"
-            )
-        )
-        update(.stage(.completed))
         return PipelineResult(
             outputURL: finalOutputURL,
             rawOutputURL: nil,
@@ -3594,7 +3609,10 @@ extension TranscriptionEngine {
             )
         }
 
-        for i in recoveredRecords.indices { recoveredRecords[i].transcriptHash = sourceManifest.segments[i].transcriptHash }
+        for i in recoveredRecords.indices {
+            recoveredRecords[i].transcriptHash = sourceManifest.segments[i].transcriptHash
+            recoveredRecords[i].astraPrior = sourceManifest.segments[i].astraPrior
+        }
         var recoveredManifestValue = AudioSegmentManifest(
             schemaVersion: sourceManifest.schemaVersion,
             jobID: sourceManifest.jobID,

@@ -94,6 +94,7 @@ public final class PrivateJobLease {
                 reusedFromCheckpoint:row.reusedFromCheckpoint,splitDepth:row.splitDepth,rootSegmentID:row.rootSegmentID,
                 deadlineReason:row.deadlineReason,diagnostic:row.diagnostic)
             copy.transcriptHash = row.transcriptHash
+            copy.astraPrior = row.astraPrior
             manifest.segments[i] = copy
         }
         guard !parts.isEmpty else { return }

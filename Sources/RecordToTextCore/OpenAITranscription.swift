@@ -9,9 +9,9 @@ public struct OpenAIScope: Identifiable, Sendable, Equatable {
     public let range: AudioRange
     public let slice: TranscriptionSourceSlice?
     public let resume: String?
-    public var count: Int { max(1,Int(ceil(Double(range.duration) / 1000 / snapshot.openAI.mode.limit))) }
+    public var count: Int { max(1,Int(ceil(Double(range.duration) / 1000 / snapshot.openAI.segmentLimit))) }
     public var terms: [String] { TermParser.merge([snapshot.terms]) }
-    public var inputEstimate: Int { 1000 + terms.joined().utf8.count + snapshot.cloudRecordingContext.utf8.count }
+    public let inputEstimate: Int
     public var estimate: Decimal {
         let mode = snapshot.openAI.mode
         return OpenAIPricing.usd(mode, ms: range.duration, input: inputEstimate * count, output: count * 5000)
@@ -31,10 +31,18 @@ public struct OpenAIScope: Identifiable, Sendable, Equatable {
         source = job.sourceURL
         self.identity = identity
         try Self.validateFields(snapshot)
+        if snapshot.openAI.mode == .deep {
+            let length = min(range.duration, snapshot.openAI.profile.segmentSeconds * 1000)
+            inputEstimate = try AstraRequest.transcription(snapshot: snapshot, ms: length).inputEstimate
+                + (snapshot.openAI.references?.carryTerms == true ? 2048 : 0)
+        } else {
+            inputEstimate = 0
+        }
     }
 
     public static func validateFields(_ snapshot: JobSnapshot) throws {
         _ = try CloudRecordingContext.validated(snapshot.cloudRecordingContext)
+        if snapshot.openAI.mode == .deep, !snapshot.openAI.profile.supported { throw OpenAIError.parameters }
         if snapshot.openAI.mode == .standard {
             guard snapshot.terms.allSatisfy({ $0.rangeOfCharacter(from: .init(charactersIn:"<>\r\n\0")) == nil })
             else { throw OpenAIError.keywords }
@@ -59,7 +67,7 @@ public struct OpenAIExecution: Sendable {
         self.client = client
     }
 
-    func transcribe(url: URL, start: Double, end: Double, runtime: ResolvedRuntime) async throws -> CloudTranscriptionResult {
+    func transcribe(url: URL, start: Double, end: Double, runtime: ResolvedRuntime, recent: [Int] = []) async throws -> CloudTranscriptionResult {
         guard let range = AudioRange(Int((start*1000).rounded()),Int((end*1000).rounded())),
               range.start >= scope.range.start, range.end <= scope.range.end,
               allowed.contains(where: { $0.start <= range.start && range.end <= $0.end }),
@@ -68,10 +76,11 @@ public struct OpenAIExecution: Sendable {
         let snapshot = scope.snapshot
         do {
             let data = try await OpenAIAudio.validated(url, ms: range.duration, ffmpeg: runtime.ffmpeg,
-                                                       ffprobe: runtime.ffprobe, mode: snapshot.openAI.mode)
+                                                       ffprobe: runtime.ffprobe, mode: snapshot.openAI.mode,
+                                                       profile: snapshot.openAI.profile)
             switch snapshot.openAI.mode {
             case .standard: return try await client.standard(data, snapshot: snapshot, range: range, budget: budget)
-            case .deep: return try await client.deep(data, snapshot: snapshot, range: range, budget: budget)
+            case .deep: return try await client.deep(data, snapshot: snapshot, range: range, budget: budget, recent: recent)
             }
         } catch OpenAIError.size {
             throw CloudOutputTruncatedError(partialText: "", effectiveModelID: snapshot.requestedModelID)

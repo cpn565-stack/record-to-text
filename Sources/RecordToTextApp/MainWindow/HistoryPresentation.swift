@@ -39,7 +39,8 @@ struct HistoryRowPresentation: Equatable {
         glossary = job.snapshot.glossaryName
         usage = job.cloudTokenSummary
         duration = JobModelDisplayHelper.formattedDuration(startedAt: job.startedAt, completedAt: job.completedAt)
-        thinking = JobModelDisplayHelper.thinkingBadgeText(for: job.snapshot)
+        thinking = job.snapshot.backendType == .openAI && job.snapshot.openAI.mode == .deep
+            ? job.snapshot.openAI.profile.label : JobModelDisplayHelper.thinkingBadgeText(for: job.snapshot)
         recordingContext = job.snapshot.cloudRecordingContext.isEmpty ? nil : job.snapshot.cloudRecordingContext
         termCount = job.snapshot.terms.count
     }
@@ -58,7 +59,7 @@ struct HistoryRowPresentation: Equatable {
         glossary = summary.glossaryName
         usage = summary.cloudTokenSummary
         duration = JobModelDisplayHelper.formattedDuration(startedAt: summary.startedAt, completedAt: summary.completedAt)
-        thinking = nil
+        thinking = summary.astraProfile?.label
         recordingContext = nil
         termCount = nil
     }

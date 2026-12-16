@@ -2,7 +2,7 @@
 
 會議錄音 → 台灣繁體逐字稿。
 
-0.2.2（本機開發 build 33）支援 Apple Silicon。詳見 [第一次試用與交付範圍](docs/development-0.2.2-33.md)、[離線驗收對照](docs/acceptance-0.2.2-33.md) 及 [OpenAI 服務與費用](docs/openai-contracts-2026-12-12.md)。
+0.2.2（本機開發 build 37）支援 Apple Silicon。詳見 [本版更新](CHANGELOG.md)、[第 37 版試用與回退](docs/astra-quality-acceptance-2026-12-15.md) 及 [OpenAI 服務與費用](docs/openai-contracts-2026-12-12.md)。
 
 匯入 M4A、MP3、WAV、AAC 或 FLAC，確認引擎、詞彙、輸出位置後手動開始。輸出為 UTF-8 TXT。歷史列可用「閱讀逐字稿」搜尋、核對原音、編輯並另存校訂副本。原稿和原音保留。
 
@@ -121,7 +121,13 @@ open /path/to/record-to-text.app
 - 本機管線：`ffprobe → ffmpeg → Qwen ASR helper → OpenCC → 原子寫入 TXT`。
 - Google 管線使用 `ffprobe → ffmpeg 壓縮／分段 → Gemini API → OpenCC → 原子寫入 TXT`。
 - Google 模型選單提供 Gemini 4 系列：**Gemini 4 Neon**（`gemini-4-neon`，預設，思考強度預設高 `high`）、**Gemini 4 Hydrogen**（`gemini-4-hydrogen`，預設極高 `xhigh`）、**Gemini 4 Carbon**（`gemini-4-carbon`）與 **Gemini 4 Argon**（`gemini-4-argon`），AI Studio 與 Vertex AI 皆可選用，設定頁仍保留自訂模型 ID 輸入。Neon 與 Hydrogen 支援低／中／高／極高，Carbon 與 Argon 支援低／中／高；各模型分別記住強度並跨後端共用，重開 App 後保留。Neon 與 Hydrogen 的 Vertex Location 支援 `global`、`us`、`eu`。既有設定使用舊版 Gemini 3.x 預設時會自動遷移至 Neon。詳見 [Hydrogen 支援說明](docs/gemini-4-hydrogen-support-2026-11-13.md)。
-- Google 與 GPT-Transcribe 每段最多 20 分鐘，Astra 深度轉錄每段最多 15 分鐘。實際長度依切點調整。一般稿的時間來自切段，深度稿的講者代號只在該段有效。
+- Google 與 GPT-Transcribe 每段最多 20 分鐘。Astra 深度預設每段最多 5 分鐘，另可試驗 10 或 15 分鐘。實際長度依切點調整。一般稿的時間來自切段，深度稿的講者代號只在該段有效。
+- **直接讀既有 Astra 稿**　在「最近完成」開啟「閱讀逐字稿」。核驗過的原稿預設顯示閱讀版，可切回核對版、跳到待確認的位置或逐段確認講者。要保留排版和姓名，請「另存閱讀版…」。閱讀、跳轉和另存不會送出請求。
+- 點入正文後，按 ⌥⌘R 切換檢視，按 ⌥⌘↑／↓ 前往上一處或下一處待確認，按 ⌥⌘S 核對講者，按 ⇧⌘E 開啟另存閱讀版。另存失敗時請保留視窗，依提示更換檔名或位置後再試。
+- **只改一筆錄音**　在批次預覽選「詞彙與設定…」。可核對詞界及來源，改用會議版 v2，分別選擇推理強度、分段上限、延續已核准詞彙或提示講者候選。「只套用這筆」更新預覽。共用詞庫與其他工作保持原設定。若要讓之後的新錄音沿用規則、強度和分段，請在設定的 OpenAI 轉錄模式下調整。
+- Astra 深度轉錄及選段覆聽採串流接收。選段覆聽仍限 1 至 900 秒。連線中斷且結果未知時，請先核對用量，再決定是否手動重試。已核對的舊版長段可沿用，重試只切分未完成的範圍。
+- **先試轉 30 秒**　選用 Astra 深度轉錄後，按「開始」或「重試」，在錄音旁按「預覽 30 秒試轉…」。選擇待轉範圍並調整起點，核對時間、詞彙、背景和費用。只有按「只送出這 30 秒」才會傳送，最多一次。至少要有一段連續 30 秒的待轉音訊。
+- 試轉結果僅顯示在視窗中。只想測試時按「關閉」，工作仍待轉。若要正式轉錄，按「返回批次確認」並重新核對整批。試轉和正式轉錄各自計算限額，正式轉錄會重送試轉過的音訊，可能再次計費。
 - 雲端中斷時，已完成的部分稿可在復原掃描取回。選擇重送時，只有通過原音、段落文字、工作關係與輸出格式核對的片段才會沿用。舊資料缺少證據時可取回部分稿或另建工作。重新加入原音會從頭轉錄，可能再次計費。
 - Apple Silicon：MLX-Audio helper；Prompt 走 `system_prompt`，不支援則 fail closed。
 - 設定與詞庫存為 JSON。中斷時，`Temp-Recovery` 可保留本機處理所需的復原資料或雲端部分稿。原音不會被修改。
@@ -240,7 +246,7 @@ swift test
 
 ## 執行
 
-**先保護現有資料。** 同一 macOS 帳號的開發版和日用版共用工作紀錄，首次啟動可能寫回資料。建議先用獨立測試帳號，保留舊版與備份，詳見[試用與回退](docs/development-0.2.2-33.md)。
+**先保護現有資料。** 同一 macOS 帳號的開發版和日用版共用工作紀錄，首次啟動可能寫回資料。先退出其他版本，保留舊版與備份，詳見[試用與回退](docs/astra-quality-acceptance-2026-12-15.md)。
 
 1. 在測試帳號開啟已核對的開發版 `dist/record-to-text.app`。
 2. 在「設定 → 一般」確認版本，完成輸出資料夾等首次設定。
@@ -261,6 +267,7 @@ swift test
 ├── job-ledger.json
 ├── Publication-Receipts/
 ├── Before-Reader-v1/
+├── Before-Astra-v2/
 ├── Models/
 ├── Runtimes/
 ├── Logs/
@@ -277,7 +284,7 @@ Google 時間標記會依每段實際音訊起訖檢查。可確定的外側邊�
 
 ## 目前未完成
 
-本版尚缺[六項完整情境與前景效能驗證](docs/acceptance-0.2.2-33.md)，三種 OpenAI 流程也尚未進行付費實測。其他開發計畫見 [NEXT_STEPS](docs/NEXT_STEPS.md)。
+本版尚缺[六項完整情境與前景效能驗證](docs/acceptance-0.2.2-33.md)。Astra 已有先前版本的使用者成稿可離線驗證。第 36／37 版均未進行付費測試，辨識效果及實際帳單待驗。其他開發計畫見 [NEXT_STEPS](docs/NEXT_STEPS.md)。
 
 - **免安裝 Homebrew／自架 Python 的 App 管理 Runtime**（乾淨 Mac 一鍵可用）。
 - 系統性 MLX soak（31／65／120 分鐘）與正式「任意長度會議」產品承諾。

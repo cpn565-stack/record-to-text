@@ -27,6 +27,7 @@ public struct ReadingDocument: Sendable {
     }
     public let file: URL
     public let version: String
+    public let normalizedVersion: String
     public let text: String
     public let pages: [NSRange]
     public let anchors: [Anchor]
@@ -59,6 +60,12 @@ public struct ReadingDocument: Sendable {
         }
         self.file = file
         version = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        if content.utf8.contains(13) {
+            let normalized = content.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+            normalizedVersion = SHA256.hash(data: Data(normalized.utf8)).map { String(format: "%02x", $0) }.joined()
+        } else {
+            normalizedVersion = version
+        }
         text = content
         let ns = content as NSString
         try Task.checkCancellation()
@@ -103,6 +110,10 @@ public struct ReadingDocument: Sendable {
 
     public func verify() throws {
         guard try FileIntegrity.sha256(of: file) == version else { throw ReaderError.changed }
+    }
+
+    public func matches(_ evidence: TranscriptEvidence) -> Bool {
+        evidence.outputHash == version || evidence.outputHash == normalizedVersion
     }
 
     public func saving(_ copy: String, suffix: String = "_校訂", standalone: Bool = false) throws -> URL {

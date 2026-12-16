@@ -64,6 +64,7 @@ public enum AudioSegmentStatus: String, Codable, Equatable, Sendable {
 
 public struct AudioSegmentRecord: Codable, Equatable, Sendable {
     public var transcriptHash: String?
+    public var astraPrior: [AstraPriorSegment]?
     public var segmentIndex: Int
     public var segmentCount: Int
     public let startSeconds: Double

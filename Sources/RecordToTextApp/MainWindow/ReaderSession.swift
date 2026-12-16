@@ -8,6 +8,30 @@ import UniformTypeIdentifiers
     let id = UUID()
     let job: RecentJobSummary
     let doc: ReadingDocument
+    @Published private(set) var edition: AstraReadingEdition?
+    @Published var showingSpeakers = false { didSet { activityChanged() } }
+    @Published private(set) var speakerNames = [AstraSpeakerKey:String]()
+    @Published private var exportedNames = [AstraSpeakerKey:String]()
+    var savedNames: [AstraSpeakerKey:String] { exportedNames }
+    var namesPending: Bool { speakerNames != exportedNames }
+    @Published private(set) var isReading: Bool
+    @Published var showingExport = false {
+        didSet {
+            if !showingExport { exportError = nil }
+            activityChanged()
+        }
+    }
+    @Published private(set) var exportError: String?
+    var displayText: String { isReading ? edition?.text ?? text : text }
+    var original: Bool { text.utf8.elementsEqual(doc.text.utf8) }
+    var hasEdition: Bool { edition != nil && original && !externalChange }
+    var canNavigateEdition: Bool {
+        hasEdition && !saving && !editing && !reviewing && !showingSpeakers && !showingExport
+    }
+    var canMarkSpeakers: Bool {
+        canNavigateEdition && !dirty && edition?.turns.contains(where: { $0.speaker != nil }) == true
+    }
+    var topOffset: Int?
     let externalChange: Bool
     @Published private(set) var text: String
     private(set) var pages: [NSRange]
@@ -44,32 +68,169 @@ import UniformTypeIdentifiers
     private var searchTask: Task<Void, Never>?
     var activityChanged: () -> Void = {}
     var dirty: Bool { !text.utf8.elementsEqual(saved.utf8) }
-    var blocksSleep: Bool { editing || saving || reviewing || dirty }
-    var canUndo: Bool { !undoStack.isEmpty }
-    var canRedo: Bool { !redoStack.isEmpty }
+    var blocksSleep: Bool { editing || saving || reviewing || dirty || showingExport || showingSpeakers || namesPending }
+    var canUndo: Bool { !undoStack.isEmpty && !namesPending }
+    var canRedo: Bool { !redoStack.isEmpty && !namesPending }
     var interval: AudioRange? {
         guard start >= lower, end <= upper else { return nil }
         return AudioRange(start, end)
     }
     var selected: String {
-        guard NSMaxRange(selection) <= text.utf16.count else { return "" }
-        return (text as NSString).substring(with: selection)
+        guard selection.location != NSNotFound, NSMaxRange(selection) <= displayText.utf16.count else { return "" }
+        return (displayText as NSString).substring(with: selection)
     }
     var displayRange: NSRange {
         guard pages.indices.contains(page) else { return NSRange(location: 0, length: 0) }
         return NSUnionRange(pages[page], selection)
     }
 
-    init(job: RecentJobSummary, document: ReadingDocument) {
+    convenience init(job: RecentJobSummary, document: ReadingDocument) {
+        self.init(job: job, document: document, edition: AstraReadingEdition(job: job, document: document))
+    }
+
+    init(job: RecentJobSummary, document: ReadingDocument, edition: AstraReadingEdition?) {
         self.job = job
         doc = document
+        self.edition = edition
+        isReading = edition != nil
         text = document.text
-        pages = document.pages
+        pages = edition?.pages ?? document.pages
         saved = document.text
-        externalChange = job.evidence.map { $0.outputHash != document.version } ?? false
+        externalChange = job.evidence.map { !document.matches($0) } ?? false
         if externalChange { message = "檔案曾變更，請手動選擇原音範圍。" }
+        else if job.backendType == .openAI, job.modelID == OpenAIMode.deep.rawValue, edition == nil {
+            message = "無法核對原稿格式或分段，已保留原文檢視。"
+        }
         if job.evidence != nil { loadAudio(URL(fileURLWithPath: job.sourcePath)) }
         else { audioStatus = "舊版紀錄，需手動指定原音" }
+    }
+    func setReading(_ enabled: Bool) {
+        guard enabled != isReading, let edition, canNavigateEdition else { return }
+        let anchor = selection.length == 0 ? topOffset ?? selection.location : selection.location
+        let old = NSRange(location: anchor, length: selection.length)
+        let mapped = edition.translated(old, fromReading: isReading)
+        let nearest = edition.turn(at: anchor, reading: isReading)?.span(reading: enabled).location ?? 0
+        isReading = enabled
+        topOffset = nil
+        pages = enabled ? edition.pages : doc.pages
+        revision = UUID()
+        select(mapped ?? NSRange(location: nearest, length: 0))
+        if old.length > 0 && mapped == nil { message = "選文跨越不同話輪或標籤，請在原句重新選取。" }
+        search(keepPosition: true)
+    }
+
+    func prepareOriginal() -> Bool {
+        if namesPending { message = "請先另存閱讀版，或在「講者」還原這次標記，再校訂原文。"; return false }
+        guard !isReading || hasEdition, !saving, !editing, !reviewing else { return false }
+        if job.backendType == .openAI, job.modelID == OpenAIMode.deep.rawValue {
+            do { try doc.verify() } catch { message = "原稿已變更或無法讀取，請重新載入。"; return false }
+        }
+        guard isReading else { return true }
+        let allowed = selection.length == 0 || edition?.translated(selection, fromReading: true) != nil
+        topOffset = nil
+        setReading(false)
+        return allowed && !isReading
+    }
+
+    private func select(_ range: NSRange) {
+        selection = range
+        page = pages.lastIndex(where: { $0.location <= range.location }) ?? 0
+    }
+
+    func jumpQuestion(_ step: Int) {
+        guard let edition, canNavigateEdition, !edition.questions.isEmpty else { return }
+        let choices = edition.questions.map { $0.span(reading: isReading) }
+        let target = step < 0
+            ? choices.last { $0.location < selection.location } ?? choices[choices.count - 1]
+            : choices.first { $0.location > selection.location } ?? choices[0]
+        select(target)
+        if audio != nil { locate() }
+    }
+
+    func focusQuestion(at offset: Int) {
+        guard let edition, hasEdition, let turn = edition.turn(at: offset, reading: isReading),
+              turn.uncertain else { return }
+        select(turn.span(reading: isReading))
+        if audio != nil { locate() }
+    }
+
+    func focusSpeaker(_ turn: AstraReadingEdition.Turn, playAudio: Bool) {
+        guard hasEdition, !saving else { return }
+        select(turn.span(reading:isReading))
+        guard audio != nil, (try? doc.verify()) != nil, turn.bounds.start >= lower, turn.bounds.end <= upper else { return }
+        locate()
+        if playAudio { play(clip:true) }
+    }
+
+    func applyNames(_ names: [AstraSpeakerKey:String]) async throws {
+        guard hasEdition, let old = edition, !saving, !editing, !dirty, !reviewing,
+              Set(names.keys).isSubset(of:Set(old.turns.compactMap(\.key))) else { throw ReaderError.invalid }
+        let job = job, doc = doc
+        saving = true
+        defer { saving = false }
+        let projection = try await Task.detached {
+            try doc.verify()
+            guard let result = AstraReadingEdition(job:job,document:doc,confirmed:names) else { throw ReaderError.invalid }
+            return result
+        }.value
+        let anchor = selection.length == 0 ? topOffset ?? selection.location : selection.location
+        let originalRange = isReading
+            ? old.translated(.init(location:anchor,length:selection.length),fromReading:true)
+            : NSRange(location:anchor,length:selection.length)
+        let fallback = old.turn(at:anchor,reading:isReading)?.source.location ?? 0
+        let source = originalRange ?? NSRange(location:fallback,length:0)
+        speakerNames = names
+        edition = projection
+        isReading = true
+        pages = projection.pages
+        topOffset = nil
+        revision = UUID()
+        select(projection.translated(source,fromReading:false)
+               ?? NSRange(location:projection.turn(at:fallback,reading:false)?.display.location ?? 0,length:0))
+        search(keepPosition:true)
+        message = namesPending ? "講者標記只用於這次閱讀，請另存閱讀版保留。" : ""
+    }
+
+    func clearExportError() {
+        if exportError != nil { exportError = nil }
+    }
+
+    func exportReading(to destination: URL) {
+        guard let edition, hasEdition, !saving, !editing, !reviewing else { return }
+        clearExportError()
+        saving = true
+        Task {
+            defer { saving = false }
+            do {
+                try await Task.detached { try edition.export(to: destination) }.value
+                exportedNames = speakerNames
+                message = "已另存閱讀版至 " + destination.path
+                showingExport = false
+            } catch {
+                let reason = Self.exportFailure(error)
+                if showingExport { exportError = reason }
+                else { message = reason }
+            }
+        }
+    }
+
+    static func exportFailure(_ error: Error) -> String {
+        switch error {
+        case ReaderError.changed:
+            return "原稿已變更，請取消另存並重新載入原稿。"
+        case AtomicFileWriterError.destinationExists:
+            return "檔名已被使用，請更換檔名。"
+        case AtomicFileWriterError.posix(_, ENOSPC), AtomicFileWriterError.posix(_, EDQUOT),
+             CocoaError.fileWriteOutOfSpace, POSIXError.ENOSPC, POSIXError.EDQUOT:
+            return "儲存空間不足，請清出空間或選擇其他磁碟。"
+        case AtomicFileWriterError.posix(_, EACCES), AtomicFileWriterError.posix(_, EPERM),
+             AtomicFileWriterError.posix(_, EROFS), CocoaError.fileWriteNoPermission, CocoaError.fileWriteVolumeReadOnly:
+            return "無法寫入這個資料夾，請檢查權限或選擇其他位置。"
+        case AtomicFileWriterError.posix(_, ENOENT), AtomicFileWriterError.posix(_, ENOTDIR):
+            return "找不到指定的資料夾，請重新選擇儲存位置。"
+        default:
+            return "未能另存閱讀版。\(error.localizedDescription)"
+        }
     }
     func loadAudio(_ url: URL) {
         stop()
@@ -128,6 +289,18 @@ import UniformTypeIdentifiers
         seek(Double(start))
     }
     func locate() {
+        if let edition, hasEdition,
+           let turn = edition.turn(at: selection.location, reading: isReading) {
+            guard (try? doc.verify()) != nil, turn.bounds.start >= lower,
+                  turn.bounds.end <= upper else { origin = "請手動選擇範圍"; return }
+            if let start = turn.start {
+                setRange(AudioRange(start, turn.end ?? turn.bounds.end),
+                         label: turn.end == nil ? "約從發言起點到段末" : "約略發言區間")
+            } else {
+                setRange(turn.bounds, label: "實際切段 · 時間待核對")
+            }
+            return
+        }
         guard !externalChange, text.utf8.elementsEqual(doc.text.utf8), job.cloudDiagnostics?.timestampNotice == nil,
               let anchor = doc.anchors.last(where: { $0.offset <= selection.location }) else {
             origin = "請手動選擇範圍"; return
@@ -185,18 +358,20 @@ import UniformTypeIdentifiers
             }
         }
     }
-    func search() {
+    func search(keepPosition: Bool = false) {
         searchTask?.cancel()
         hits = []
         hit = 0
-        let q = query, content = text, initialSelection = selection
+        let q = query, content = displayText, initialSelection = selection
         guard !q.isEmpty else { return }
         searchTask = Task { [weak self] in
             let worker = Task.detached { try ReadingDocument.hits(q, in: content) }
             let found = try? await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
             guard !Task.isCancelled, let self else { return }
             hits = found ?? []
-            if !editing && !reviewing && selection == initialSelection { jump(0) }
+            if keepPosition {
+                hit = hits.lastIndex { $0.location <= self.selection.location } ?? 0
+            } else if !editing && !reviewing && selection == initialSelection { jump(0) }
         }
     }
     func jump(_ step: Int) {
@@ -211,12 +386,20 @@ import UniformTypeIdentifiers
         page = number
     }
     func edit(_ replacement: String) {
+        if isReading && !prepareOriginal() { return }
         guard let range = Range(selection, in: text) else { return }
         change(text.replacingCharacters(in: range, with: replacement))
     }
     func change(_ value: String, remember: Bool = true) {
+        // The supplied value is a full canonical draft, including when a review
+        // sheet still holds the mode switch locked. Never discard that draft.
+        let canonicalOffset = isReading
+            ? edition?.translated(selection, fromReading: true)?.location ?? 0
+            : selection.location
+        isReading = false
+        topOffset = nil
         if remember { undoStack.append(text); redoStack.removeAll() }
-        let offset = min(selection.location, value.utf16.count)
+        let offset = min(canonicalOffset, value.utf16.count)
         pages = ReadingDocument.pageRanges(in: value)
         text = value
         revision = UUID()
@@ -227,10 +410,10 @@ import UniformTypeIdentifiers
         activityChanged()
         search()
     }
-    func undo() { if let old = undoStack.popLast() { redoStack.append(text); change(old, remember: false) } }
-    func redo() { if let next = redoStack.popLast() { undoStack.append(text); change(next, remember: false) } }
+    func undo() { if canUndo, let old = undoStack.popLast() { redoStack.append(text); change(old, remember: false) } }
+    func redo() { if canRedo, let next = redoStack.popLast() { undoStack.append(text); change(next, remember: false) } }
     func save(then: (() -> Void)? = nil) {
-        guard !saving else { return }
+        guard !saving, !isReading else { return }
         saving = true
         let copy = text, document = doc
         Task {

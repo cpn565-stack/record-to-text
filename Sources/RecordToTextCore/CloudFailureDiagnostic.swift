@@ -49,6 +49,28 @@ public struct CloudFailureDiagnostic: Codable, Equatable, Sendable {
          .requestDeadlineExceeded, .incompleteStream].contains(category)
     }
 
+    public var openAIMessage: String {
+        switch category {
+        case .connectionLost: return "與 OpenAI 的連線在請求途中中斷。"
+        case .offline: return "目前無法連上網路。"
+        case .dnsFailure, .hostUnreachable: return "無法連到 OpenAI。"
+        case .tlsFailure: return "無法與 OpenAI 建立安全連線。"
+        case .urlSessionTimeout: return "等待 OpenAI 回應逾時。"
+        case .requestDeadlineExceeded, .segmentDeadlineExceeded: return userMessage
+        case .incompleteStream: return "OpenAI 串流中斷，未收到完整結果。"
+        case .serverError:
+            return httpStatus.map { "OpenAI 暫時無法完成請求（HTTP \($0)）。" } ?? "OpenAI 回報串流處理失敗。"
+        case .authentication, .authUnavailable:
+            return httpStatus == 403 ? OpenAIError.access.localizedDescription : OpenAIError.key.localizedDescription
+        case .rateLimited: return OpenAIError.rate.localizedDescription
+        case .invalidResponse: return "OpenAI 回應格式異常，未採用。"
+        case .emptyResponse: return OpenAIError.empty.localizedDescription
+        case .contentBlocked: return OpenAIError.refusal.localizedDescription
+        case .transportFailure, .cancelled: return userMessage
+        case .unknown: return "未能確認 OpenAI 的處理結果。"
+        }
+    }
+
     public var userMessage: String {
         switch category {
         case .connectionLost: return "連到 Google 的連線中斷。"
@@ -110,6 +132,7 @@ public struct CloudFailureDiagnostic: Codable, Equatable, Sendable {
     }
 
     public static func classify(_ error: Error, stage: CloudDiagnosticStage = .unknown) -> Self {
+        if let uncertain = error as? OpenAIResultUnknown { return uncertain.diagnostic }
         if let empty = error as? CloudEmptyResponseExhausted {
             return .init(category: .emptyResponse, stage: stage, finishReason: "STOP", generationSendCount: empty.sendCount)
         }
@@ -121,7 +144,8 @@ public struct CloudFailureDiagnostic: Codable, Equatable, Sendable {
             return .init(category: sseError == .incompleteEventAtEOF ? .incompleteStream : .invalidResponse, stage: stage)
         }
         if let exhausted = error as? CloudNetworkRecoveryExhausted {
-            return exhausted.recovery.lastFailure ?? .init(category: .offline, stage: stage)
+            return exhausted.recovery.lastFailure ??
+                .init(category: exhausted.recovery.resultUnknown ? .unknown : .offline, stage: stage)
         }
         if let pipeline = error as? PipelineExecutionError {
             return pipeline.failureDiagnostic ?? classify(pipeline.underlying, stage: stage)

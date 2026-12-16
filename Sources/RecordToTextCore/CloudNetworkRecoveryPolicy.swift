@@ -23,7 +23,7 @@ public struct CloudNetworkRecovery: Codable, Equatable, Sendable {
         }
     }
     public enum StopReason: String, Codable, Sendable {
-        case attemptsExhausted, waitExhausted, rootDeadline, appRestarted, unknown
+        case attemptsExhausted, waitExhausted, rootDeadline, appRestarted, resultUnknown, unknown
         public init(from decoder: Decoder) throws {
             self = Self(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .unknown
         }
@@ -50,7 +50,7 @@ public struct CloudNetworkRecovery: Codable, Equatable, Sendable {
     public var message: String {
         switch state {
         case .paused, .unknown:
-            if resultUnknown && stopReason == .unknown {
+            if resultUnknown && (stopReason == .unknown || stopReason == .resultUnknown) {
                 return "前次請求結果未知，重新送出可能再次計費。已保存 \(completedSegmentCount)／\(segmentCount) 段。"
             }
             return completedSegmentCount == 0
@@ -177,7 +177,8 @@ public final class CloudNetworkRecoveryContext: @unchecked Sendable {
         lock.withLock {
             var value = status
             value.waitedSeconds = min(policy.maximumWaitSeconds, waitedSeconds)
-            value.remainingWaitSeconds = max(0, min(policy.maximumWaitSeconds - waitedSeconds, budget.remaining().secondsValue))
+            value.remainingWaitSeconds = value.stopReason == .resultUnknown ? 0
+                : max(0, min(policy.maximumWaitSeconds - waitedSeconds, budget.remaining().secondsValue))
             return value
         }
     }

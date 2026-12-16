@@ -24,6 +24,37 @@ private final class FakeServiceStore: GoogleAIStudioCredentialStoring, @unchecke
 }
 
 final class OpenAIServiceTests: XCTestCase {
+    func testAstraUpgradePreservesEarlierSnapshotAndCanRestoreBuild34() async throws {
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at:root) }
+        let paths = ApplicationPaths(root:root.appendingPathComponent("Support"))
+        try paths.createDirectories()
+        let initial = Data(#"{"backendType":"vertexAI"}"#.utf8)
+        try initial.write(to:paths.settings)
+        try UpgradeGuard.prepare(paths)
+        let previous = paths.root.appendingPathComponent(UpgradeGuard.folder).appendingPathComponent("settings.json")
+        let before = try Data(contentsOf:previous)
+        let old = Data(#"{"backendType":"openAI","openAI":{"mode":"gpt-6.3-astra","languages":[],"enableDeep":true},"openAIAPIKey":"fixture"}"#.utf8)
+        try old.write(to:paths.settings)
+        try UpgradeGuard.prepare(paths,backupFor:.astra)
+        XCTAssertEqual(try Data(contentsOf:previous),before)
+        let saved = paths.root.appendingPathComponent(UpgradeGuard.Backup.astra.rawValue).appendingPathComponent("settings.json")
+        XCTAssertFalse(try String(contentsOf:saved).contains("fixture"))
+        try initial.write(to:paths.settings)
+        try UpgradeGuard.prepare(paths,backupFor:.astra)
+        let script = URL(fileURLWithPath:#filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("scripts/restore-reader-backup.py")
+        for args in [[],["--restore"]] {
+            let result = try await ProcessRunner().run(executableURL:URL(fileURLWithPath:"/usr/bin/python3"),
+                arguments:[script.path,"--root",paths.root.path,"--before-astra"] + args)
+            XCTAssertEqual(result.terminationStatus,0)
+            if args.isEmpty { XCTAssertEqual(try Data(contentsOf:paths.settings),initial) }
+        }
+        let restored = try String(contentsOf:paths.settings)
+        XCTAssertTrue(restored.contains("gpt-6.3-astra"))
+        XCTAssertFalse(restored.contains("fixture"))
+    }
+
     func testCostAndBudgets() async throws {
         let hour = OpenAIPricing.usd(.standard, ms: 3600000)
         let review = OpenAIPricing.usd(.deep, ms: 360000, input: 1000, output: 2000)
@@ -45,7 +76,16 @@ final class OpenAIServiceTests: XCTestCase {
             do {
                 _ = try await client.send(client.request("responses"), amount: 1, budget: .init(), limit: 4)
                 XCTFail()
-            } catch { XCTAssertEqual(error as? OpenAIError, expected); XCTAssertFalse(error.localizedDescription.contains("sensitive")) }
+            } catch {
+                if expected == .unknown {
+                    let failure = try XCTUnwrap(error as? OpenAIResultUnknown)
+                    XCTAssertEqual(failure.diagnostic.httpStatus, code)
+                    XCTAssertEqual(failure.diagnostic.category, .serverError)
+                } else {
+                    XCTAssertEqual(error as? OpenAIError, expected)
+                }
+                XCTAssertFalse(error.localizedDescription.contains("sensitive"))
+            }
             let requests = await mock.requests
             XCTAssertEqual(requests.count, 1)
         }

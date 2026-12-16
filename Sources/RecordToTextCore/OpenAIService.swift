@@ -5,7 +5,10 @@ public enum OpenAIMode: String, Codable, CaseIterable, Sendable {
     case deep = "gpt-6.3-astra"
     public var label: String { self == .standard ? "GPT-Transcribe 一般文字稿" : "Astra 深度轉錄（實驗）" }
     public var note: String { self == .standard ? "提供分段時間，無自動講者標記" : "講者與時間為估計，建議核對" }
-    public var limit: Double { self == .standard ? 1200 : 900 }
+    /// New full-recording requests. Review clips have a separate, explicit scope.
+    public var limit: Double { self == .standard ? 1200 : 300 }
+    static let legacyDeepSegmentSeconds: Double = 900
+    public static let reviewLimitMS = 900_000
     public var contract: String { self == .standard ? "segment-text-v1" : "transcript_turns_v1" }
 }
 
@@ -14,6 +17,19 @@ public struct OpenAIOptions: Codable, Equatable, Sendable {
     public var languages: [String] = []
     public var enableDeep = false
     public var budgetUSD: Decimal?
+    private var astraProfile: AstraProfile?
+    public internal(set) var references: AstraReferences?
+    public mutating func preserveAstraSettings(from previous: OpenAIOptions) {
+        profile = previous.profile
+        references = previous.references
+    }
+    public var profile: AstraProfile {
+        get { astraProfile ?? .init() }
+        set { astraProfile = newValue == .init() ? nil : newValue }
+    }
+    public var segmentLimit: Double {
+        mode == .deep && profile.supported ? Double(profile.segmentSeconds) : mode.limit
+    }
     public init() {}
 }
 
@@ -89,12 +105,23 @@ public struct OpenAIReply: Sendable {
     }
 }
 
+/// A POST was attempted without a reliable result. Only the sanitized
+/// classification crosses the transport boundary, never a raw provider error.
+struct OpenAIResultUnknown: LocalizedError, Sendable {
+    let diagnostic: CloudFailureDiagnostic
+    var errorDescription: String? {
+        diagnostic.openAIMessage + OpenAIError.unknown.localizedDescription
+    }
+}
+
 public protocol OpenAITransport: Sendable {
     func send(_ request: URLRequest) async throws -> OpenAIReply
 }
 
 public final class OfficialTransport: NSObject, OpenAITransport, URLSessionTaskDelegate, @unchecked Sendable {
-    public override init() { super.init() }
+    private let protocolClasses: [AnyClass]?
+    public override init() { protocolClasses = nil; super.init() }
+    init(protocolClasses: [AnyClass]) { self.protocolClasses = protocolClasses; super.init() }
     public func urlSession(_ session: URLSession, task: URLSessionTask,
         willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
         completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
@@ -113,10 +140,20 @@ public final class OfficialTransport: NSObject, OpenAITransport, URLSessionTaskD
         config.httpCookieStorage = nil
         config.urlCredentialStorage = nil
         config.timeoutIntervalForResource = request.timeoutInterval
+        if let protocolClasses { config.protocolClasses = protocolClasses }
         let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
+        let started = ContinuousClock.now
         let (stream, response) = try await session.bytes(for: request)
         guard let http = response as? HTTPURLResponse, http.url == request.url else { throw OpenAIError.unknown }
+        CloudDiagnosticContext.current?.updateCurrentAttempt(httpStatus: http.statusCode)
+        if (200...299).contains(http.statusCode), request.value(forHTTPHeaderField: "Accept") == "text/event-stream" {
+            guard http.mimeType?.lowercased() == "text/event-stream" else {
+                throw OpenAIResultUnknown(diagnostic: .init(category: .invalidResponse, stage: .generation))
+            }
+            let body = try await AstraResponseStream.read(stream, started: started)
+            return OpenAIReply(http.statusCode, body)
+        }
         var bytes = Data()
         for try await byte in stream {
             guard bytes.count < 4_194_304 else { throw OpenAIError.invalid }
@@ -137,13 +174,16 @@ public struct OpenAIClient: Sendable {
     let key: String
     let transport: any OpenAITransport
     let allowance: OpenAIAllowance
+    let authorizePost: @Sendable () async throws -> Void
     let sleep: @Sendable (Double) async throws -> Void
     public init(key: String, transport: any OpenAITransport = OfficialTransport(),
                 allowance: OpenAIAllowance = .init(nil),
+                authorizePost: @escaping @Sendable () async throws -> Void = {},
                 sleep: @escaping @Sendable (Double) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }) {
         self.key = key.trimmingCharacters(in: .whitespacesAndNewlines)
         self.transport = transport
         self.allowance = allowance
+        self.authorizePost = authorizePost
         self.sleep = sleep
     }
 
@@ -168,24 +208,33 @@ public struct OpenAIClient: Sendable {
         for attempt in 0..<limit {
             try Task.checkCancellation()
             var req = source
-            req.timeoutInterval = try budget.timeout(limit == 1 ? 180 : 900, stage: "OpenAI")
-            if req.httpMethod == "POST" { try await allowance.reserve(root: budget.rootSegmentID, amount: amount, limit: limit) }
+            let stage: CloudDiagnosticStage = req.httpMethod == "POST" ? .generation : .auth
+            let streaming = req.value(forHTTPHeaderField: "Accept") == "text/event-stream"
+            req.timeoutInterval = try budget.timeout(limit == 1 ? 180 : 900, stage: stage.rawValue)
+            if req.httpMethod == "POST" {
+                try await authorizePost()
+                try await allowance.reserve(root: budget.rootSegmentID, amount: amount, limit: limit)
+            }
             try Task.checkCancellation()
             let diagnostics = CloudDiagnosticContext.current
-            let attemptID = diagnostics?.requestStarted(stage: .generation)
+            let attemptID = diagnostics?.requestStarted(stage: stage, responseMode: streaming ? .openAISSE : .unaryJSON)
             let began = ContinuousClock.now
             let response: OpenAIReply
             do {
                 let fixed = req
-                response = try await budget.withDeadline(stage: "OpenAI") { try await transport.send(fixed) }
+                response = try await budget.withDeadline(stage: stage.rawValue) { try await transport.send(fixed) }
             } catch {
                 try Task.checkCancellation()
-                if let known = error as? OpenAIError { throw known }
-                throw OpenAIError.unknown
+                diagnostics?.updateCurrentAttempt(attemptID: attemptID, completedSeconds: began.duration(to: .now).secondsValue)
+                if let known = error as? OpenAIError, known != .unknown { throw known }
+                if let uncertain = error as? OpenAIResultUnknown { throw uncertain }
+                guard stage == .generation else { throw OpenAIError.unknown }
+                throw OpenAIResultUnknown(diagnostic: .classify(error, stage: stage))
             }
             try Task.checkCancellation()
             diagnostics?.updateCurrentAttempt(attemptID: attemptID, httpStatus: response.status,
-                completedSeconds: began.duration(to: .now).secondsValue, receivedByteCount: response.body.count)
+                completedSeconds: began.duration(to: .now).secondsValue,
+                receivedByteCount: streaming && (200...299).contains(response.status) ? nil : response.body.count)
             guard response.body.count <= 4_194_304 else { throw OpenAIError.invalid }
             if (200...299).contains(response.status) { return response.body }
             let json = try? JSONSerialization.jsonObject(with: response.body) as? [String: Any]
@@ -205,7 +254,9 @@ public struct OpenAIClient: Sendable {
                 let delay = response.retryAfter ?? (pow(2.0, Double(attempt+1)) + Double.random(in: 0...0.25))
                 guard attempt + 1 < limit, delay < budget.remaining().secondsValue else { throw OpenAIError.rate }
                 try await sleep(delay)
-            case 500...599: throw OpenAIError.unknown
+            case 408, 500...599:
+                guard stage == .generation else { throw OpenAIError.unknown }
+                throw OpenAIResultUnknown(diagnostic: .http(response.status, stage: stage))
             default: throw OpenAIError.invalid
             }
         }

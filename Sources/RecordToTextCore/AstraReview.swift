@@ -80,13 +80,13 @@ public struct AstraReview: Sendable {
 extension OpenAIClient {
     public func review(audio: Data, clip: AudioRange, text: String, selection: NSRange,
                 keywords: [String], background: String) async throws -> AstraReview {
-        guard (1000...900000).contains(clip.duration), let range = Range(selection, in: text),
+        guard (1000...OpenAIMode.reviewLimitMS).contains(clip.duration), let range = Range(selection, in: text),
               background.unicodeScalars.count <= 500 else { throw OpenAIError.parameters }
         var context: [String:Any] = ["mode":"review", "clip_ms":clip.duration,
                                      "blocks":[["id":"b1","text":String(text[range])]], "keywords":keywords]
         if !background.isEmpty { context["background"] = background }
-        let (response, usage) = try await respond(audio: audio, ms: clip.duration, context: context,
-            instructions: AstraContract.instructions, format: AstraContract.format, review: true,
+        let request = try AstraRequest(.review, ms: clip.duration, context: context)
+        let (response, usage) = try await respond(audio: audio, request: request,
             budget: CloudSegmentBudget(limit: .seconds(180)), as: AstraReview.Response.self)
         return try AstraReview(response: response, text: text, range: selection, clip: clip, usage: usage)
     }

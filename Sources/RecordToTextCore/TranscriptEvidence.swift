@@ -44,7 +44,10 @@ public struct TranscriptEvidence: Codable, Equatable, Sendable {
 
 extension JobSnapshot {
     public var outputContract: String {
-        backendType == .openAI ? openAI.mode.contract : backendType == .localQwen ? "local-v1" : "gemini-v1"
+        if backendType == .openAI, openAI.mode == .deep, openAI.references?.people.isEmpty == false {
+            return "transcript_turns_v2"
+        }
+        return backendType == .openAI ? openAI.mode.contract : backendType == .localQwen ? "local-v1" : "gemini-v1"
     }
 }
 
@@ -56,6 +59,14 @@ public struct CheckpointOrigin: Codable, Equatable, Sendable {
     let backend: ASRBackendType
     let model: String
     let contract: String
+    let astraRequestDigest: String?
+
+    func matchesProfile(_ snapshot: JobSnapshot) -> Bool {
+        guard snapshot.backendType == .openAI, snapshot.openAI.mode == .deep else { return true }
+        guard snapshot.openAI.profile.supported else { return false }
+        guard let astraRequestDigest else { return snapshot.openAI.profile == AstraProfile() && snapshot.openAI.references == nil }
+        return astraRequestDigest == snapshot.astraRequestDigest
+    }
 
     init(job: TranscriptionJob, source: RecordingID) {
         version = 1
@@ -65,6 +76,7 @@ public struct CheckpointOrigin: Codable, Equatable, Sendable {
         backend = job.snapshot.backendType
         model = job.snapshot.requestedModelID
         contract = job.snapshot.outputContract
+        astraRequestDigest = job.snapshot.astraRequestDigest
     }
 }
 

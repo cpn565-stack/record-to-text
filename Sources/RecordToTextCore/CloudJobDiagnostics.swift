@@ -18,7 +18,7 @@ public enum CloudRetryReason: String, Codable, Sendable {
 }
 
 public enum CloudResponseMode: String, Codable, Sendable {
-    case unaryJSON, geminiSSE, rawData, unknown
+    case unaryJSON, geminiSSE, openAISSE, rawData, unknown
     public init(from decoder: Decoder) throws {
         self = Self(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .unknown
     }
@@ -177,6 +177,14 @@ public struct CloudJobDiagnostics: Codable, Equatable, Sendable {
             if !segment.retryReasons.isEmpty { parts.append("重試／切換原因=" + segment.retryReasons.map(\.rawValue).joined(separator: ",")) }
             if let review = segment.timestampReview { parts.append("時間標記=" + review.disposition.rawValue) }
             if let count = segment.generationRequestCount { parts.append("App 生成發送=\(count)") }
+            if let stream = segment.attempts?.last, stream.responseMode == .openAISSE {
+                parts.append("OpenAI 串流")
+                if let status = stream.httpStatus { parts.append("HTTP=\(status)") }
+                if let firstByte = stream.firstResponseByteSeconds {
+                    parts.append(String(format: "首個回應位元組=%.2fs", firstByte))
+                }
+                if let count = stream.sseEventCount { parts.append("串流事件=\(count)") }
+            }
             if let discarded = segment.discardedUsage, let total = discarded.totalTokenCount, total > 0 {
                 parts.append("捨棄截斷token=\(total)")
             }
@@ -244,6 +252,10 @@ final class CloudDiagnosticCollector: @unchecked Sendable {
 
     var currentModelID: String? {
         lock.withLock { modelID }
+    }
+
+    var lastAttempt: CloudAttemptDiagnostic? {
+        lock.withLock { attempts.last }
     }
 
     @discardableResult
@@ -392,7 +404,7 @@ final class CloudDiagnosticCollector: @unchecked Sendable {
                 attempt: resolvedAttempt,
                 completedSegmentCount: completedSegmentCount,
                 rootRemainingSeconds: rootRemainingSeconds,
-                resultUnknown: generationRequestCount > 0 && diagnostic.isTransientNetworkFailure,
+                resultUnknown: stopReason == .resultUnknown || (generationRequestCount > 0 && diagnostic.isTransientNetworkFailure),
                 failure: diagnostic,
                 path: path,
                 networkWaitSeconds: waitedSeconds,

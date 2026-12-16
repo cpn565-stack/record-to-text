@@ -31,7 +31,7 @@ struct AstraReviewSheet: View {
     }
     private var background: String { includeContext ? context : "" }
     private var valid: Bool {
-        (1000...900000).contains(session.interval?.duration ?? 0) && background.unicodeScalars.count <= 500
+        (1000...OpenAIMode.reviewLimitMS).contains(session.interval?.duration ?? 0) && background.unicodeScalars.count <= 500
     }
 
     var body: some View {

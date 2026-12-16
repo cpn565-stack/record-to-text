@@ -175,6 +175,9 @@ final class OpenAIIntegrationTests: XCTestCase {
         reader.saving = false
         XCTAssertNil(coordinator.countdownUntil)
         reader.change("只在記憶體中的草稿")
+        XCTAssertTrue(reader.dirty)
+        XCTAssertFalse(reader.isReading)
+        XCTAssertEqual(reader.text, "只在記憶體中的草稿")
         reader.reviewing = false
         await gate.release()
         XCTAssertNil(coordinator.countdownUntil)
@@ -210,7 +213,11 @@ final class OpenAIIntegrationTests: XCTestCase {
         do {
             _ = try await client.send(client.request("responses"), amount: 1, budget: .init(), limit: 4)
             XCTFail()
-        } catch { XCTAssertEqual(error as? OpenAIError, .unknown) }
+        } catch let failure as OpenAIResultUnknown {
+            XCTAssertEqual(failure.diagnostic.category, .urlSessionTimeout)
+            XCTAssertEqual(failure.diagnostic.stage, .generation)
+            XCTAssertEqual(failure.diagnostic.errorChain.first?.code, -1001)
+        }
         let sent = await mock.sent
         XCTAssertEqual(sent, 1)
         let tooLarge = Data(count: ((50 << 20) - "data:audio/mpeg;base64,".utf8.count) / 4 * 3 + 1)

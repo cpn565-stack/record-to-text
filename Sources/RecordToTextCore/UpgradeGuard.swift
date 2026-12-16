@@ -3,10 +3,14 @@ import Foundation
 /// Runs before startup repair or the first writer. The old application never
 /// opens the upgraded tree during rollback.
 public enum UpgradeGuard {
-    public static let folder = "Before-Reader-v1"
-    public static func prepare(_ paths: ApplicationPaths) throws {
+    public enum Backup: String, Sendable {
+        case reader = "Before-Reader-v1"
+        case astra = "Before-Astra-v2"
+    }
+    public static let folder = Backup.reader.rawValue
+    public static func prepare(_ paths: ApplicationPaths, backupFor generation: Backup = .reader) throws {
         let fm = FileManager.default
-        let backup = paths.root.appendingPathComponent(folder)
+        let backup = paths.root.appendingPathComponent(generation.rawValue)
         let journal = paths.root.appendingPathComponent("job-journal.json")
         let previous = paths.root.appendingPathComponent("job-journal.previous.json")
         let main = [paths.settings, paths.jobLedger, paths.recentJobs, paths.glossaries, journal]
@@ -100,7 +104,7 @@ public enum UpgradeGuard {
             checksums[relative.joined(separator: "/")] = try FileIntegrity.sha256(of: destination)
         }
         let manifest = try JSONSerialization.data(withJSONObject: [
-            "version": 1, "files": checksums, "incomplete": incomplete
+            "version": 1, "files": checksums, "incomplete": incomplete, "generation":generation.rawValue
         ], options: [.sortedKeys])
         try AtomicFileWriter.writeNew(manifest, to: staging.appendingPathComponent("backup-index.json"))
         try fm.moveItem(at: staging, to: backup)

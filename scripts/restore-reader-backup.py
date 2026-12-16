@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify a pre-reader backup and optionally swap it with the stopped app's state."""
+"""Verify a pre-reader or pre-Astra-v2 backup and optionally restore while stopped."""
 import argparse
 import ctypes
 import hashlib
@@ -16,17 +16,25 @@ TOP = {"job-journal.json", "job-journal.previous.json", "settings.json",
 SUBTREES = {"Publication-Receipts", "Temp-Recovery"}
 
 
-def check_fields(value):
+def check_fields(value, before_astra=False):
+    services = {"googleAIStudio", "vertexAI", "localQwen"}
+    if before_astra:
+        services.add("openAI")
     if isinstance(value, dict):
         for k, v in value.items():
             if k in {"googleAIStudioAPIKey", "openAIKey", "openAIAPIKey", "access_token"}:
                 raise ValueError("Credential in backup")
-            if k == "backendType" and v not in {"googleAIStudio", "vertexAI", "localQwen"}:
+            if k == "backendType" and v not in services:
                 raise ValueError("Incompatible service in backup")
-            check_fields(v)
+            if before_astra and k in {"astraProfile", "astraRequestDigest", "astraPrior", "astraCandidates", "astraIntervals", "termSources"}:
+                raise ValueError("Backup already contains newer transcription state")
+            if before_astra and k == "openAI" and isinstance(v, dict):
+                if v.get("mode") not in {"gpt-transcribe", "gpt-6.3-astra"} or "references" in v:
+                    raise ValueError("Incompatible OpenAI mode in backup")
+            check_fields(v, before_astra)
     elif isinstance(value, list):
         for item in value:
-            check_fields(item)
+            check_fields(item, before_astra)
 
 
 def load_regular(path):
@@ -35,10 +43,13 @@ def load_regular(path):
     return path.read_bytes()
 
 
-def verify(backup, target=None):
+def verify(backup, target=None, *, before_astra=False):
     if backup.is_symlink() or not backup.is_dir():
         raise ValueError("Missing or unsafe backup directory")
     info = json.loads(load_regular(backup / "backup-index.json"))
+    generation = "Before-Astra-v2" if before_astra else "Before-Reader-v1"
+    if info.get("generation", "Before-Reader-v1") != generation:
+        raise ValueError("Backup belongs to a different upgrade")
     files = info["files"]
     if (info["version"] != 1 or info["incomplete"] is not False
             or not isinstance(files, dict) or not TOP.intersection(files)):
@@ -55,7 +66,7 @@ def verify(backup, target=None):
         if hashlib.sha256(data).hexdigest() != digest:
             raise ValueError("Checksum mismatch")
         if part.suffix == ".json":
-            check_fields(json.loads(data))
+            check_fields(json.loads(data), before_astra)
         if target is not None:
             dest = target / part
             dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -69,6 +80,7 @@ def verify(backup, target=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True, help="Explicit absolute Application Support root")
+    parser.add_argument("--before-astra", action="store_true", help="Use the separate backup for reverting to build 34/35")
     parser.add_argument("--restore", action="store_true", help="Swap after verifying, only with the app closed")
     args = parser.parse_args()
     if not args.root.is_absolute() or args.root.is_symlink():
@@ -77,8 +89,8 @@ def main():
     if root == Path("/") or root == Path.home() or not root.is_dir() or root.stat().st_uid != os.getuid():
         raise ValueError("Invalid support directory")
     os.umask(0o077)
-    backup = root / "Before-Reader-v1"
-    print("Verified files:", verify(backup))
+    backup = root / ("Before-Astra-v2" if args.before_astra else "Before-Reader-v1")
+    print("Verified files:", verify(backup, before_astra=args.before_astra))
     if not args.restore:
         print("Dry run. No files changed.")
         return
@@ -87,7 +99,7 @@ def main():
         raise ValueError("Quit the app on macOS before restoring")
     stage = Path(tempfile.mkdtemp(prefix=root.name + ".after-reader-", dir=root.parent))
     try:
-        verify(backup, stage)
+        verify(backup, stage, before_astra=args.before_astra)
         # Preserve the complete newer directory tree under the unique sibling name.
         swap = ctypes.CDLL(None, use_errno=True).renamex_np
         swap.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)

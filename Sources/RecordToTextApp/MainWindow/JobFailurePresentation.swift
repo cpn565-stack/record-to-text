@@ -12,8 +12,36 @@ struct JobFailurePresentation: Equatable {
     let guidance: String?
     let action: Action?
 
+    static func pausedTitle(for job: TranscriptionJob) -> String? {
+        if job.serviceRecovery?.state == .paused {
+            return "\(job.snapshot.backendType.recipient) 忙碌，已暫停"
+        }
+        guard let recovery = job.networkRecovery, recovery.state == .paused else { return nil }
+        if job.snapshot.backendType == .openAI && recovery.resultUnknown {
+            return "請求結果未知，已暫停"
+        }
+        return recovery.stopReason == .appRestarted ? "上次工作中斷，已暫停" : "網路恢復逾限，已暫停"
+    }
+
     static func resolve(failure: JobFailure, backend: ASRBackendType) -> Self {
         if let diagnostic = failure.cloudDiagnostic {
+            if backend == .openAI {
+                // Build 33 inferred offline without a recorded transport cause.
+                if diagnostic.category == .offline, diagnostic.stage == .unknown, diagnostic.errorChain.isEmpty {
+                    return Self(title: "未能確認 OpenAI 的處理結果。",
+                                guidance: "舊版未保留中斷原因，無法判斷是否離線。", action: nil)
+                }
+                let guidance: String?
+                switch diagnostic.category {
+                case .connectionLost, .incompleteStream, .urlSessionTimeout:
+                    guidance = "請檢查網路及代理連線，並先核對 OpenAI 用量再決定是否重試。"
+                case .offline, .dnsFailure, .hostUnreachable, .tlsFailure:
+                    guidance = "請確認網路連線及代理設定。"
+                default:
+                    guidance = nil
+                }
+                return Self(title: diagnostic.openAIMessage, guidance: guidance, action: nil)
+            }
             return resolve(diagnostic: diagnostic, fallbackMessage: failure.userMessage)
         }
         if failure.stage == .preparingRuntime, backend == .localQwen {

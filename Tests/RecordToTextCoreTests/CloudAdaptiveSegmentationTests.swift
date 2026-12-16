@@ -939,7 +939,10 @@ final class CloudAdaptiveSegmentationTests: XCTestCase {
             XCTAssertEqual(try contextRequestText(json).components(separatedBy: "adaptive-context-A").count, 2)
         }
         XCTAssertEqual(transport.createdFiles.count, 3)
-        XCTAssertEqual(transport.deletedFiles.count, 3)
+        // The pipeline schedules deletion off the critical path. Check the
+        // identities too, so three deletes of the wrong files cannot pass.
+        try await TestSupport.eventually { transport.deletedFiles.count >= 3 }
+        XCTAssertEqual(transport.deletedFiles.sorted(), transport.createdFiles.sorted())
 
         let budgetLogs = observedUpdates.compactMap { update -> String? in
             if case let .log(_, message) = update, message.contains("budget created") { return message }

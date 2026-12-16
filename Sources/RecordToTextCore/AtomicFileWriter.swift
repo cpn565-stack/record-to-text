@@ -24,41 +24,45 @@ public enum AtomicFileWriter {
         try write(data, to: destination, replaceExisting: false)
     }
 
+    static func writeNewInExistingDirectory(
+        _ data: Data, to destination: URL, checkpoint: @escaping (String) throws -> Void
+    ) throws {
+        try write(data, to: destination, replaceExisting: false, createParent: false, checkpoint: checkpoint)
+    }
+
     private static func write(
         _ data: Data,
         to destination: URL,
         replaceExisting: Bool,
+        createParent: Bool = true,
         checkpoint: ((String) throws -> Void)? = nil
     ) throws {
         let fileManager = FileManager.default
         let directory = destination.deletingLastPathComponent()
-        try fileManager.createDirectory(
-            at: directory,
-            withIntermediateDirectories: true
-        )
-
-        let temporary = directory.appendingPathComponent(
-            ".\(destination.lastPathComponent).\(UUID().uuidString).tmp"
-        )
-
-        guard fileManager.createFile(
-            atPath: temporary.path,
-            contents: nil,
-            attributes: [.posixPermissions: 0o600]
-        ) else {
-            throw AtomicFileWriterError.posix(operation: "建立暫存檔", code: EEXIST)
+        if createParent {
+            try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
         }
 
+        // A legal destination may already use the entire filename limit. Keep
+        // the private temporary name short and write through the exclusive fd.
+        let temporary = directory.appendingPathComponent(".\(UUID().uuidString).tmp")
+        let handle = try temporary.withUnsafeFileSystemRepresentation { path -> FileHandle in
+            guard let path else { throw CocoaError(.fileWriteInvalidFileName) }
+            let fd = Darwin.open(path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, mode_t(0o600))
+            guard fd >= 0 else {
+                throw AtomicFileWriterError.posix(operation: "建立暫存檔", code: errno)
+            }
+            return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        }
         var shouldRemoveTemporary = true
         defer {
             if shouldRemoveTemporary {
-                try? fileManager.removeItem(at: temporary)
+                _ = Darwin.unlink(temporary.path)
             }
         }
 
-        try checkpoint?("temporaryCreated")
-        let handle = try FileHandle(forWritingTo: temporary)
         do {
+            try checkpoint?("temporaryCreated")
             try handle.write(contentsOf: data)
             try handle.synchronize()
             try handle.close()

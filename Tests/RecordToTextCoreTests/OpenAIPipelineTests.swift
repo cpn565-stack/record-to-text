@@ -18,7 +18,7 @@ struct OpenAIFixture {
         try .init(scope: OpenAIScope(job: job ?? self.job, duration: Double(scope.range.duration)/1000, identity: scope.identity),
                   client:.init(key:"test-secret", transport:mock))
     }
-    init(root: URL, seconds: Int, mode: OpenAIMode = .standard, limit: Double = 1200, silent: Bool = false) async throws {
+    init(root: URL, seconds: Double, mode: OpenAIMode = .standard, limit: Double = 1200, silent: Bool = false) async throws {
         self.root = root
         paths = ApplicationPaths(root:root.appendingPathComponent("Support"))
         try paths.createDirectories()
@@ -38,12 +38,31 @@ struct OpenAIFixture {
             outputDirectory:root.path,keepRawTranscript:false,backendType:.openAI,
             silenceAwareCloudSegmentation:false).configured(options)
         job = TranscriptionJob(sourcePath:url.path,snapshot:snapshot)
-        scope = try OpenAIScope(job:job,duration:Double(seconds),identity: RecordingID(checking:url))
+        scope = try OpenAIScope(job:job,duration:seconds,identity: RecordingID(checking:url))
         engine = TranscriptionEngine(runtime:runtime,paths:paths,maximumASRSegmentDuration:limit)
     }
 }
 
 final class OpenAIPipelineTests: XCTestCase {
+    func testCompletionFollowsOutputVerification() async throws {
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let f = try await OpenAIFixture(root: root, seconds: 3, mode: .deep)
+        let response = try responseFixture(#"{"result":"speech","turns":[{"speaker":"S1","start_ms":0,"end_ms":1000,"text":"完成驗證","uncertain":false}]}"#)
+        let mock = FixtureOpenAI([response, response])
+        for accept in [true, false] {
+            var events: [String] = []
+            _ = try await f.engine.run(job: f.job, openAI: f.grant(mock), persistCompletion: { result in
+                XCTAssertEqual(result.evidence?.endMs, 3000)
+                events.append("validated")
+                return accept
+            }) { update in
+                if case .stage(.completed) = update { events.append("completed") }
+            }
+            XCTAssertEqual(events, accept ? ["validated", "completed"] : ["validated"])
+        }
+    }
+
     let reply = OpenAIReply(200, Data(#"{"text":"一開始說 Hello，十點再見。","languages":[{"code":"zh"}],"extra":true}"#.utf8))
     func testSyntheticStandardWireAndPublication() async throws {
         let root = try TestSupport.makeTemporaryDirectory()

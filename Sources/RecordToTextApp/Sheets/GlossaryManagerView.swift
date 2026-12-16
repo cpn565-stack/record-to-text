@@ -11,6 +11,7 @@ struct GlossaryManagerView: View {
     @State private var searchQuery = ""
     @State private var draftName = ""
     @State private var draftTerms = ""
+    @State private var splitChinese = true
     @State private var savedBaselineName = ""
     @State private var savedBaselineTerms = ""
     @State private var glossaryPendingDeletion: GlossaryPreset?
@@ -22,7 +23,7 @@ struct GlossaryManagerView: View {
         VStack(spacing: 0) {
             SheetHeader(
                 title: "詞庫管理",
-                subtitle: "共用詞彙會套用到所有工作；專案詞庫只套用目前選取的項目。"
+                subtitle: "儲存後只影響之後新加入的錄音。共用詞彙會和選取的專案詞庫合併。"
             ) {
                 Button("完成") {
                     if saveDraft() {
@@ -248,8 +249,10 @@ struct GlossaryManagerView: View {
     // MARK: - Editor
 
     private var parsedDraftTerms: [String] {
-        TermParser.parse(draftTerms)
+        TermParser.merge([TermParser.entries(draftTerms, preserving:savedTerms, splitChinese:splitChinese)])
     }
+
+    private var savedTerms: Set<String> { Set(savedBaselineTerms.components(separatedBy:"\n")) }
 
     private var combinedTermCountWithCommon: Int {
         switch selection {
@@ -355,6 +358,8 @@ struct GlossaryManagerView: View {
                             .stroke(AppColors.hairlineBorder(colorSchemeContrast: contrast), lineWidth: 1)
                     }
 
+                TermBoundaryControls(text:$draftTerms,splitChinese:$splitChinese,saved:savedTerms)
+                    .id(savedBaselineTerms)
                 HStack(spacing: AppSpacing.sm) {
                     let count = parsedDraftTerms.count
                     let combined = combinedTermCountWithCommon
@@ -417,6 +422,7 @@ struct GlossaryManagerView: View {
     }
 
     private func loadDraft() {
+        splitChinese = true
         inlineErrorMessage = nil
         switch selection {
         case .common:
@@ -449,7 +455,7 @@ struct GlossaryManagerView: View {
         switch selection {
         case .common:
             inlineErrorMessage = nil
-            viewModel.updateCommonTerms(draftTerms)
+            viewModel.updateCommonTerms(draftTerms, parsedTerms:parsedDraftTerms)
             loadDraft()
             didSave = true
         case let .glossary(id):
@@ -462,6 +468,7 @@ struct GlossaryManagerView: View {
                 id: id,
                 name: draftName,
                 termsText: draftTerms,
+                parsedTerms: parsedDraftTerms,
                 suppressAlert: true
             )
             if updated {
@@ -499,9 +506,7 @@ struct GlossaryManagerView: View {
         else {
             return
         }
-        let merged = TermParser.parse(
-            ([draftTerms] + imported).filter { !$0.isEmpty }.joined(separator: "\n")
-        )
+        let merged = TermParser.merge([parsedDraftTerms,imported])
         draftTerms = merged.joined(separator: "\n")
     }
 

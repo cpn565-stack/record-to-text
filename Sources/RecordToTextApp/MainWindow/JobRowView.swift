@@ -353,13 +353,7 @@ struct JobRowView: View {
     }
 
     private var terminalStatusLabel: String {
-        if job.serviceRecovery?.state == .paused {
-            return "Google 忙碌，已暫停"
-        }
-        if job.networkRecovery?.state == .paused {
-            return "網路恢復逾限，已暫停"
-        }
-        return job.statusWithCompletionTime()
+        JobFailurePresentation.pausedTitle(for: job) ?? job.statusWithCompletionTime()
     }
 
     // MARK: - Completed Output & Warning Callouts
@@ -446,8 +440,11 @@ struct JobRowView: View {
                     }
                     if job.isCloudRecoveryPaused {
                         let done = job.networkRecovery?.completedSegmentCount ?? job.serviceRecovery?.completedSegmentCount ?? 0
+                        let noneSaved = job.snapshot.backendType == .openAI && done == 0
+                            && job.unverifiedCheckpoint != true && job.networkRecovery?.stopReason != .appRestarted
                         Text(cloudResumeIsAvailable
                              ? "已核對 \(done) 段 · 只重送未完成區間"
+                             : noneSaved ? "尚未保存任何片段。確認重試後會從頭轉錄。"
                              : "尚未核對可用片段，請檢查復原內容或另建工作。")
                             .font(.callout.weight(.medium))
                         if !hasResultUnknown { Text("前次結果已知").font(.caption) }

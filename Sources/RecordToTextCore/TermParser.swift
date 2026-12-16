@@ -4,8 +4,27 @@ public enum TermParser {
     private static let separators = CharacterSet(charactersIn: ",，、;；\n\r")
 
     public static func parse(_ input: String) -> [String] {
-        let parts = input.components(separatedBy: separators)
-        return deduplicate(parts.flatMap(splitImplicitCJKTerms))
+        deduplicate(entries(input))
+    }
+
+    /// Keep saved phrases intact, including intentionally joined Chinese words.
+    public static func entries(_ input: String, preserving saved: Set<String> = [],
+                               splitChinese: Bool = true) -> [String] {
+        input.components(separatedBy: .newlines).flatMap { line -> [String] in
+            if !line.isEmpty, saved.contains(line) { return [line] }
+            return line.components(separatedBy: separators).flatMap { part -> [String] in
+                let word = part.trimmingCharacters(in: .whitespacesAndNewlines)
+                if word.isEmpty { return [] }
+                return splitChinese && !saved.contains(word) ? splitImplicitCJKTerms(word) : [word]
+            }
+        }
+    }
+
+    public static func possibleWords(_ value: String) -> [String] {
+        let parts = value.split(whereSeparator: \.isWhitespace)
+        guard parts.count >= 3, parts.filter({ $0.unicodeScalars.allSatisfy(isCJKScalar) }).count >= 2,
+              value.range(of: "[A-Za-z0-9]", options: .regularExpression) != nil else { return [] }
+        return parts.map(String.init)
     }
 
     public static func merge(_ groups: [[String]]) -> [String] {
@@ -66,10 +85,12 @@ public enum TermParser {
 public struct PromptBuildResult: Equatable, Sendable {
     public let terms: [String]
     public let prompt: String
+    public let sources: [[String]]?
 
-    public init(terms: [String], prompt: String) {
+    public init(terms: [String], prompt: String, sources: [[String]]? = nil) {
         self.terms = terms
         self.prompt = prompt
+        self.sources = sources
     }
 }
 
@@ -127,6 +148,9 @@ public enum PromptBuilder {
         \(terms.joined(separator: "\n"))
         """
 
-        return PromptBuildResult(terms: terms, prompt: prompt)
+        let groups = [commonTerms, glossaryTerms, temporaryTerms].map { Set(TermParser.merge([$0])) }
+        let labels = ["共用","指定","暫用"]
+        let sources = terms.map { word in groups.indices.compactMap { groups[$0].contains(word) ? labels[$0] : nil } }
+        return PromptBuildResult(terms: terms, prompt: prompt, sources: sources)
     }
 }

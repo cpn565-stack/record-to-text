@@ -49,6 +49,10 @@ struct OpenAISettings: View {
                         viewModel.setSetting(\.openAI.languages, to: list)
                     }))
                 }
+            } else {
+                AstraProfilePicker(profile: Binding(get: { options.profile }, set: { viewModel.setSetting(\.openAI.profile, to: $0) }))
+                Text("套用到新錄音。已加入的工作保留原設定，可在工作列明確更新。推理強度與分段長度可能影響等待、截斷和費用。")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             HStack {
                 TextField("送出限額 USD（可留白）", text: $budget).frame(width: 190)
@@ -61,7 +65,7 @@ struct OpenAISettings: View {
                 }
                 Text(options.budgetUSD.map { OpenAIPricing.display($0) } ?? "未設定").font(.caption)
             }
-            Text("每批或每次覆聽獨立估算，含自動重試。實際費用以帳單為準。").font(.caption)
+            Text("每批轉錄、每次試轉及覆聽各自計算限額。整批轉錄包含自動重試。實際費用以帳單為準。").font(.caption)
         }
     }
     private func invalidate() { generation = UUID(); probe?.cancel(); status = "" }
@@ -88,6 +92,42 @@ struct OpenAISettings: View {
                     status = "無法讀取模型資訊。推論權限可能不同。" + ((error as? OpenAIError)?.localizedDescription ?? "連線未完成")
                 }
             }
+        }
+    }
+}
+
+struct AstraProfilePicker: View {
+    @Binding var profile: AstraProfile
+    var body: some View {
+        if profile.supported {
+            Picker("轉錄指令", selection: $profile.promptVersion) {
+                Text("原版 v1").tag(1)
+                Text("會議版 v2（試驗）").tag(2)
+            }
+            if profile.promptVersion == 2 {
+                Text("保留中英文原詞、專名、否定及數字更正。辨識結果仍需核對原音。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Picker("推理強度", selection: $profile.effort) {
+                Text("Low · 預設").tag("low")
+                Text("Medium · 試驗").tag("medium")
+                Text("High · 試驗").tag("high")
+            }
+            if profile.effort != "low" {
+                Text("推理可能增加等待、截斷風險與費用，辨識準確度仍需實測。").font(.caption).foregroundStyle(.secondary)
+            }
+            Picker("每段音訊上限", selection: $profile.segmentSeconds) {
+                Text("5 分鐘 · 預設").tag(300)
+                Text("10 分鐘 · 試驗").tag(600)
+                Text("15 分鐘 · 試驗").tag(900)
+            }
+            if profile.segmentSeconds > 300 {
+                Label("等待時間可能變長。中斷後需重新確認，未完成範圍可能再次計費。", systemImage: "exclamationmark.triangle")
+                    .font(.callout)
+            }
+        } else {
+            Text(profile.label)
+            Button("為新工作恢復原版設定") { profile = .init() }
         }
     }
 }
