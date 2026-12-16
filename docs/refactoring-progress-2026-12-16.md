@@ -85,6 +85,7 @@
 
 ## Batch 4｜收斂持久化層級與退役雙軌歷史包袱（規格第 05 節 / 2.4）
 
+- **Commit**：`a19204b6934f5348b0846d44bdfa97d155830c55`
 - **狀態**：✅ 已完成實作、獨立唯讀稽核修補與複驗（`Batch 4 Independent Auditor` PASS）、修補 `QueueSchedulerController` 暫停續跑競態與離線沙盒全套驗證（0 失敗）
 - **關鍵變更與已退役包袱**：
   - **單一權威 `job-journal.json`**：`JobPersistenceStore.write(_:)` 停止四檔連寫（移除 `job-journal.previous.json`、`job-ledger.json`、`recent-jobs.json` 日常寫出），僅原子寫入 `job-journal.json`（`0600`）；保留一次性舊雙檔合併升遷與 `OutputPublicationStore` 發布收據；舊檔含明文 `googleAIStudioAPIKey` 時於 Keychain 失敗／逾時絕不寫出 `job-journal.json` 且保留原檔，遷移成功並落盤後立即刪除含明文舊檔（`persistence_fixture jobs=1000` 落盤延遲由 ~158ms 降至 ~76–85ms）。
