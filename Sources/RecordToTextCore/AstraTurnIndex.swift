@@ -501,4 +501,21 @@ public struct AstraTurnIndexStore: Sendable {
             try? fm.removeItem(at: entry)
         }
     }
+
+    func saveIfMatching(
+        _ turnIndex: AstraTurnIndex?,
+        evidence: TranscriptEvidence,
+        update: (PipelineUpdate) -> Void
+    ) {
+        guard let turnIndex else { return }
+        guard turnIndex.outputSHA256 == evidence.outputHash else {
+            update(.warning(code: "astra_turn_index_hash_mismatch", message: "正式逐字稿將正常寫出，但閱讀版索引雜湊不一致而略過寫入。"))
+            return
+        }
+        do {
+            try save(turnIndex)
+        } catch {
+            update(.warning(code: "astra_turn_index_write_failed", message: "正式逐字稿將正常寫出，但無法保存閱讀版索引：\(error.localizedDescription)"))
+        }
+    }
 }

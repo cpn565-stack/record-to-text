@@ -299,4 +299,83 @@ enum JobModelDisplayHelper {
         }.joined(separator: ", ")
         return "\(requestedDisplay) → \(targets)"
     }
+
+    static func selectedModelName(_ settings: AppSettings) -> String {
+        switch settings.backendType {
+        case .googleAIStudio:
+            if let preset = GeminiModelDescriptor.presetModels.first(where: { $0.id == settings.googleAIStudioModelID }) {
+                return "Google AI Studio (\(preset.displayName))"
+            }
+            return "Google AI Studio (\(settings.googleAIStudioModelID))"
+        case .vertexAI:
+            if let preset = GeminiModelDescriptor.presetModels.first(where: { $0.id == settings.vertexAIModelID }) {
+                return "Vertex AI (\(preset.displayName))"
+            }
+            return "Vertex AI (\(settings.vertexAIModelID))"
+        case .openAI:
+            return "OpenAI · " + settings.openAI.mode.label
+        case .localQwen:
+            return ASRModelDescriptor.descriptor(id: settings.selectedModelID)?.displayName
+                ?? settings.selectedModelID
+        }
+    }
+
+    static func selectedModelIcon(_ settings: AppSettings) -> String {
+        settings.backendType == .localQwen
+            ? (CPUArchitecture.current == .x86_64 ? "cpu" : "apple.logo")
+            : "cloud.fill"
+    }
+
+    static func appSubtitle(_ settings: AppSettings) -> String {
+        switch settings.backendType {
+        case .googleAIStudio:
+            return "透過 Google AI Studio (Gemini) 產出台灣繁體逐字稿。"
+        case .vertexAI:
+            return "透過 Google Cloud Vertex AI (Gemini)，直接產出台灣繁體逐字稿。"
+        case .openAI:
+            return settings.openAI.mode.note
+        case .localQwen:
+            return "把會議錄音留在這台 Mac，產生可繼續整理的台灣繁體文字稿。"
+        }
+    }
+
+    static func selectedModelDetail(_ settings: AppSettings) -> String? {
+        switch settings.backendType {
+        case .googleAIStudio:
+            return GeminiModelDescriptor.presetModels.first(where: { $0.id == settings.googleAIStudioModelID })?.note
+        case .vertexAI:
+            return GeminiModelDescriptor.presetModels.first(where: { $0.id == settings.vertexAIModelID })?.note
+        case .openAI:
+            return settings.openAI.mode.note
+        case .localQwen:
+            return ASRModelDescriptor.descriptor(id: settings.selectedModelID)?.detail
+        }
+    }
+
+    static func outputLocationSummary(_ settings: AppSettings) -> String {
+        switch settings.outputLocationMode {
+        case .fixedDirectory:
+            return settings.defaultOutputDirectory
+        case .sameAsSource:
+            return "與來源音檔相同"
+        case .askEveryTime:
+            return "加入檔案時選擇"
+        }
+    }
+
+    static func promptPreview(for snapshot: JobSnapshot) -> String {
+        guard snapshot.backendType != .localQwen else {
+            let context = snapshot.cloudRecordingContext.isEmpty ? "未填寫" : "本機不套用\n\(snapshot.cloudRecordingContext)"
+            return "\(snapshot.prompt)\n\n錄音背景：\(context)"
+        }
+        do {
+            return try GeminiTranscriptPrompt.preview(
+                terms: snapshot.terms,
+                canonicalPrompt: snapshot.prompt,
+                context: snapshot.cloudRecordingContext
+            )
+        } catch {
+            return error.localizedDescription
+        }
+    }
 }

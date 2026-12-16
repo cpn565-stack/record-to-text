@@ -11,9 +11,16 @@ enum AstraTrialState {
 }
 
 struct AstraTrialView: View {
-    @ObservedObject var model: AppViewModel
+    let model: AppViewModel
+    @ObservedObject var batch: OpenAIBatchController
     let trial: AstraTrial
     @State private var copied = false
+
+    init(model: AppViewModel, trial: AstraTrial) {
+        self.model = model
+        self.batch = model.openAIBatch
+        self.trial = trial
+    }
 
     private var cap: Decimal? { model.settings.openAI.budgetUSD }
     private var overBudget: Bool { cap.map { $0 < trial.reservation } ?? false }
@@ -29,7 +36,7 @@ struct AstraTrialView: View {
                     Text(trial.clip.label).font(.headline.monospacedDigit())
                     Text(trial.scope.snapshot.openAI.profile.label)
                     Text("只試選取的 30 秒，無法驗證跨段延續及長段連線。").font(.caption).foregroundStyle(.secondary)
-                    switch model.trialState {
+                    switch batch.trialState {
                     case .ready:
                         selection
                         price
@@ -62,14 +69,14 @@ struct AstraTrialView: View {
     @ViewBuilder private var selection: some View {
         if let window = trial.windows.first(where: { $0.start <= trial.clip.start && trial.clip.end <= $0.end }) {
             if trial.windows.count > 1 {
-                Picker("未完成範圍", selection: Binding(get: { window.start }, set: model.selectTrialStart)) {
+                Picker("未完成範圍", selection: Binding(get: { window.start }, set: batch.selectTrialStart)) {
                     ForEach(trial.windows, id: \.self) { range in Text(range.label).tag(range.start) }
                 }
             }
             let last = (window.duration - AstraTrial.durationMS) / 1000
             if last > 0 {
                 let offset = Binding<Int>(get: { (trial.clip.start - window.start) / 1000 },
-                                          set: { model.selectTrialStart(window.start + $0 * 1000) })
+                                          set: { batch.selectTrialStart(window.start + $0 * 1000) })
                 HStack {
                     Text("調整起點")
                     Slider(value: Binding(get: { Double(offset.wrappedValue) }, set: { offset.wrappedValue = Int($0.rounded()) }),
@@ -121,16 +128,16 @@ struct AstraTrialView: View {
 
     private var controls: some View {
         HStack {
-            if !model.trialState.isRunning {
-                Button("返回批次確認") { model.returnToBatchPreview() }
+            if !batch.trialState.isRunning {
+                Button("返回批次確認") { batch.returnToBatchPreview() }
             }
             Spacer()
-            if model.trialState.isRunning {
-                Button("取消試轉") { model.cancelAstraTrial() }.keyboardShortcut(.cancelAction)
+            if batch.trialState.isRunning {
+                Button("取消試轉") { batch.cancelAstraTrial() }.keyboardShortcut(.cancelAction)
             } else {
-                Button("關閉") { model.cancelAudioBatch() }.keyboardShortcut(.cancelAction)
-                if case .ready = model.trialState {
-                    Button("只送出這 30 秒") { model.confirmAstraTrial() }
+                Button("關閉") { batch.cancelAudioBatch() }.keyboardShortcut(.cancelAction)
+                if case .ready = batch.trialState {
+                    Button("只送出這 30 秒") { batch.confirmAstraTrial() }
                         .buttonStyle(.borderedProminent).disabled(overBudget)
                 }
             }

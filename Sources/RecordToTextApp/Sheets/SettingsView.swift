@@ -129,8 +129,24 @@ struct SettingsView: View {
 
 private struct SettingsContentView: View {
     @ObservedObject var viewModel: AppViewModel
+    @ObservedObject private var credentials: CredentialProbeController
+    @ObservedObject private var localModel: LocalModelController
+    @ObservedObject private var recovery: RecoveryCleanupController
     @ObservedObject var connectionController: SettingsConnectionTestController
     let reduceMotionOverride: Bool?
+
+    init(
+        viewModel: AppViewModel,
+        connectionController: SettingsConnectionTestController,
+        reduceMotionOverride: Bool?
+    ) {
+        self.viewModel = viewModel
+        self.credentials = viewModel.credentialProbe
+        self.localModel = viewModel.localModel
+        self.recovery = viewModel.recoveryCleanup
+        self.connectionController = connectionController
+        self.reduceMotionOverride = reduceMotionOverride
+    }
 
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
@@ -309,10 +325,10 @@ private struct SettingsContentView: View {
             isPresented: $isLocalFinishedCleanupPresented,
             titleVisibility: .visible
         ) {
-            Button("刪除紀錄", role: .destructive) { viewModel.clearRecentJobs() }
+            Button("刪除紀錄", role: .destructive) { recovery.clearRecentJobs() }
             Button("取消", role: .cancel) {}
         } message: {
-            Text(viewModel.finishedCleanupPreview.message)
+            Text(recovery.finishedCleanupPreview.message)
         }
         .sheet(isPresented: $isLocalUnsuccessfulCleanupPresented) {
             CleanupSheet(viewModel: viewModel)
@@ -488,8 +504,8 @@ private struct SettingsContentView: View {
         Section("本機執行環境") {
             LabeledContent("環境") {
                 Text(
-                    viewModel.environmentReport?.backendType == .localQwen
-                        && viewModel.environmentReport?.isReady == true
+                    localModel.environmentReport?.backendType == .localQwen
+                        && localModel.environmentReport?.isReady == true
                         ? "所需工具已找到" : "請執行環境檢查"
                 )
                 .foregroundStyle(.secondary)
@@ -502,19 +518,19 @@ private struct SettingsContentView: View {
 
     private var credentialStorageFeedback: some View {
         let presentation = CredentialStoragePresentation(
-            state: viewModel.googleAIStudioCredentialStorageState,
-            isLoading: viewModel.isGoogleAIStudioCredentialLoading,
-            isSaving: viewModel.isGoogleAIStudioCredentialSaving,
-            migrationPending: viewModel.hasPendingGoogleAIStudioCredentialMigration
+            state: credentials.googleAIStudioCredentialStorageState,
+            isLoading: credentials.isGoogleAIStudioCredentialLoading,
+            isSaving: credentials.isGoogleAIStudioCredentialSaving,
+            migrationPending: credentials.hasPendingGoogleAIStudioCredentialMigration
         )
         return VStack(alignment: .leading, spacing: 4) {
             Label(presentation.title, systemImage: presentation.symbol)
                 .font(.callout)
                 .foregroundStyle(presentation.needsAttention ? AppColors.warning : Color.secondary)
-            Text(viewModel.googleAIStudioCredentialStorageDescription)
+            Text(credentials.googleAIStudioCredentialStorageDescription)
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            if viewModel.googleAIStudioCredentialStorageState == .memoryOnly {
+            if credentials.googleAIStudioCredentialStorageState == .memoryOnly {
                 Text("重新啟動後可能需要重新輸入；連線驗證成功不代表已儲存。")
                     .font(.callout)
                     .foregroundStyle(AppColors.warning)
@@ -569,7 +585,7 @@ private struct SettingsContentView: View {
                 prompt: Text("請貼上 Google AI Studio API Key")
             )
             .textFieldStyle(.roundedBorder)
-            .disabled(viewModel.isGoogleAIStudioCredentialLoading || viewModel.isGoogleAIStudioCredentialSaving)
+            .disabled(credentials.isGoogleAIStudioCredentialLoading || credentials.isGoogleAIStudioCredentialSaving)
             .appErrorShake(
                 trigger: connectionController.apiKeyFailureShakeTrigger,
                 reduceMotion: effectiveReduceMotion
@@ -591,13 +607,13 @@ private struct SettingsContentView: View {
                     connectionController.apiKeyTestState.clearResult()
                 }
                 .disabled(
-                    viewModel.isGoogleAIStudioCredentialLoading
-                        || viewModel.isGoogleAIStudioCredentialSaving
+                    credentials.isGoogleAIStudioCredentialLoading
+                        || credentials.isGoogleAIStudioCredentialSaving
                         || GoogleAIStudioAPIKeyDraftPolicy.shouldDisableSave(
                             normalizedDraft: normalizedAPIKeyDraft,
                             normalizedInMemoryAPIKey: normalizedInMemoryAPIKey,
-                            storageState: viewModel.googleAIStudioCredentialStorageState,
-                            hasPendingMigration: viewModel.hasPendingGoogleAIStudioCredentialMigration
+                            storageState: credentials.googleAIStudioCredentialStorageState,
+                            hasPendingMigration: credentials.hasPendingGoogleAIStudioCredentialMigration
                         )
                 )
 
@@ -605,7 +621,7 @@ private struct SettingsContentView: View {
                     testGoogleAIStudioAPIKey()
                 }
                 .disabled(
-                    viewModel.isGoogleAIStudioCredentialLoading
+                    credentials.isGoogleAIStudioCredentialLoading
                         || connectionController.apiKeyTestState.isTesting
                         || normalizedAPIKeyDraft == nil
                 )
@@ -613,7 +629,7 @@ private struct SettingsContentView: View {
                 Button("清除", role: .destructive) {
                     Task {
                         let attemptedDraft = apiKeyDraft
-                        let succeeded = await viewModel.setGoogleAIStudioAPIKey(nil)
+                        let succeeded = await credentials.setGoogleAIStudioAPIKey(nil)
                         updateAPIKeyDraft(GoogleAIStudioAPIKeyDraftPolicy.afterClearAttempt(
                             succeeded: succeeded,
                             attemptedDraft: attemptedDraft,
@@ -623,8 +639,8 @@ private struct SettingsContentView: View {
                     }
                 }
                 .disabled(
-                    viewModel.isGoogleAIStudioCredentialLoading || (
-                        viewModel.googleAIStudioCredentialStorageState == .absent
+                    credentials.isGoogleAIStudioCredentialLoading || (
+                        credentials.googleAIStudioCredentialStorageState == .absent
                             && normalizedInMemoryAPIKey == nil
                             && normalizedAPIKeyDraft == nil
                     )
@@ -942,38 +958,38 @@ private struct SettingsContentView: View {
                     set: { viewModel.setSelectedModelID($0) }
                 )
             ) {
-                ForEach(viewModel.availableModels) { model in
+                ForEach(ASRModelDescriptor.currentAvailable) { model in
                     Text(model.displayName).tag(model.id)
                 }
-                if !viewModel.availableModels.contains(where: {
+                if !ASRModelDescriptor.currentAvailable.contains(where: {
                     $0.id == viewModel.settings.selectedModelID
                 }) {
                     Text(viewModel.settings.selectedModelID)
                         .tag(viewModel.settings.selectedModelID)
                 }
             }
-            .disabled(viewModel.modelDownloadPhase.isBusy)
+            .disabled(localModel.modelDownloadPhase.isBusy)
 
             HStack(spacing: AppSpacing.sm) {
-                Button(viewModel.modelDownloadButtonTitle) {
-                    viewModel.downloadSelectedModel()
+                Button(localModel.modelDownloadButtonTitle) {
+                    localModel.downloadSelectedModel()
                 }
-                .disabled(!viewModel.canDownloadSelectedModel)
+                .disabled(!localModel.canDownloadSelectedModel)
 
-                if viewModel.modelDownloadPhase.isBusy {
+                if localModel.modelDownloadPhase.isBusy {
                     ProgressView()
                         .controlSize(.small)
                     Button("取消") {
-                        viewModel.cancelModelDownload()
+                        localModel.cancelModelDownload()
                     }
-                } else if viewModel.isModelCacheStatusRefreshing {
+                } else if localModel.isModelCacheStatusRefreshing {
                     ProgressView()
                         .controlSize(.small)
-                } else if viewModel.isSelectedModelCached {
+                } else if localModel.isSelectedModelCached {
                     Label("App 模型目錄已就緒", systemImage: "checkmark.circle.fill")
                         .font(.caption)
                         .foregroundStyle(AppColors.success)
-                } else if viewModel.isSelectedModelInDefaultHFCache {
+                } else if localModel.isSelectedModelInDefaultHFCache {
                     Label("可從 ~/.cache/huggingface 直接匯入", systemImage: "externaldrive.fill.badge.checkmark")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -987,21 +1003,21 @@ private struct SettingsContentView: View {
                     .textSelection(.enabled)
             }
 
-            if let detail = viewModel.selectedModelDetail {
+            if let detail = JobModelDisplayHelper.selectedModelDetail(viewModel.settings) {
                 Text(detail)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
 
-            if !viewModel.modelDownloadProgressLine.isEmpty {
-                Text(viewModel.modelDownloadProgressLine)
+            if !localModel.modelDownloadProgressLine.isEmpty {
+                Text(localModel.modelDownloadProgressLine)
                     .font(AppTypography.monoDetail)
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
                     .lineLimit(3)
             }
 
-            switch viewModel.modelDownloadPhase {
+            switch localModel.modelDownloadPhase {
             case let .succeeded(message):
                 Text(message)
                     .font(.caption)
@@ -1025,7 +1041,7 @@ private struct SettingsContentView: View {
             }
         }
         .onAppear {
-            viewModel.refreshSelectedModelCacheStatus()
+            localModel.refreshSelectedModelCacheStatus()
         }
     }
 
@@ -1194,18 +1210,18 @@ private struct SettingsContentView: View {
 
                 HStack(spacing: AppSpacing.sm) {
                     Button("刪除全部已結束紀錄…") {
-                        viewModel.freezeFinished()
+                        recovery.freezeFinished()
                         isLocalFinishedCleanupPresented = true
                     }
-                    .disabled(!viewModel.hasClearableFinishedJobs)
+                    .disabled(!recovery.hasClearableFinishedJobs)
 
-                    if viewModel.hasUnsuccessfulItemsToClean {
+                    if recovery.hasUnsuccessfulItemsToClean {
                         Button("清除未成功項目與殘留檔…", role: .destructive) {
-                            viewModel.requestUnsuccessfulCleanup {
+                            recovery.requestUnsuccessfulCleanup {
                                 isLocalUnsuccessfulCleanupPresented = true
                             }
                         }
-                        .disabled(viewModel.isUnsuccessfulCleanupRunning || viewModel.isPreparingUnsuccessfulCleanup)
+                        .disabled(recovery.isUnsuccessfulCleanupRunning || recovery.isPreparingUnsuccessfulCleanup)
                     }
                 }
 
@@ -1216,7 +1232,7 @@ private struct SettingsContentView: View {
 
             Section("App 資料") {
                 LabeledContent("Application Support") {
-                    Text(viewModel.applicationSupportURL.path)
+                    Text(viewModel.paths.root.path)
                         .font(AppTypography.monoDetail)
                         .lineLimit(2)
                         .truncationMode(.middle)
@@ -1228,7 +1244,7 @@ private struct SettingsContentView: View {
                 HStack(spacing: AppSpacing.sm) {
                     AnimatedCopyButton(title: "複製路徑") {
                         NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(viewModel.applicationSupportURL.path, forType: .string)
+                        NSPasteboard.general.setString(viewModel.paths.root.path, forType: .string)
                     }
 
                     Button("在 Finder 顯示") {
@@ -1288,8 +1304,8 @@ private struct SettingsContentView: View {
         Task { @MainActor in
             await save.value
             if entry == .environment {
-                await viewModel.waitForPendingCredentialSaves()
-                viewModel.refreshEnvironment()
+                await credentials.waitForPendingCredentialSaves()
+                localModel.refreshEnvironment()
                 isLocalEnvironmentPresented = true
             }
         }

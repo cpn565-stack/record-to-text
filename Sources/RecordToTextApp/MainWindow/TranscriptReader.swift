@@ -230,10 +230,17 @@ struct ReadingText: NSViewRepresentable {
 
 struct TranscriptReader: View {
     @ObservedObject var viewModel: AppViewModel
+    @ObservedObject private var scheduler: QueueSchedulerController
     @ObservedObject var session: ReaderSession
     @State private var quickLook: URL?
     @FocusState private var focused: Bool
     @FocusState private var playerFocused: Bool
+
+    init(viewModel: AppViewModel, session: ReaderSession) {
+        self.viewModel = viewModel
+        self.scheduler = viewModel.queueScheduler
+        self.session = session
+    }
 
     var body: some View {
         GeometryReader { geo in

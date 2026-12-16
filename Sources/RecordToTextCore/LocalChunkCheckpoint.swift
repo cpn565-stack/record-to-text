@@ -130,4 +130,93 @@ public enum LocalChunkCheckpoint {
         }
         return valid ? payload : nil
     }
+
+    static func preserveRecoveryData(
+        job: TranscriptionJob,
+        stage: TranscriptionStage,
+        error: Error,
+        normalizedAudioURL: URL,
+        segmentManifestURL: URL,
+        recoveryDirectory: URL
+    ) throws -> URL {
+        struct RecoveryMetadata: Codable {
+            let schemaVersion: Int
+            let jobID: UUID
+            let sourcePath: String
+            let sourceSlice: TranscriptionSourceSlice?
+            let failureStage: String
+            let createdAt: Date
+            let technicalError: String
+        }
+
+        let fileManager = FileManager.default
+        try fileManager.createDirectory(
+            at: recoveryDirectory,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        try fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: recoveryDirectory.path)
+
+        let recoveredWAV = recoveryDirectory.appendingPathComponent("normalized.wav")
+        if fileManager.fileExists(atPath: recoveredWAV.path) {
+            try fileManager.removeItem(at: recoveredWAV)
+        }
+        try fileManager.moveItem(at: normalizedAudioURL, to: recoveredWAV)
+
+        if fileManager.fileExists(atPath: segmentManifestURL.path) {
+            let recoveredManifest = recoveryDirectory.appendingPathComponent("segment-manifest.json")
+            if fileManager.fileExists(atPath: recoveredManifest.path) {
+                try fileManager.removeItem(at: recoveredManifest)
+            }
+            try fileManager.copyItem(at: segmentManifestURL, to: recoveredManifest)
+        }
+
+        try OutputPublicationStore.writePartialTranscript(
+            from: segmentManifestURL,
+            error: error,
+            to: recoveryDirectory
+        )
+
+        let metadata = RecoveryMetadata(
+            schemaVersion: 1,
+            jobID: UUID(uuidString: recoveryDirectory.lastPathComponent) ?? job.id,
+            sourcePath: job.sourcePath,
+            sourceSlice: job.sourceSlice,
+            failureStage: stage.rawValue,
+            createdAt: Date(),
+            technicalError: error.localizedDescription
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        encoder.dateEncodingStrategy = .iso8601
+        try AtomicFileWriter.write(
+            try encoder.encode(metadata),
+            to: recoveryDirectory.appendingPathComponent("recovery.json")
+        )
+        return recoveryDirectory
+    }
+
+    static func cleanupCompletedDirectories(
+        workingDirectory: URL,
+        localRecoveryDirectory: URL,
+        update: (PipelineUpdate) -> Void
+    ) -> Bool {
+        let fileManager = FileManager.default
+        var cleanupWarningEmitted = false
+        do {
+            if fileManager.fileExists(atPath: workingDirectory.path) {
+                try fileManager.removeItem(at: workingDirectory)
+            }
+        } catch {
+            cleanupWarningEmitted = true
+            update(.warning(code: "temporary_cleanup_failed", message: "逐字稿已完成，但無法清除工作暫存資料：\(workingDirectory.path)"))
+        }
+        if fileManager.fileExists(atPath: localRecoveryDirectory.path) {
+            do { try fileManager.removeItem(at: localRecoveryDirectory) }
+            catch {
+                update(.warning(code: "chunk_checkpoint_cleanup_failed", message: "逐字稿已完成，但無法清除內部 chunk checkpoint：\(localRecoveryDirectory.path)"))
+            }
+        }
+        return cleanupWarningEmitted
+    }
 }

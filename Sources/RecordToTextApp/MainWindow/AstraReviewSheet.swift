@@ -2,7 +2,9 @@ import RecordToTextCore
 import SwiftUI
 
 struct AstraReviewSheet: View {
-    @ObservedObject var model: AppViewModel
+    let model: AppViewModel
+    @ObservedObject var batch: OpenAIBatchController
+    @ObservedObject var credentials: CredentialProbeController
     @ObservedObject var session: ReaderSession
     @State private var terms = ""
     @State private var context = ""
@@ -19,6 +21,8 @@ struct AstraReviewSheet: View {
 
     init(model: AppViewModel, session: ReaderSession, initial: AstraReview? = nil, message: String = "") {
         self.model = model
+        self.batch = model.openAIBatch
+        self.credentials = model.credentialProbe
         self.session = session
         _review = State(initialValue: initial)
         _revision = State(initialValue: session.revision)
@@ -75,7 +79,7 @@ struct AstraReviewSheet: View {
                 if review == nil {
                     Button("送出選段", action: send)
                         .buttonStyle(.borderedProminent)
-                        .disabled(!valid || !model.canReview || model.openAIKey == nil || operation != nil)
+                        .disabled(!valid || !batch.canReview || credentials.openAIKey == nil || operation != nil)
                 } else {
                     Button("另存獨立建議", action: export)
                         .disabled(writing || review?.differences.isEmpty != false)
@@ -146,9 +150,9 @@ struct AstraReviewSheet: View {
             Text("僅送選段、所選原句與勾選資料。每次確認最多一次請求，重送可能再次計費。估價日 2026-12-12，未含稅與重送。已停用儲存回應，服務的濫用監控資料仍可能保留 30 天。")
                 .font(.callout)
                 .foregroundStyle(.secondary)
-            if model.openAIKey == nil {
+            if credentials.openAIKey == nil {
                 Text("請先到設定提供 OpenAI 金鑰。")
-            } else if !model.canReview && operation == nil {
+            } else if !batch.canReview && operation == nil {
                 Text("目前正在轉錄或處理其他工作，結束後可送出。")
             }
         }
@@ -280,7 +284,7 @@ struct AstraReviewSheet: View {
     }
 
     private func send() {
-        guard operation == nil, model.canReview, valid else { return }
+        guard operation == nil, batch.canReview, valid else { return }
         let token = UUID()
         let selectedTerms = keywords
         let selectedContext = background
@@ -303,7 +307,7 @@ struct AstraReviewSheet: View {
                 }
             }
             do {
-                let value = try await model.review(
+                let value = try await batch.review(
                     session,
                     id: token,
                     keywords: selectedTerms,

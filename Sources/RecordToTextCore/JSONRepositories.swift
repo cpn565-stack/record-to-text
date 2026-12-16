@@ -256,4 +256,51 @@ public enum LenientCollectionLoader {
             diagnosticMessage: "最近工作無法解析，已重建空白清單。\(quarantineNote)"
         )
     }
+
+    public struct StrictLoadOutcome<Value> {
+        public let value: Value
+        public let blocked: Bool
+        public let diagnosticMessage: String?
+    }
+
+    /// Loads a strict Codable file, quarantining a corrupt JSON copy when
+    /// possible or blocking writes so unreadable data is never overwritten.
+    public static func loadOrQuarantine<Value: Codable>(
+        from repository: JSONRepository<Value>,
+        default defaultValue: @autoclosure () -> Value,
+        label: String,
+        writeTargetLabel: String,
+        fallbackDescription: String,
+        alreadyBlocked: Bool = false,
+        fileManager: FileManager = .default,
+        now: Date = Date()
+    ) -> StrictLoadOutcome<Value> {
+        if alreadyBlocked {
+            return StrictLoadOutcome(value: defaultValue(), blocked: true, diagnosticMessage: nil)
+        }
+        do {
+            let loaded = try repository.load(default: defaultValue())
+            return StrictLoadOutcome(value: loaded, blocked: false, diagnosticMessage: nil)
+        } catch {
+            if error is DecodingError, fileManager.fileExists(atPath: repository.url.path) {
+                if let backup = quarantine(url: repository.url, fileManager: fileManager, now: now) {
+                    return StrictLoadOutcome(
+                        value: defaultValue(),
+                        blocked: false,
+                        diagnosticMessage: "\(label)無法解析，已\(fallbackDescription)（原檔已備份為 \(backup)）：\(error.localizedDescription)"
+                    )
+                }
+                return StrictLoadOutcome(
+                    value: defaultValue(),
+                    blocked: true,
+                    diagnosticMessage: "\(label)無法解析且無法備份原檔；已保留原檔並停用\(writeTargetLabel)寫入：\(error.localizedDescription)"
+                )
+            }
+            return StrictLoadOutcome(
+                value: defaultValue(),
+                blocked: true,
+                diagnosticMessage: "\(label)無法讀取；已保留原檔並停用\(writeTargetLabel)寫入：\(error.localizedDescription)"
+            )
+        }
+    }
 }

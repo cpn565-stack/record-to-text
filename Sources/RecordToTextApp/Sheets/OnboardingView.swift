@@ -4,6 +4,8 @@ import SwiftUI
 
 struct OnboardingView: View {
     @ObservedObject var viewModel: AppViewModel
+    @ObservedObject private var localModel: LocalModelController
+    @ObservedObject private var credentials: CredentialProbeController
     @Environment(\.openSettings) private var openSettings
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorSchemeContrast) private var contrast
@@ -12,6 +14,12 @@ struct OnboardingView: View {
     @State private var isEnvironmentDetailsPresented = false
 
     private let stepCount = 3
+
+    init(viewModel: AppViewModel) {
+        self.viewModel = viewModel
+        self.localModel = viewModel.localModel
+        self.credentials = viewModel.credentialProbe
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -58,9 +66,9 @@ struct OnboardingView: View {
                         let next = step + 1
                         advanceStep(to: next)
                         if next == 2 {
-                            viewModel.refreshEnvironment()
+                            localModel.refreshEnvironment()
                             if viewModel.settings.backendType == .localQwen {
-                                viewModel.refreshSelectedModelCacheStatus()
+                                localModel.refreshSelectedModelCacheStatus()
                             }
                         }
                     }
@@ -224,7 +232,7 @@ struct OnboardingView: View {
     // MARK: - Step 3: Environment & Readiness
 
     private var needsAdditionalSetupInSettings: Bool {
-        if let report = viewModel.environmentReport, !report.isReady {
+        if let report = localModel.environmentReport, !report.isReady {
             return true
         }
         switch viewModel.settings.backendType {
@@ -233,9 +241,9 @@ struct OnboardingView: View {
                 .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true
         case .vertexAI:
             return false
-        case .openAI: return viewModel.openAIKey == nil
+        case .openAI: return credentials.openAIKey == nil
         case .localQwen:
-            return !viewModel.isSelectedModelCached
+            return !localModel.isSelectedModelCached
         }
     }
 
@@ -256,7 +264,7 @@ struct OnboardingView: View {
                     .frame(maxWidth: 520)
             }
 
-            if let report = viewModel.environmentReport {
+            if let report = localModel.environmentReport {
                 let allReady = !needsAdditionalSetupInSettings
                 InlineCallout(color: allReady ? AppColors.success : AppColors.warning) {
                     HStack(spacing: AppSpacing.md) {
@@ -288,9 +296,9 @@ struct OnboardingView: View {
             }
         }
         .onAppear {
-            viewModel.refreshEnvironment()
+            localModel.refreshEnvironment()
             if viewModel.settings.backendType == .localQwen {
-                viewModel.refreshSelectedModelCacheStatus()
+                localModel.refreshSelectedModelCacheStatus()
             }
         }
     }

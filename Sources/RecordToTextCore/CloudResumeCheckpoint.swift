@@ -423,4 +423,135 @@ public enum CloudResumeCheckpointLoader {
     private static func standardizedPath(_ path: String) -> String {
         URL(fileURLWithPath: path).standardizedFileURL.path
     }
+
+    /// Cancellation creates recovery data only when there is actual text to
+    /// retrieve. A freshly-created manifest with no completed output is not a
+    /// useful checkpoint and should disappear with the normal temp cleanup.
+    static func containsRecoverableText(
+        manifestURL: URL,
+        fileManager: FileManager = .default
+    ) -> Bool {
+        guard let data = try? Data(contentsOf: manifestURL),
+              let manifest = try? JSONDecoder().decode(AudioSegmentManifest.self, from: data)
+        else {
+            return false
+        }
+        return manifest.segments.contains { segment in
+            let completed = URL(fileURLWithPath: segment.outputPath)
+            let partial = URL(fileURLWithPath: segment.outputPath + ".partial.txt")
+            return [completed, partial].contains { url in
+                fileManager.fileExists(atPath: url.path)
+                    && (try? TextFileValidator.readNonEmptyUTF8(at: url)) != nil
+            }
+        }
+    }
+
+    static func loadForExecution(
+        job: TranscriptionJob,
+        metadata: AudioMetadata,
+        sourceTimeOffset: Double,
+        segmentLimit: TimeInterval,
+        paths: ApplicationPaths,
+        update: (PipelineUpdate) -> Void
+    ) throws -> CloudResumeCheckpoint? {
+        guard let rawRecoveryPath = job.resumeFromRecoveryDirectory else { return nil }
+        let loaded = try load(
+            recoveryDirectory: URL(fileURLWithPath: rawRecoveryPath, isDirectory: true),
+            job: job, sourceDuration: metadata.duration, sourceTimeOffset: sourceTimeOffset,
+            maximumSegmentDuration: segmentLimit, paths: paths,
+            allowCrossCloudBackend: job.continuationParentJobID != nil,
+            verifiedSource: job.verifiedRecording, fileManager: FileManager.default
+        )
+        update(.log(level: "info", message: "已驗證雲端復原檢查點，將重用 \(loaded.reusableSegments.count) 個已完成片段。"))
+        return loaded
+    }
+
+    static func seedReusableSegments(
+        from checkpoint: CloudResumeCheckpoint,
+        into manifest: inout AudioSegmentManifest,
+        speakerRoster: inout SpeakerRoster,
+        segmentsDirectory: URL,
+        openAI: Bool,
+        carryTerms: Bool,
+        terms: [String]
+    ) throws {
+        manifest.discardedDiagnostics = checkpoint.discardedDiagnostics.map {
+            var diagnostic = $0
+            diagnostic.reusedFromCheckpoint = true
+            return diagnostic
+        }
+        for segmentIndex in checkpoint.reusableSegments.keys.sorted() {
+            guard let reusable = checkpoint.reusableSegments[segmentIndex],
+                  manifest.segments.indices.contains(segmentIndex - 1)
+            else { continue }
+            let idx = segmentIndex - 1
+            let record = manifest.segments[idx]
+            let destination = URL(fileURLWithPath: record.outputPath)
+            let checked = openAI
+                ? TranscriptTimestampResult(text: reusable.transcript, review: reusable.diagnostic?.timestampReview ?? .init(disposition: .unchanged, issues: []))
+                : TranscriptTimestampValidator.validate(text: reusable.transcript, startSeconds: record.startSeconds, endSeconds: record.endSeconds)
+            try AtomicFileWriter.writeText(checked.text, to: destination)
+            manifest.segments[idx].transcriptHash = try FileIntegrity.sha256(of: destination)
+            if let reusableTurns = reusable.astraTurns {
+                let turnsURL = record.turnsPath.map { URL(fileURLWithPath: $0) }
+                    ?? segmentsDirectory.appendingPathComponent(String(format: "segment-%04d.turns.json", segmentIndex))
+                try OutputPublicationStore.writePrivateJSON(reusableTurns, to: turnsURL)
+                manifest.segments[idx].turnsPath = turnsURL.path
+                manifest.segments[idx].turnsHash = try FileIntegrity.sha256(of: turnsURL)
+            } else {
+                manifest.segments[idx].turnsPath = nil
+                manifest.segments[idx].turnsHash = nil
+            }
+            var diagnostic = reusable.diagnostic ?? CloudSegmentDiagnostic(
+                startSeconds: record.startSeconds, endSeconds: record.endSeconds, outcome: .completed
+            )
+            diagnostic.reusedFromCheckpoint = true
+            if checked.review.needsReview || diagnostic.timestampReview == nil { diagnostic.timestampReview = checked.review }
+            manifest.segments[idx].diagnostic = diagnostic
+            manifest.segments[idx].status = reusable.status
+            manifest.segments[idx].completedEventCount = 1
+            manifest.segments[idx].failureMessage = nil
+            manifest.segments[idx].cloudMetadata = reusable.metadata
+            manifest.segments[idx].reusedFromCheckpoint = true
+            if carryTerms {
+                manifest.segments[idx].astraPrior = AstraPriorSegment.inputs(manifest.segments, before: idx)
+            }
+            if !openAI {
+                speakerRoster.observe(transcript: checked.text, segmentIndex: segmentIndex, knownTerms: terms)
+            }
+        }
+        manifest.speakerRoster = speakerRoster
+    }
+
+    static func reuseCompletedSegmentIfPresent(
+        at zeroBasedIndex: Int,
+        manifest: AudioSegmentManifest,
+        update: (PipelineUpdate) -> Void
+    ) -> Bool {
+        let totalSegments = manifest.expectedSegmentCount
+        let record = manifest.segments[zeroBasedIndex]
+        let transcriptURL = URL(fileURLWithPath: record.outputPath)
+        guard (record.status == .completed || record.status == .completedWithGaps),
+              record.completedEventCount == 1,
+              record.reusedFromCheckpoint == true,
+              (try? TextFileValidator.readNonEmptyUTF8(at: transcriptURL)) != nil
+        else { return false }
+        let segmentIndex = record.segmentIndex
+        let maxProgress = 8.0 + (Double(segmentIndex) / Double(totalSegments)) * 80.0
+        update(.log(level: "info", message: "［第 \(segmentIndex)/\(totalSegments) 段］沿用已完成檢查點，不重新壓縮、上傳或計費轉錄。"))
+        if let metadata = record.cloudMetadata {
+            CloudFailureDiagnostic.emitCloudMetadataLog(metadata, segmentIndex: segmentIndex, segmentCount: totalSegments, update: update)
+        }
+        update(.progress(current: maxProgress, total: 100, unit: "percent|\(segmentIndex)|\(totalSegments)"))
+        return true
+    }
+}
+
+struct CloudSafetyGapSummaryError: LocalizedError {
+    let segmentIndices: [Int]
+
+    var errorDescription: String? {
+        let labels = segmentIndices.map(String.init).joined(separator: "、")
+        return "第 \(labels) 段遭 Google 內容安全政策攔截；其餘片段已繼續完成。"
+    }
 }

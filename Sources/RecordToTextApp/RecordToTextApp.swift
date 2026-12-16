@@ -128,50 +128,7 @@ struct RecordToTextApp: App {
             }
 
             CommandMenu("轉錄") {
-                Button("開始轉文字") {
-                    viewModel.startQueuedJobs()
-                }
-                .keyboardShortcut(.return, modifiers: .command)
-                .disabled(!viewModel.canRequestStart)
-
-                Button("取消目前工作") {
-                    viewModel.cancelCurrentJob()
-                }
-                .keyboardShortcut(".", modifiers: .command)
-                .disabled(!viewModel.canRequestCancel)
-
-                Divider()
-
-                Button("詞庫管理…") {
-                    viewModel.isGlossaryManagerPresented = true
-                }
-                .keyboardShortcut("l", modifiers: [.command, .shift])
-
-                Button("合併文字稿…") {
-                    viewModel.chooseAndMergeTranscriptFiles()
-                }
-                .keyboardShortcut("m", modifiers: [.command, .shift])
-
-                if let reader = viewModel.reader, reader.edition != nil {
-                    Divider()
-                    ReaderModeCommand(session: reader)
-                }
-
-                Divider()
-
-                Button("環境檢查…") {
-                    viewModel.refreshEnvironment()
-                    viewModel.isEnvironmentPresented = true
-                }
-
-                Button("復原掃描…") {
-                    viewModel.refreshRecoveryScan()
-                }
-
-                Button("清除未成功項目與殘留檔…") {
-                    viewModel.requestUnsuccessfulCleanup()
-                }
-                .disabled(!viewModel.hasUnsuccessfulItemsToClean || viewModel.isUnsuccessfulCleanupRunning)
+                TranscriptionMenuCommands(viewModel: viewModel)
             }
         }
 
@@ -179,6 +136,67 @@ struct RecordToTextApp: App {
             SettingsView(viewModel: viewModel)
                 .tint(AppColors.accent)
         }
+    }
+}
+
+private struct TranscriptionMenuCommands: View {
+    @ObservedObject var viewModel: AppViewModel
+    @ObservedObject private var scheduler: QueueSchedulerController
+    @ObservedObject private var recovery: RecoveryCleanupController
+    @ObservedObject private var batch: OpenAIBatchController
+
+    init(viewModel: AppViewModel) {
+        self.viewModel = viewModel
+        self.scheduler = viewModel.queueScheduler
+        self.recovery = viewModel.recoveryCleanup
+        self.batch = viewModel.openAIBatch
+    }
+
+    var body: some View {
+        Button("開始轉文字") {
+            scheduler.startQueuedJobs()
+        }
+        .keyboardShortcut(.return, modifiers: .command)
+        .disabled(!viewModel.canRequestStart)
+
+        Button("取消目前工作") {
+            scheduler.cancelCurrentJob()
+        }
+        .keyboardShortcut(".", modifiers: .command)
+        .disabled(!viewModel.canRequestCancel)
+
+        Divider()
+
+        Button("詞庫管理…") {
+            viewModel.isGlossaryManagerPresented = true
+        }
+        .keyboardShortcut("l", modifiers: [.command, .shift])
+
+        Button("合併文字稿…") {
+            viewModel.chooseAndMergeTranscriptFiles()
+        }
+        .keyboardShortcut("m", modifiers: [.command, .shift])
+
+        if let reader = viewModel.reader, reader.edition != nil {
+            Divider()
+            ReaderModeCommand(session: reader)
+        }
+
+        Divider()
+
+        Button("環境檢查…") {
+            viewModel.refreshEnvironment()
+            viewModel.isEnvironmentPresented = true
+        }
+
+        Button("復原掃描…") {
+            recovery.refreshRecoveryScan()
+        }
+
+        Button("清除未成功項目與殘留檔…") {
+            recovery.requestUnsuccessfulCleanup()
+        }
+        .disabled(!recovery.hasUnsuccessfulItemsToClean || recovery.isUnsuccessfulCleanupRunning)
     }
 }
 

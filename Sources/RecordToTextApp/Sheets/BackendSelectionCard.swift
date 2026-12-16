@@ -4,18 +4,27 @@ import SwiftUI
 /// Adaptive service selector shared by `SettingsView` ("轉錄引擎" tab) and `OnboardingView` (Step 1).
 struct BackendSelectionRow: View {
     @ObservedObject var viewModel: AppViewModel
+    @ObservedObject private var credentials: CredentialProbeController
+    @ObservedObject private var localModel: LocalModelController
     var compact: Bool = false
 
     @Namespace private var backendSelectionNamespace
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    init(viewModel: AppViewModel, compact: Bool = false) {
+        self.viewModel = viewModel
+        self.credentials = viewModel.credentialProbe
+        self.localModel = viewModel.localModel
+        self.compact = compact
+    }
 
     var body: some View {
         if compact {
             HStack {
                 Picker("轉錄服務", selection: Binding(get: { viewModel.settings.backendType }, set: { backend in
                     viewModel.setSetting(\.backendType, to: backend)
-                    if backend == .localQwen { viewModel.refreshSelectedModelCacheStatus() }
-                    viewModel.refreshEnvironment()
+                    if backend == .localQwen { localModel.refreshSelectedModelCacheStatus() }
+                    localModel.refreshEnvironment()
                 })) {
                     ForEach(ASRBackendType.allCases, id: \.self) { backend in
                         Text(backend.displayName).tag(backend)
@@ -39,9 +48,9 @@ struct BackendSelectionRow: View {
                         viewModel.setSetting(\.backendType, to: backend)
                     }
                     if backend == .localQwen {
-                        viewModel.refreshSelectedModelCacheStatus()
+                        localModel.refreshSelectedModelCacheStatus()
                     }
-                    viewModel.refreshEnvironment()
+                    localModel.refreshEnvironment()
                 }
             }
         }
@@ -52,10 +61,10 @@ struct BackendSelectionRow: View {
     private func statusBadge(for backend: ASRBackendType) -> (text: String, color: Color) {
         switch backend {
         case .googleAIStudio:
-            if viewModel.isGoogleAIStudioCredentialLoading {
+            if credentials.isGoogleAIStudioCredentialLoading {
                 return ("讀取中", AppColors.neutral)
             }
-            switch viewModel.googleAIStudioCredentialStorageState {
+            switch credentials.googleAIStudioCredentialStorageState {
             case .stored:
                 return ("已存 Key", AppColors.success)
             case .memoryOnly:
@@ -72,7 +81,7 @@ struct BackendSelectionRow: View {
             if hasExplicitProject {
                 return ("已設定專案", AppColors.success)
             }
-            if let report = viewModel.environmentReport,
+            if let report = localModel.environmentReport,
                report.backendType == .vertexAI,
                let gcloud = report.components.first(where: { $0.component == .gcloud }),
                !gcloud.isAvailable
@@ -81,12 +90,12 @@ struct BackendSelectionRow: View {
             }
             return ("gcloud 自動", AppColors.accent)
 
-        case .openAI: return (viewModel.openAIKey == nil ? "未設定" : "已提供", AppColors.accent)
+        case .openAI: return (credentials.openAIKey == nil ? "未設定" : "已提供", AppColors.accent)
         case .localQwen:
-            if viewModel.isSelectedModelCached {
+            if localModel.isSelectedModelCached {
                 return ("模型就緒", AppColors.success)
             }
-            if viewModel.isSelectedModelInDefaultHFCache {
+            if localModel.isSelectedModelInDefaultHFCache {
                 return ("可本機匯入", AppColors.accent)
             }
             return ("本機離線", AppColors.neutral)

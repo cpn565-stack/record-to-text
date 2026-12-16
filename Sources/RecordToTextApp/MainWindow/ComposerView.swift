@@ -5,13 +5,21 @@ import SwiftUI
 /// and Progressive-Disclosure setting chips inside a single card surface.
 struct ComposerView: View {
     @ObservedObject var viewModel: AppViewModel
+    @ObservedObject private var scheduler: QueueSchedulerController
     let isDropTargeted: Bool
     var hasAvailableCompletedOutput = false
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    init(viewModel: AppViewModel, isDropTargeted: Bool, hasAvailableCompletedOutput: Bool = false) {
+        self.viewModel = viewModel
+        self.scheduler = viewModel.queueScheduler
+        self.isDropTargeted = isDropTargeted
+        self.hasAvailableCompletedOutput = hasAvailableCompletedOutput
+    }
+
     private var hasQueuedOrActiveWork: Bool {
-        viewModel.hasQueuedJobs || viewModel.hasActiveJob || viewModel.jobs.contains(where: \.isCloudRecoveryPaused)
+        viewModel.hasQueuedJobs || scheduler.hasActiveJob || viewModel.jobs.contains(where: \.isCloudRecoveryPaused)
     }
 
     private var hasAnyHistory: Bool {

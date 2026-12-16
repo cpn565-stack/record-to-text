@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 enum AstraTurns {
@@ -270,5 +271,122 @@ extension OpenAIClient {
         result.timestampReview = rendered.review
         result.astraTurns = rendered.segmentTurns
         return result
+    }
+}
+
+extension AstraTurns {
+    static func loadAllSegmentTurns(
+        segments: [AudioSegmentRecord],
+        texts: [String]
+    ) throws -> [(segment: AstraSegmentTurns, text: String)]? {
+        guard segments.count == texts.count, !segments.isEmpty else {
+            return nil
+        }
+        if segments.contains(where: { $0.turnsPath == nil && $0.turnsHash == nil }) {
+            return nil
+        }
+        var loaded: [(segment: AstraSegmentTurns, text: String)] = []
+        loaded.reserveCapacity(segments.count)
+        for (record, text) in zip(segments, texts) {
+            guard let rawPath = record.turnsPath, let expectedHash = record.turnsHash else {
+                throw OpenAIError.invalid
+            }
+            let turnsURL = URL(fileURLWithPath: rawPath)
+            guard let values = try? turnsURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+                  values.isRegularFile == true,
+                  values.isSymbolicLink == false else {
+                throw OpenAIError.invalid
+            }
+            let data = try Data(contentsOf: turnsURL)
+            let actualHash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            guard actualHash == expectedHash else {
+                throw OpenAIError.invalid
+            }
+            let decoded = try JSONDecoder().decode(AstraSegmentTurns.self, from: data)
+            let expectedBounds = AudioRange(
+                Int((record.startSeconds * 1000).rounded()),
+                Int((record.endSeconds * 1000).rounded())
+            )
+            guard decoded.bounds == expectedBounds, decoded.isValid(for: text) else {
+                throw OpenAIError.invalid
+            }
+            loaded.append((decoded, text))
+        }
+        return loaded
+    }
+
+    static func convertAndAssembleTurns(
+        job: TranscriptionJob,
+        segments: [(segment: AstraSegmentTurns, text: String)],
+        cloudRawURL: URL,
+        cloudTraditionalURL: URL,
+        openCCService: OpenCCService,
+        validationPrompt: String,
+        validationTerms: [String],
+        validationContext: String
+    ) async throws -> (text: String, index: AstraTurnIndex) {
+        var rawBodies: [String] = []
+        var counts: [Int] = []
+        counts.reserveCapacity(segments.count)
+        for item in segments {
+            guard let bodies = item.segment.bodies(in: item.text), !bodies.isEmpty else {
+                throw OpenAIError.invalid
+            }
+            rawBodies.append(contentsOf: bodies)
+            counts.append(bodies.count)
+        }
+        guard !rawBodies.isEmpty else {
+            throw LocalMergeError.noSpeechContent
+        }
+
+        var marker = "<<<RTT_ASTRA_TURN_\(UUID().uuidString)>>>"
+        while rawBodies.contains(where: { $0.contains(marker) }) {
+            marker = "<<<RTT_ASTRA_TURN_\(UUID().uuidString)>>>"
+        }
+        let sentinel = "\n\(marker)\n"
+        try AtomicFileWriter.writeText(rawBodies.joined(separator: sentinel), to: cloudRawURL)
+        try await openCCService.convert(
+            sourceURL: cloudRawURL,
+            destinationURL: cloudTraditionalURL,
+            mode: .traditionalAwareTaiwan
+        )
+        let convertedJoined = AstraTurnFormatter.normalizeLF(
+            try TextFileValidator.readNonEmptyUTF8(at: cloudTraditionalURL)
+        )
+        let convertedBodies = convertedJoined.components(separatedBy: sentinel)
+        guard convertedBodies.count == rawBodies.count else {
+            throw OpenAIError.invalid
+        }
+        for body in convertedBodies {
+            _ = try OutputContractValidator.validate(
+                text: body,
+                path: cloudTraditionalURL.path,
+                canonicalPrompt: job.snapshot.openAI.profile.instructions,
+                terms: validationTerms,
+                recordingContextBlock: validationContext
+            )
+        }
+
+        var cursor = 0
+        var assembledInput: [(segment: AstraSegmentTurns, bodies: [String])] = []
+        assembledInput.reserveCapacity(segments.count)
+        for (item, count) in zip(segments, counts) {
+            let slice = Array(convertedBodies[cursor..<(cursor + count)])
+            cursor += count
+            assembledInput.append((item.segment, slice))
+        }
+        let assembled = try AstraTurnFormatter.assembleDocument(
+            jobID: job.id,
+            contract: job.snapshot.outputContract,
+            segments: assembledInput
+        )
+        _ = try OutputContractValidator.validate(
+            text: assembled.text,
+            path: cloudTraditionalURL.path,
+            canonicalPrompt: validationPrompt,
+            terms: validationTerms,
+            recordingContextBlock: validationContext
+        )
+        return assembled
     }
 }

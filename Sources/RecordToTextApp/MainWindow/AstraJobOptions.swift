@@ -154,7 +154,8 @@ struct AstraVocabularySummary: View {
 }
 
 struct AstraJobOptions: View {
-    @ObservedObject var model: AppViewModel
+    let model: AppViewModel
+    @ObservedObject var batch: OpenAIBatchController
     let row: OpenAIPreview
     @Environment(\.dismiss) private var dismiss
     @State private var profile: AstraProfile
@@ -170,6 +171,7 @@ struct AstraJobOptions: View {
 
     init(model: AppViewModel, row: OpenAIPreview) {
         self.model = model
+        self.batch = model.openAIBatch
         self.row = row
         let snapshot = row.scope.snapshot
         let refs = snapshot.openAI.references ?? AstraReferences()
@@ -255,7 +257,7 @@ struct AstraJobOptions: View {
         HStack {
             Text("本次會送出的詞彙").font(.headline)
             Spacer()
-            if let now = try? model.currentAstraVocabulary(), now.terms != row.scope.terms {
+            if let now = try? batch.currentAstraVocabulary(), now.terms != row.scope.terms {
                 Button("改用目前詞庫") {
                     current = now
                     draft = now.terms.joined(separator: "\n")
@@ -326,7 +328,7 @@ struct AstraJobOptions: View {
         Task {
             defer { saving = false }
             do {
-                try await model.reviseAstra(
+                try await batch.reviseAstra(
                     row,
                     profile: selected,
                     terms: terms,

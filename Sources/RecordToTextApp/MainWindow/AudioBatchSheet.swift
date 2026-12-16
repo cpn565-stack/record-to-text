@@ -74,27 +74,33 @@ struct OpenAIPreview: Identifiable, Sendable {
 }
 
 struct AudioBatchSheet: View {
-    @ObservedObject var model: AppViewModel
+    let model: AppViewModel
+    @ObservedObject var batch: OpenAIBatchController
     @State private var editing: OpenAIPreview?
+
+    init(model: AppViewModel) {
+        self.model = model
+        self.batch = model.openAIBatch
+    }
 
     var body: some View {
         Group {
-            if let trial = model.astraTrial {
+            if let trial = batch.astraTrial {
                 AstraTrialView(model: model, trial: trial)
             } else {
-                batch
+                batchContent
             }
         }
         .padding(20)
         .frame(width: 614, height: 560)
-        .interactiveDismissDisabled(model.trialState.isRunning)
+        .interactiveDismissDisabled(batch.trialState.isRunning)
         .sheet(item: $editing) { row in
             AstraJobOptions(model: model, row: row)
         }
     }
 
-    private var batch: some View {
-        let rows = model.batchPreview
+    private var batchContent: some View {
+        let rows = batch.batchPreview
         return VStack(alignment: .leading, spacing: 12) {
             Text("確認傳送這批錄音").font(.title2.bold())
             if rows.isEmpty {
@@ -129,9 +135,9 @@ struct AudioBatchSheet: View {
             }
             HStack {
                 Spacer()
-                Button("取消") { model.cancelAudioBatch() }
+                Button("取消") { batch.cancelAudioBatch() }
                     .keyboardShortcut(.cancelAction)
-                Button("確認送出本批") { model.confirmAudioBatch() }
+                Button("確認送出本批") { batch.confirmAudioBatch() }
                     .buttonStyle(.borderedProminent)
                     .disabled(rows.isEmpty)
             }
@@ -154,7 +160,7 @@ struct AudioBatchSheet: View {
                     .accessibilityHint(Text(scope.source.lastPathComponent))
             }
             if row.canTrial {
-                Button("預覽 30 秒試轉…") { model.previewAstraTrial(row.id) }
+                Button("預覽 30 秒試轉…") { batch.previewAstraTrial(row.id) }
                     .help("先選擇這筆錄音的試轉範圍並核對費用，尚不會傳送。")
                     .accessibilityHint(Text(scope.source.lastPathComponent))
             }

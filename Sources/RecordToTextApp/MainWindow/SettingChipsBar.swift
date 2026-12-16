@@ -358,7 +358,7 @@ struct SettingChipsBar: View {
                     .foregroundStyle(.secondary)
             }
         }
-        .help("下一筆錄音的輸出位置：\(viewModel.outputLocationSummary)；已加入的錄音保留原有位置")
+        .help("下一筆錄音的輸出位置：\(JobModelDisplayHelper.outputLocationSummary(viewModel.settings))；已加入的錄音保留原有位置")
         .accessibilityElement(children: .combine)
         .accessibilityLabel("輸出位置")
         .accessibilityValue(shortSummary)

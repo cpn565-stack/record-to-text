@@ -281,4 +281,45 @@ extension CloudFailureDiagnostic {
             generationSendCount: try values.decodeIfPresent(Int.self, forKey: .generationSendCount)
         )
     }
+
+    static func isExplicitGoogleSafetyBlock(_ error: Error) -> Bool {
+        if let studioError = error as? GoogleAIStudioError { return studioError.isExplicitSafetyPolicyBlock }
+        if let vertexError = error as? VertexAIError { return vertexError.isExplicitSafetyPolicyBlock }
+        return false
+    }
+
+    static func cloudSafetyGapMarker(for record: AudioSegmentRecord) -> String {
+        let start = cloudTimestamp(record.startSeconds)
+        let end = cloudTimestamp(record.endSeconds)
+        return "【第 \(record.segmentIndex)/\(record.segmentCount) 段未完成｜\(start)–\(end)｜Google 內容安全政策攔截；可使用「重送未完成片段」再試】"
+    }
+
+    private static func cloudTimestamp(_ seconds: TimeInterval) -> String {
+        let rounded = max(Int(seconds.rounded()), 0)
+        return String(format: "%02d:%02d:%02d", rounded / 3_600, (rounded % 3_600) / 60, rounded % 60)
+    }
+
+    static func emitCloudMetadataLog(
+        _ metadata: CloudTranscriptionMetadata,
+        segmentIndex: Int,
+        segmentCount: Int,
+        update: (PipelineUpdate) -> Void
+    ) {
+        var details = ["第 \(segmentIndex)/\(segmentCount) 段實際模型 \(metadata.effectiveModelID)"]
+        if let version = metadata.modelVersion, !version.isEmpty { details.append("版本 \(version)") }
+        if let responseID = metadata.responseID, !responseID.isEmpty { details.append("response \(responseID)") }
+        if metadata.retryCount > 0 { details.append("重試 \(metadata.retryCount) 次") }
+        if let usage = metadata.usage {
+            if let total = usage.totalTokenCount { details.append("總 token \(total)") }
+            if let thoughts = usage.thoughtsTokenCount { details.append("thinking token \(thoughts)") }
+        }
+        if let latency = metadata.latencySeconds { details.append(String(format: "API %.1f 秒", latency)) }
+        update(.log(level: "info", message: details.joined(separator: "；") + "。"))
+        if metadata.usedFallback {
+            update(.warning(
+                code: "cloud_model_fallback_used",
+                message: "本段要求 \(metadata.requestedModelID)，實際由 \(metadata.effectiveModelID) 完成。\(metadata.fallbackReason ?? "")"
+            ))
+        }
+    }
 }

@@ -9,10 +9,28 @@ struct RecentJobRow: View {
     }
     let summary: RecentJobSummary
     @ObservedObject var viewModel: AppViewModel
+    @ObservedObject private var scheduler: QueueSchedulerController
     @Binding var isDiagnosticsExpanded: Bool
     var isPrimaryCompleted: Bool = false
     var onQuickLook: ((URL) -> Void)? = nil
     var onOutputAvailabilityResolved: ((UUID, Bool) -> Void)? = nil
+
+    init(
+        summary: RecentJobSummary,
+        viewModel: AppViewModel,
+        isDiagnosticsExpanded: Binding<Bool>,
+        isPrimaryCompleted: Bool = false,
+        onQuickLook: ((URL) -> Void)? = nil,
+        onOutputAvailabilityResolved: ((UUID, Bool) -> Void)? = nil
+    ) {
+        self.summary = summary
+        self.viewModel = viewModel
+        self.scheduler = viewModel.queueScheduler
+        self._isDiagnosticsExpanded = isDiagnosticsExpanded
+        self.isPrimaryCompleted = isPrimaryCompleted
+        self.onQuickLook = onQuickLook
+        self.onOutputAvailabilityResolved = onOutputAvailabilityResolved
+    }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled

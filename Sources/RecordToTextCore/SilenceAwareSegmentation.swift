@@ -147,6 +147,246 @@ public enum SilenceAwareSegmentPlanner {
             segments: segments
         )
     }
+
+    static func makeCloudSegmentPlan(
+        job: TranscriptionJob,
+        segmentLimit: TimeInterval,
+        metadata: AudioMetadata,
+        silenceDetectionService: any SilenceDetectionServicing,
+        update: (PipelineUpdate) -> Void,
+        silenceAnalysisCache: JobSilenceAnalysisCache
+    ) async throws -> AudioSegmentationPlan {
+        let limitDescription = String(format: "%.0f", segmentLimit / 60)
+        let hardPlan = try AudioSegmentPlanner.makePlan(
+            sourceDuration: metadata.duration,
+            maximumSegmentDuration: segmentLimit
+        )
+        guard job.snapshot.silenceAwareCloudSegmentation, hardPlan.requiresSplitting else {
+            return hardPlan
+        }
+        do {
+            try Task.checkCancellation()
+            update(
+                .log(
+                    level: "info",
+                    message: "正在準備 \(limitDescription) 分鐘上限前的靜音位置；本工作已有涵蓋結果時會直接沿用。"
+                )
+            )
+            let scanStartSeconds = job.sourceSlice?.startSeconds ?? 0
+            let absoluteSilences = try await silenceAnalysisCache.cachedOrDetect(
+                startSeconds: scanStartSeconds,
+                durationSeconds: metadata.duration,
+                detector: silenceDetectionService
+            )
+            let silences = absoluteSilences.map {
+                DetectedSilence(
+                    startSeconds: $0.startSeconds - scanStartSeconds,
+                    endSeconds: $0.endSeconds - scanStartSeconds
+                )
+            }
+            let adjusted = try SilenceAwareSegmentPlanner.makePlan(
+                sourceDuration: metadata.duration,
+                maximumSegmentDuration: segmentLimit,
+                silences: silences
+            )
+            guard adjusted != hardPlan else {
+                update(.log(level: "info", message: "未找到合適靜音切點，維持 \(limitDescription) 分鐘硬切。"))
+                return hardPlan
+            }
+            let boundaries = adjusted.segments.dropLast()
+                .map { String(format: "%.1f", $0.endSeconds) }
+                .joined(separator: "、")
+            update(
+                .log(
+                    level: "info",
+                    message: "已採用靜音感知切點（秒）：\(boundaries)。每段仍不超過 \(limitDescription) 分鐘。"
+                )
+            )
+            return adjusted
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            silenceAnalysisCache.recordFallback()
+            update(
+                .warning(
+                    code: "silence_detection_failed",
+                    message: "靜音分析失敗，已安全退回 \(limitDescription) 分鐘硬切：\(error.localizedDescription)"
+                )
+            )
+            return hardPlan
+        }
+    }
+
+    static func adaptiveCloudSplitBoundary(
+        for record: AudioSegmentRecord,
+        openAI: Bool,
+        silenceAware: Bool,
+        minimumChildDuration: TimeInterval,
+        silenceAnalysisCache: JobSilenceAnalysisCache,
+        silenceDetectionService: any SilenceDetectionServicing,
+        update: @escaping (PipelineUpdate) -> Void
+    ) async throws -> TimeInterval? {
+        if openAI && ((record.splitDepth ?? 0) > 0 || record.durationSeconds < 60) {
+            return nil
+        }
+        return try await CloudAdaptiveSilenceCoordinator.splitBoundary(
+            duration: record.durationSeconds,
+            splitDepth: record.splitDepth ?? 0,
+            startSeconds: record.startSeconds,
+            silenceAware: silenceAware,
+            minimumChildDuration: openAI ? 30 : minimumChildDuration,
+            cache: silenceAnalysisCache,
+            detector: silenceDetectionService,
+            onFallback: { error in
+                update(
+                    .warning(
+                        code: "silence_detection_failed",
+                        message: "靜音分析失敗，已安全退回中點切分：\(error.localizedDescription)"
+                    )
+                )
+            }
+        )
+    }
+
+    static func adaptiveCloudChildRecords(
+        for record: AudioSegmentRecord,
+        boundaryOffset: TimeInterval,
+        segmentsDirectory: URL
+    ) -> [AudioSegmentRecord]? {
+        guard boundaryOffset > 0, boundaryOffset < record.durationSeconds else {
+            return nil
+        }
+        let boundary = record.startSeconds + boundaryOffset
+        let nextDepth = max(record.splitDepth ?? 0, 0) + 1
+        let parentStem = URL(fileURLWithPath: record.outputPath)
+            .deletingPathExtension()
+            .lastPathComponent
+
+        func child(suffix: String, start: TimeInterval, end: TimeInterval) -> AudioSegmentRecord {
+            AudioSegmentRecord(
+                segmentIndex: 0,
+                segmentCount: 0,
+                startSeconds: start,
+                endSeconds: end,
+                audioPath: segmentsDirectory.appendingPathComponent("\(parentStem)-\(suffix).mp3").path,
+                outputPath: segmentsDirectory.appendingPathComponent("\(parentStem)-\(suffix).txt").path,
+                splitDepth: nextDepth,
+                rootSegmentID: record.rootSegmentID,
+                turnsPath: record.turnsPath != nil
+                    ? segmentsDirectory.appendingPathComponent("\(parentStem)-\(suffix).turns.json").path
+                    : nil
+            )
+        }
+
+        return [
+            child(suffix: "a", start: record.startSeconds, end: boundary),
+            child(suffix: "b", start: boundary, end: record.endSeconds)
+        ]
+    }
+
+    static func prepareCloudSegmentAudio(
+        record: AudioSegmentRecord,
+        totalSegments: Int,
+        baseProgress: Double,
+        job: TranscriptionJob,
+        sourceURL: URL,
+        metadata: AudioMetadata,
+        segmentLimit: TimeInterval,
+        openAI: Bool,
+        serviceDisplay: String,
+        segmentManifest: inout AudioSegmentManifest,
+        segmentManifestURL: URL,
+        currentStage: PipelineStageTracker,
+        budget: CloudSegmentBudget,
+        ffmpegService: FFmpegService,
+        probeService: AudioProbeService,
+        update: @escaping (PipelineUpdate) -> Void
+    ) async throws {
+        let segmentIndex = record.segmentIndex
+        let audioURL = URL(fileURLWithPath: record.audioPath)
+        try budget.checkRemaining(stage: "extract")
+        currentStage.set(.convertingAudio)
+        update(.stage(.convertingAudio))
+        update(.progress(current: baseProgress, total: 100, unit: "preparing|\(segmentIndex)|\(totalSegments)"))
+        update(.log(level: "info", message: totalSegments > 1
+            ? "［第 \(segmentIndex)/\(totalSegments) 段］正在截取並壓縮音訊。"
+            : "正在壓縮音訊為 16kHz 單聲道 MP3 以傳送至 \(serviceDisplay)。"))
+        try await budget.withDeadline(stage: "extract") {
+            if totalSegments == 1, job.sourceSlice == nil, !openAI {
+                try await ffmpegService.compressForCloud(
+                    sourceURL: sourceURL, destinationURL: audioURL, duration: metadata.duration
+                ) { current, total in
+                    let fraction = total > 0 ? min(max(current / total, 0), 1) : 0
+                    update(.progress(current: baseProgress + fraction * 6.0, total: 100, unit: "preparing|\(segmentIndex)|\(totalSegments)"))
+                }
+            } else {
+                try await ffmpegService.extractSegmentForCloud(
+                    sourceURL: sourceURL, destinationURL: audioURL,
+                    startSeconds: record.startSeconds, durationSeconds: record.durationSeconds
+                )
+            }
+        }
+        let preparedMetadata = try await budget.withDeadline(stage: "probe") {
+            try await probeService.probe(audioURL)
+        }
+        guard preparedMetadata.duration <= segmentLimit + 1.0 else {
+            throw AudioSegmentationError.segmentOutputTooLong(
+                index: segmentIndex, duration: preparedMetadata.duration, maximum: segmentLimit
+            )
+        }
+        try segmentManifest.mark(segmentIndex: segmentIndex, status: .prepared)
+        try OutputPublicationStore.writeSegmentManifest(segmentManifest, to: segmentManifestURL)
+    }
+
+    static func commitAdaptiveCloudSplit(
+        record: AudioSegmentRecord,
+        boundaryOffset: TimeInterval,
+        children: [AudioSegmentRecord],
+        openAI: Bool,
+        partialURL: URL,
+        diagnostic: CloudSegmentDiagnostic,
+        segmentManifest: inout AudioSegmentManifest,
+        segmentManifestURL: URL,
+        update: (PipelineUpdate) -> Void
+    ) throws {
+        let segmentIndex = record.segmentIndex
+        segmentManifest.discardedDiagnostics = (segmentManifest.discardedDiagnostics ?? []) + [diagnostic]
+        try segmentManifest.replaceSegment(segmentIndex: segmentIndex, with: children)
+        try OutputPublicationStore.writeSegmentManifest(segmentManifest, to: segmentManifestURL)
+        let fileManager = FileManager.default
+        try? fileManager.removeItem(atPath: record.audioPath)
+        try? fileManager.removeItem(atPath: record.outputPath)
+        try? fileManager.removeItem(at: partialURL)
+        if let parentTurnsPath = record.turnsPath { try? fileManager.removeItem(atPath: parentTurnsPath) }
+        update(.warning(
+            code: "cloud_segment_split_max_tokens",
+            message: String(
+                format: openAI
+                    ? "第 %d 段達音訊或輸出上限，已捨棄未完成稿並在 %.1f 秒處切成兩段重試；目前共 %d 段。"
+                    : "第 %d 段達輸出上限，已捨棄截斷稿並在 %.1f 秒處切成兩段重試；目前共 %d 段。",
+                segmentIndex, record.startSeconds + boundaryOffset, segmentManifest.expectedSegmentCount
+            )
+        ))
+    }
+
+    static func terminalTruncationError(
+        from truncation: CloudOutputTruncatedError,
+        record: AudioSegmentRecord,
+        truncatedModel: String,
+        minimumChildDuration: TimeInterval
+    ) -> CloudOutputTruncatedError {
+        CloudOutputTruncatedError(
+            partialText: truncation.partialText,
+            finishMessage: truncation.finishMessage,
+            localDetail: String(
+                format: "已停止自動重試：目前片段 %.1f 秒、切分深度 %d；最多切分 %d 層，子段不得短於 %.0f 秒。",
+                record.durationSeconds, record.splitDepth ?? 0,
+                CloudAdaptiveSegmentPlanner.productionMaximumSplitDepth, minimumChildDuration
+            ),
+            usage: truncation.usage,
+            effectiveModelID: truncatedModel
+        )
+    }
 }
 
 public protocol SilenceDetectionServicing {

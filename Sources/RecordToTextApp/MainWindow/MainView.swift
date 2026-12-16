@@ -5,6 +5,9 @@ import UniformTypeIdentifiers
 
 struct MainView: View {
     @ObservedObject var viewModel: AppViewModel
+    @ObservedObject private var scheduler: QueueSchedulerController
+    @ObservedObject private var recovery: RecoveryCleanupController
+    @ObservedObject private var batch: OpenAIBatchController
     @ObservedObject private var queueSleep: QueueCompletionSleepCoordinator
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isDropTargeted = false
@@ -14,6 +17,9 @@ struct MainView: View {
 
     init(viewModel: AppViewModel) {
         self.viewModel = viewModel
+        self.scheduler = viewModel.queueScheduler
+        self.recovery = viewModel.recoveryCleanup
+        self.batch = viewModel.openAIBatch
         self.queueSleep = viewModel.queueSleep
     }
 
@@ -24,25 +30,25 @@ struct MainView: View {
         ScrollViewReader { proxy in
         ScrollView {
             VStack(alignment: .leading, spacing: AppSpacing.xl) {
-                if let pending = viewModel.pendingCleanup, !viewModel.isUnsuccessfulCleanupRunning {
+                if let pending = recovery.pendingCleanup, !recovery.isUnsuccessfulCleanupRunning {
                     HStack {
                         Label("上次清理中斷，尚有 \(pending.remaining.count) 個目錄待核對", systemImage: "exclamationmark.triangle")
                         Spacer()
-                        Button("核對並繼續清理") { Task { await viewModel.reconcileCleanup() } }
+                        Button("核對並繼續清理") { Task { await recovery.reconcileCleanup() } }
                     }
                 }
-                if let message = viewModel.recoveryMessage {
+                if let message = recovery.recoveryMessage {
                     HStack {
                         Label(message, systemImage: "arrow.counterclockwise")
                         Spacer()
-                        Button("查看復原清單") { viewModel.refreshRecoveryScan() }
+                        Button("查看復原清單") { recovery.refreshRecoveryScan() }
                     }.font(.callout)
                 }
                 if let error = viewModel.jobPersistenceError {
                     persistenceErrorCallout(error)
                 }
 
-                if viewModel.isWaitingForStartup {
+                if scheduler.isWaitingForStartup {
                     waitingForStartupCallout
                 }
 
@@ -64,7 +70,7 @@ struct MainView: View {
             .padding(.vertical, AppSpacing.xl)
             .frame(maxWidth: .infinity)
         }
-        .onChange(of: viewModel.focusPausedRequest) { _, _ in
+        .onChange(of: scheduler.focusPausedRequest) { _, _ in
             if let id = viewModel.jobs.first(where: \.isCloudRecoveryPaused)?.id { proxy.scrollTo(id, anchor: .center) }
         }
         .onChange(of: viewModel.returningToRow) { _, id in
@@ -78,7 +84,7 @@ struct MainView: View {
         if let reader = viewModel.reader { TranscriptReader(viewModel: viewModel, session: reader).id(reader.id) }
         }
         .background(AppColors.canvas)
-        .sheet(isPresented: Binding(get: { viewModel.confirmingAudio }, set: { if !$0 { viewModel.cancelAudioBatch() } })) {
+        .sheet(isPresented: Binding(get: { batch.confirmingAudio }, set: { if !$0 { batch.cancelAudioBatch() } })) {
             AudioBatchSheet(model: viewModel)
         }
         .onDisappear { viewModel.reader?.stop(); viewModel.reader?.reviewTask?.cancel() }
@@ -173,7 +179,7 @@ struct MainView: View {
             EnvironmentCheckView(viewModel: viewModel)
                 .tint(AppColors.accent)
         }
-        .sheet(isPresented: $viewModel.isRecoveryScanPresented) {
+        .sheet(isPresented: $recovery.isRecoveryScanPresented) {
             RecoveryScanView(viewModel: viewModel)
                 .tint(AppColors.accent)
         }
@@ -206,36 +212,36 @@ struct MainView: View {
         .confirmationDialog(
             "目前後端不支援專有名詞提示",
             isPresented: Binding(
-                get: { viewModel.isPromptConsentPresented },
+                get: { scheduler.isPromptConsentPresented },
                 set: { isPresented in
-                    if !isPresented, viewModel.isPromptConsentPresented {
-                        viewModel.declineRetryWithoutGlossaryPrompt()
+                    if !isPresented, scheduler.isPromptConsentPresented {
+                        scheduler.declineRetryWithoutGlossaryPrompt()
                     }
                 }
             ),
             titleVisibility: .visible
         ) {
             Button("不用詞庫重試") {
-                viewModel.retryWithoutGlossaryPrompt()
+                scheduler.retryWithoutGlossaryPrompt()
             }
             Button("保留失敗狀態", role: .cancel) {
-                viewModel.declineRetryWithoutGlossaryPrompt()
+                scheduler.declineRetryWithoutGlossaryPrompt()
             }
         } message: {
             Text("只有明確選擇後，record-to-text 才會在不套用專有名詞的情況下重試。")
         }
-        .sheet(isPresented: $viewModel.isUnsuccessfulCleanupConfirmationPresented) {
+        .sheet(isPresented: $recovery.isUnsuccessfulCleanupConfirmationPresented) {
             CleanupSheet(viewModel: viewModel)
         }
         .tint(AppColors.accent)
     }
 
     private var navigationSubtitleText: String {
-        if viewModel.isWaitingForStartup {
+        if scheduler.isWaitingForStartup {
             return "正在載入啟動資料，完成後會開始"
         }
         if let active = viewModel.activeJob {
-            if viewModel.isCancellingCurrentJob { return "正在取消：\(active.displayName)" }
+            if scheduler.isCancellingCurrentJob { return "正在取消：\(active.displayName)" }
             let totalPending = max(1, 1 + viewModel.queuedJobCount)
             if totalPending > 1 {
                 return "轉錄中（1／\(totalPending)）：\(active.displayName)"
@@ -248,7 +254,7 @@ struct MainView: View {
         if viewModel.hasQueuedJobs {
             return viewModel.queueSettingsSummary.text
         }
-        return viewModel.hasFinishedJobs ? "最近的轉錄紀錄" : "加入錄音，開始轉文字"
+        return recovery.hasFinishedJobs ? "最近的轉錄紀錄" : "加入錄音，開始轉文字"
     }
 
     private func persistenceErrorCallout(_ error: String) -> some View {
@@ -282,7 +288,7 @@ struct MainView: View {
                 Text("正在載入啟動資料，完成後會開始")
                     .font(AppTypography.rowMeta)
                 Spacer()
-                Button("取消開始", action: viewModel.cancelPendingStart)
+                Button("取消開始", action: scheduler.cancelPendingStart)
                     .buttonStyle(.bordered)
                     .controlSize(.small)
             }

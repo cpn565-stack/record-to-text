@@ -240,4 +240,106 @@ public enum LocalTranscriptMerger {
             .validatedTiling(of: manifest.workSpan)
         return leaves.sorted { $0.startSample < $1.startSample }
     }
+
+    /// Coordinates for one helper invocation. `audioStartSample` is the root's
+    /// own absolute start, so the helper converts to array indices by
+    /// subtraction and never re-derives a boundary from `segmentIndex`.
+    static func checkpointV2Block(plan: LocalV2Plan, rootOrder: Int) -> ASRCheckpointV2 {
+        let root = plan.roots[rootOrder]
+        return ASRCheckpointV2(
+            directory: plan.layout.root.path,
+            rootID: root.rootID,
+            planID: plan.manifest.planID,
+            identityDigest: plan.manifest.identityDigest,
+            sampleRate: plan.manifest.sampleRate,
+            audioStartSample: root.startSample,
+            workStartSample: plan.manifest.workStartSample,
+            workEndSample: plan.manifest.workEndSample,
+            promptChannel: plan.identity.inference.promptChannel
+        )
+    }
+
+    /// A helper `completed` event is a claim; the committed root state is the
+    /// evidence (§5.1). Coverage that is not complete means the segment is not
+    /// done, whatever the event said.
+    static func verifyCheckpointV2Root(
+        plan: LocalV2Plan,
+        rootOrder: Int
+    ) throws -> LocalRootOutcome {
+        let root = plan.roots[rootOrder]
+        let state = try LocalCheckpointValidator.loadRootState(
+            at: plan.layout.stateURL(rootID: root.rootID)
+        )
+        let outcome = try LocalCheckpointValidator.validate(
+            rootState: state,
+            plan: root,
+            manifest: plan.manifest,
+            silence: try LocalSilenceValidation.load(
+                layout: plan.layout,
+                manifest: plan.manifest,
+                identity: plan.identity
+            )
+        )
+        guard outcome != .incomplete else {
+            throw LocalCheckpointError.coverageFailure(
+                reason: "第 \(rootOrder + 1) 段回報完成，但已提交的 leaf 未精確覆蓋 "
+                    + "\(LocalAudioCoordinates.formatTimestamp(samples: root.startSample))–"
+                    + "\(LocalAudioCoordinates.formatTimestamp(samples: root.endSample))。"
+            )
+        }
+        return outcome
+    }
+
+    /// Reassemble the transcript from absolute leaf ranges (§6).
+    static func mergeCheckpointV2(plan: LocalV2Plan) throws -> LocalMergedTranscript {
+        var states: [LocalRootState] = []
+        states.reserveCapacity(plan.roots.count)
+        for root in plan.roots {
+            states.append(
+                try LocalCheckpointValidator.loadRootState(
+                    at: plan.layout.stateURL(rootID: root.rootID)
+                )
+            )
+        }
+        let leaves = try collectLeaves(
+            from: states,
+            manifest: plan.manifest,
+            silence: try LocalSilenceValidation.load(
+                layout: plan.layout,
+                manifest: plan.manifest,
+                identity: plan.identity
+            )
+        )
+        return try render(
+            leaves: leaves,
+            displayGroups: plan.manifest.displayGroups,
+            workSpan: plan.manifest.workSpan
+        )
+    }
+
+    static func mergeRawTranscript(
+        v2Plan: LocalV2Plan?,
+        segmentManifest: AudioSegmentManifest,
+        segmentTexts: [Int: String],
+        update: (PipelineUpdate) -> Void
+    ) throws -> (text: String, containsV2Gaps: Bool) {
+        let completedSegments = try segmentManifest.validatedCompletedSegments()
+        guard let v2Plan else {
+            let text = try completedSegments.map { segment in
+                guard let segmentText = segmentTexts[segment.segmentIndex] else {
+                    throw AudioSegmentationError.segmentTranscriptMissing(segment.segmentIndex)
+                }
+                return segmentText
+            }.joined(separator: "\n")
+            return (text, false)
+        }
+        let merged = try mergeCheckpointV2(plan: v2Plan)
+        if merged.containsGaps {
+            update(.warning(
+                code: "local_gap_retained",
+                message: String(format: "已保留 %.1f 秒無法推論的缺口，缺稿位置以時間標記指出，未以鄰近文字填補。", merged.gapSeconds)
+            ))
+        }
+        return (merged.text, merged.containsGaps)
+    }
 }

@@ -3,8 +3,14 @@ import RecordToTextCore
 import SwiftUI
 
 struct RecoveryScanView: View {
-    @ObservedObject var viewModel: AppViewModel
+    let viewModel: AppViewModel
+    @ObservedObject var recovery: RecoveryCleanupController
     @State private var isClearAllUnsuccessfulPresented = false
+
+    init(viewModel: AppViewModel) {
+        self.viewModel = viewModel
+        self.recovery = viewModel.recoveryCleanup
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -13,7 +19,7 @@ struct RecoveryScanView: View {
                 subtitle: "盤點系統暫存與 Temp-Recovery；可取回部分稿、在 Finder 檢視，或清除孤立殘留。"
             ) {
                 Button("關閉") {
-                    viewModel.dismissRecoveryScan()
+                    recovery.dismissRecoveryScan()
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
@@ -25,23 +31,23 @@ struct RecoveryScanView: View {
             VStack(alignment: .leading, spacing: AppSpacing.lg) {
                 summaryRow
 
-                if viewModel.isRecoveryScanRunning,
-                   viewModel.recoveryScanReport == nil
+                if recovery.isRecoveryScanRunning,
+                   recovery.recoveryScanReport == nil
                 {
                     ProgressView("正在掃描 App 管理的復原資料…")
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if let report = viewModel.recoveryScanReport,
+                } else if let report = recovery.recoveryScanReport,
                           !report.items.isEmpty
                 {
                     List {
                         ForEach(report.items) { item in
                             RecoveryScanRow(
                                 item: item,
-                                systemTempRoot: viewModel.systemTempRootPath,
-                                onOpenPartial: { viewModel.openRecoveryPartialTranscript(item) },
-                                onReveal: { viewModel.revealRecoveryScanItem(item) },
-                                onRequeue: { viewModel.requeueRecoverableSource(item) },
-                                onDelete: { viewModel.requestDeleteRecoveryScanItem(item) }
+                                systemTempRoot: viewModel.systemTempRoot?.path,
+                                onOpenPartial: { recovery.openRecoveryPartialTranscript(item) },
+                                onReveal: { recovery.revealRecoveryScanItem(item) },
+                                onRequeue: { recovery.requeueRecoverableSource(item) },
+                                onDelete: { recovery.requestDeleteRecoveryScanItem(item) }
                             )
                         }
                     }
@@ -67,33 +73,33 @@ struct RecoveryScanView: View {
 
             HStack(spacing: AppSpacing.sm) {
                 Button {
-                    viewModel.refreshRecoveryScan()
+                    recovery.refreshRecoveryScan()
                 } label: {
-                    if viewModel.isRecoveryScanRunning {
+                    if recovery.isRecoveryScanRunning {
                         Label("掃描中…", systemImage: "arrow.triangle.2.circlepath")
                     } else {
                         Label("重新掃描", systemImage: "arrow.clockwise")
                     }
                 }
-                .disabled(viewModel.isRecoveryScanRunning)
+                .disabled(recovery.isRecoveryScanRunning)
 
                 if hasNonRecoverableItems {
                     Button("清除孤立與損壞…", role: .destructive) {
-                        viewModel.requestBulkCleanupNonRecoverable()
+                        recovery.requestBulkCleanupNonRecoverable()
                     }
-                    .disabled(viewModel.isRecoveryScanRunning || viewModel.isUnsuccessfulCleanupRunning)
+                    .disabled(recovery.isRecoveryScanRunning || recovery.isUnsuccessfulCleanupRunning)
                 }
 
-                if viewModel.hasUnsuccessfulItemsToClean {
+                if recovery.hasUnsuccessfulItemsToClean {
                     Button("清理未成功紀錄與暫存…", role: .destructive) {
-                        viewModel.requestUnsuccessfulCleanup { isClearAllUnsuccessfulPresented = true }
+                        recovery.requestUnsuccessfulCleanup { isClearAllUnsuccessfulPresented = true }
                     }
-                    .disabled(viewModel.isRecoveryScanRunning || viewModel.isUnsuccessfulCleanupRunning)
+                    .disabled(recovery.isRecoveryScanRunning || recovery.isUnsuccessfulCleanupRunning)
                 }
 
                 Spacer()
 
-                if let scannedAt = viewModel.recoveryScanReport?.scannedAt {
+                if let scannedAt = recovery.recoveryScanReport?.scannedAt {
                     Text("上次掃描：\(scannedAt.formatted(date: .omitted, time: .standard))")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -107,33 +113,33 @@ struct RecoveryScanView: View {
         .confirmationDialog(
             deleteDialogTitle,
             isPresented: Binding(
-                get: { viewModel.recoveryItemPendingDeletion != nil },
-                set: { if !$0 { viewModel.cancelDeleteRecoveryScanItem() } }
+                get: { recovery.recoveryItemPendingDeletion != nil },
+                set: { if !$0 { recovery.cancelDeleteRecoveryScanItem() } }
             ),
             titleVisibility: .visible
         ) {
             Button("刪除這個目錄", role: .destructive) {
-                viewModel.confirmDeleteRecoveryScanItem()
+                recovery.confirmDeleteRecoveryScanItem()
             }
             Button("取消", role: .cancel) {
-                viewModel.cancelDeleteRecoveryScanItem()
+                recovery.cancelDeleteRecoveryScanItem()
             }
         } message: {
             Text(deleteDialogMessage)
         }
         .confirmationDialog(
             "清除已核對的孤立與損壞目錄？",
-            isPresented: $viewModel.isBulkCleanupConfirmationPresented,
+            isPresented: $recovery.isBulkCleanupConfirmationPresented,
             titleVisibility: .visible
         ) {
-            Button("清除 \(viewModel.bulkCleanupCount) 項", role: .destructive) {
-                viewModel.confirmBulkCleanupNonRecoverable()
+            Button("清除 \(recovery.bulkCleanupCount) 項", role: .destructive) {
+                recovery.confirmBulkCleanupNonRecoverable()
             }
-            Button("取消", role: .cancel) { viewModel.discardDirectoryPreview() }
+            Button("取消", role: .cancel) { recovery.discardDirectoryPreview() }
         } message: {
             Text("部分稿、可取回或可重新加入的項目會保留。刪除後無法復原。")
         }
-        .sheet(item: $viewModel.partialPreview) { preview in
+        .sheet(item: $recovery.partialPreview) { preview in
             VStack(alignment: .leading, spacing: 16) {
                 Text("本機部分稿").font(.headline)
                 ScrollView {
@@ -141,7 +147,7 @@ struct RecoveryScanView: View {
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                Button("關閉") { viewModel.partialPreview = nil }
+                Button("關閉") { recovery.partialPreview = nil }
                     .keyboardShortcut(.cancelAction)
             }
             .padding()
@@ -153,18 +159,18 @@ struct RecoveryScanView: View {
     }
 
     private var hasNonRecoverableItems: Bool {
-        viewModel.recoveryScanReport?.items.contains { $0.kind != .recoverable && !$0.hasPartialTranscript && $0.retention == nil } == true
+        recovery.recoveryScanReport?.items.contains { $0.kind != .recoverable && !$0.hasPartialTranscript && $0.retention == nil } == true
     }
 
     private var deleteDialogTitle: String {
-        if let item = viewModel.recoveryItemPendingDeletion {
+        if let item = recovery.recoveryItemPendingDeletion {
             return "刪除\(kindTitle(item.kind))？"
         }
         return "刪除復原資料？"
     }
 
     private var deleteDialogMessage: String {
-        guard let item = viewModel.recoveryItemPendingDeletion else {
+        guard let item = recovery.recoveryItemPendingDeletion else {
             return ""
         }
         return """
@@ -184,7 +190,7 @@ struct RecoveryScanView: View {
     }
 
     private var summaryRow: some View {
-        let report = viewModel.recoveryScanReport
+        let report = recovery.recoveryScanReport
         return HStack(spacing: AppSpacing.md) {
             summaryChip(
                 title: "可取回／可重加",
@@ -201,7 +207,7 @@ struct RecoveryScanView: View {
                 count: report?.damagedCount ?? 0,
                 color: AppColors.danger
             )
-            if viewModel.isRecoveryScanRunning {
+            if recovery.isRecoveryScanRunning {
                 ProgressView()
                     .controlSize(.small)
                     .help("正在背景掃描")

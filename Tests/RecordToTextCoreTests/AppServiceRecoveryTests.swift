@@ -85,12 +85,12 @@ final class AppServiceRecoveryTests: XCTestCase {
             })
         await app.waitForCredentialLoading()
         let starts = RecoveryValue([UUID]())
-        let token = app.$activeJobID.sink { if let id = $0 { starts.value.append(id) } }
+        let token = app.queueScheduler.$activeJobID.sink { if let id = $0 { starts.value.append(id) } }
         defer { token.cancel() }
         app.splitQueuedAudioFileInHalf(target.id)
         // Observe the save decision, including the coordinator's own retry
         // deadline. A newly inserted slice may still be waiting on the writer.
-        _ = await app.$splittingJobIDs.values.first { $0.isEmpty }
+        _ = await app.queueScheduler.$splittingJobIDs.values.first { $0.isEmpty }
         XCTAssertNotNil(app.jobPersistenceError)
         XCTAssertTrue(starts.value.isEmpty)
         XCTAssertFalse(app.manualDrainRequested)
@@ -114,7 +114,7 @@ final class AppServiceRecoveryTests: XCTestCase {
         try save([target], fixture: f)
         let app = await model(f, session: session)
         let starts = RecoveryValue([UUID]()), sends = RecoveryValue(0)
-        let token = app.$activeJobID.sink { if let id = $0 { starts.value.append(id) } }
+        let token = app.queueScheduler.$activeJobID.sink { if let id = $0 { starts.value.append(id) } }
         defer { token.cancel() }
         let response = success
         RecoveryURLProtocol.handler = { _ in sends.value += 1; return (200, response) }
@@ -138,7 +138,7 @@ final class AppServiceRecoveryTests: XCTestCase {
         try save([unrelated, target], fixture: f)
         let app = await model(f, session: session)
         let starts = RecoveryValue([UUID]()), sends = RecoveryValue(0)
-        let token = app.$activeJobID.sink { if let id = $0 { starts.value.append(id) } }
+        let token = app.queueScheduler.$activeJobID.sink { if let id = $0 { starts.value.append(id) } }
         defer { token.cancel() }
         let response = success
         RecoveryURLProtocol.handler = { _ in sends.value += 1; return (200, response) }
@@ -170,7 +170,7 @@ final class AppServiceRecoveryTests: XCTestCase {
         app.startQueuedJobs()
         try await TestSupport.eventually { app.queuePausedForRecovery && app.activeJobID == nil }
         let starts = RecoveryValue([UUID]()), sends = RecoveryValue(0)
-        let token = app.$activeJobID.sink { if let id = $0 { starts.value.append(id) } }
+        let token = app.queueScheduler.$activeJobID.sink { if let id = $0 { starts.value.append(id) } }
         defer { token.cancel() }
         let response = success
         RecoveryURLProtocol.handler = { _ in sends.value += 1; return (200, response) }
@@ -202,7 +202,7 @@ final class AppServiceRecoveryTests: XCTestCase {
         try save([parent, b], fixture: f)
         let app = await model(f, session: session)
         let starts = RecoveryValue([UUID]()), sends = RecoveryValue(0)
-        let token = app.$activeJobID.sink { if let id = $0 { starts.value.append(id) } }
+        let token = app.queueScheduler.$activeJobID.sink { if let id = $0 { starts.value.append(id) } }
         defer { token.cancel() }
         let response = success
         RecoveryURLProtocol.handler = { _ in sends.value += 1; return (200, response) }
@@ -238,7 +238,7 @@ final class AppServiceRecoveryTests: XCTestCase {
             })
         await app.waitForCredentialLoading()
         let starts = RecoveryValue([UUID]()), sends = RecoveryValue(0)
-        let token = app.$activeJobID.sink { if let id = $0 { starts.value.append(id) } }
+        let token = app.queueScheduler.$activeJobID.sink { if let id = $0 { starts.value.append(id) } }
         defer { token.cancel() }
         let response = success
         RecoveryURLProtocol.handler = { _ in sends.value += 1; return (200, response) }
@@ -301,7 +301,7 @@ final class AppServiceRecoveryTests: XCTestCase {
             try await TestSupport.eventually { app.queuePausedForRecovery && app.activeJobID == nil }
         }
         let starts = RecoveryValue([UUID]()), sent = RecoveryValue([UUID]()), uploads = RecoveryValue(0)
-        let token = app.$activeJobID.sink { if let id = $0 { starts.value.append(id) } }
+        let token = app.queueScheduler.$activeJobID.sink { if let id = $0 { starts.value.append(id) } }
         defer { token.cancel() }
         let response = success, gate = DispatchSemaphore(value: 0)
         defer { gate.signal() }

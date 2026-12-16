@@ -9,6 +9,8 @@ struct JobRowView: View {
     }
     let job: TranscriptionJob
     @ObservedObject var viewModel: AppViewModel
+    @ObservedObject private var scheduler: QueueSchedulerController
+    @ObservedObject private var recovery: RecoveryCleanupController
     @Binding var isLogExpanded: Bool
     var queuePosition: Int? = nil
     var isPrimaryCompleted: Bool = false
@@ -16,6 +18,30 @@ struct JobRowView: View {
     var isCompletionHighlighted: Bool = false
     var onQuickLook: ((URL) -> Void)? = nil
     var onOutputAvailabilityResolved: ((UUID, Bool) -> Void)? = nil
+
+    init(
+        job: TranscriptionJob,
+        viewModel: AppViewModel,
+        isLogExpanded: Binding<Bool>,
+        queuePosition: Int? = nil,
+        isPrimaryCompleted: Bool = false,
+        isPrimaryAttention: Bool = false,
+        isCompletionHighlighted: Bool = false,
+        onQuickLook: ((URL) -> Void)? = nil,
+        onOutputAvailabilityResolved: ((UUID, Bool) -> Void)? = nil
+    ) {
+        self.job = job
+        self.viewModel = viewModel
+        self.scheduler = viewModel.queueScheduler
+        self.recovery = viewModel.recoveryCleanup
+        self._isLogExpanded = isLogExpanded
+        self.queuePosition = queuePosition
+        self.isPrimaryCompleted = isPrimaryCompleted
+        self.isPrimaryAttention = isPrimaryAttention
+        self.isCompletionHighlighted = isCompletionHighlighted
+        self.onQuickLook = onQuickLook
+        self.onOutputAvailabilityResolved = onOutputAvailabilityResolved
+    }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
@@ -41,7 +67,7 @@ struct JobRowView: View {
     @State private var previewTask: Task<Void, Never>?
 
     private var isRunningJob: Bool {
-        (job.id == viewModel.activeJobID && !job.stage.isTerminal)
+        (job.id == scheduler.activeJobID && !job.stage.isTerminal)
             || (!job.stage.isTerminal && job.stage != .queued)
     }
 
@@ -120,9 +146,9 @@ struct JobRowView: View {
                 titleVisibility: .visible
             ) {
                 Button("刪除復原資料", role: .destructive) {
-                    viewModel.deleteRecovery(for: job)
+                    recovery.deleteRecovery(for: job)
                 }
-                Button("取消", role: .cancel) { viewModel.discardDirectoryPreview() }
+                Button("取消", role: .cancel) { recovery.discardDirectoryPreview() }
             } message: {
                 Text("這個目錄中的部分稿及續跑資料將永久刪除。原始錄音和正式稿會保留。")
             }
@@ -132,7 +158,7 @@ struct JobRowView: View {
                 titleVisibility: .visible
             ) {
                 Button("刪除", role: .destructive) {
-                    viewModel.removeFinishedJob(job.id)
+                    recovery.removeFinishedJob(job.id)
                 }
                 Button("取消", role: .cancel) {}
             } message: {
@@ -200,7 +226,7 @@ struct JobRowView: View {
 
             if isDetailsExpanded {
                 if job.stage == .queued {
-                    Text(job.queuedEngineStatus(activeJobID: viewModel.activeJobID, settings: viewModel.settings))
+                    Text(job.queuedEngineStatus(activeJobID: scheduler.activeJobID, settings: viewModel.settings))
                 }
                 HistoryRowDetails(presentation: HistoryRowPresentation(job: job))
                     .transition(AppMotion.transition(.opacity, reduceMotion: reduceMotion))
@@ -282,7 +308,7 @@ struct JobRowView: View {
             Spacer(minLength: AppSpacing.sm)
 
             HStack(spacing: AppSpacing.sm) {
-                if job.id == viewModel.activeJobID {
+                if job.id == scheduler.activeJobID {
                     JobElapsedView(startedAt: job.startedAt)
                 }
                 actionButtons
@@ -309,7 +335,7 @@ struct JobRowView: View {
     private var metadataLine: some View {
         let backendAndModel = JobModelDisplayHelper.displayBackendAndModel(for: job)
         let text: String
-        if job.id == viewModel.activeJobID && viewModel.workspacePresentation.isCancelling {
+        if job.id == scheduler.activeJobID && viewModel.workspacePresentation.isCancelling {
             text = "正在取消…已保留的內容不會受影響"
         } else if job.stage == .queued {
             text = queuedMetadataString(backendAndModel: backendAndModel)
@@ -327,10 +353,10 @@ struct JobRowView: View {
     }
 
     private func queuedMetadataString(backendAndModel: String) -> String {
-        let followsSelection = job.followsQueuedEngine(activeJobID: viewModel.activeJobID)
+        let followsSelection = job.followsQueuedEngine(activeJobID: scheduler.activeJobID)
             && job.matchesCurrentEngine(viewModel.settings)
         let position = queuePosition.map { "第 \($0) 筆等待" } ?? "等待中"
-        var parts = [position, job.queuedEngineStatus(activeJobID: viewModel.activeJobID, settings: viewModel.settings)]
+        var parts = [position, job.queuedEngineStatus(activeJobID: scheduler.activeJobID, settings: viewModel.settings)]
         if !followsSelection { parts.append(backendAndModel) }
         if !followsSelection, let thinking = JobModelDisplayHelper.thinkingBadgeText(for: job.snapshot) {
             parts.append(thinking)
@@ -574,11 +600,11 @@ struct JobRowView: View {
 
     @ViewBuilder
     private var actionButtons: some View {
-        if job.id == viewModel.activeJobID && !job.stage.isTerminal {
+        if job.id == scheduler.activeJobID && !job.stage.isTerminal {
             EmptyView()
         } else if job.stage == .queued {
-            if viewModel.splittableQueuedJobs.contains(where: { $0.id == job.id }) {
-                Button("切分") { viewModel.splitQueuedAudioFileInHalf(job.id, autoStart: false) }
+            if scheduler.splittableQueuedJobs.contains(where: { $0.id == job.id }) {
+                Button("切分") { scheduler.splitQueuedAudioFileInHalf(job.id, autoStart: false) }
                     .disabled(!viewModel.canPrepareQueuedWork)
                     .help("切成前後兩份，保留待轉")
             }
@@ -588,9 +614,9 @@ struct JobRowView: View {
                         viewModel.applyCurrentEngine(job.id)
                     }
                 }
-                if viewModel.splittableQueuedJobs.contains(where: { $0.id == job.id }) {
+                if scheduler.splittableQueuedJobs.contains(where: { $0.id == job.id }) {
                     Button {
-                        viewModel.splitQueuedAudioFileInHalf(job.id, autoStart: false)
+                        scheduler.splitQueuedAudioFileInHalf(job.id, autoStart: false)
                     } label: {
                         Label("切成前後兩段（保留待轉）", systemImage: "scissors")
                     }
@@ -671,7 +697,7 @@ struct JobRowView: View {
                 )
         } else if job.stage == .failed || job.stage == .cancelled || job.stage == .interrupted {
             terminalPrimaryRetryButton
-                .modifier(AttentionActionStyle(isProminent: isPrimaryAttention && !viewModel.hasActiveJob))
+                .modifier(AttentionActionStyle(isProminent: isPrimaryAttention && !scheduler.hasActiveJob))
 
             if job.isCloudRecoveryPaused {
                 Button("取消工作") {
@@ -708,7 +734,7 @@ struct JobRowView: View {
             }
             .controlSize(.small)
             .disabled(!viewModel.canPrepareAndStartQueuedWork || resumeStatus != nil
-                || viewModel.isRecoveryDirectoryInUse(for: job))
+                || recovery.isRecoveryDirectoryInUse(for: job))
         } else {
             Button {
                 viewModel.retryJob(job.id)
@@ -996,11 +1022,11 @@ struct JobRowView: View {
                     Label("在 Finder 顯示復原資料", systemImage: "folder")
                 }
                 Button(role: .destructive) {
-                    isDeleteRecoveryPresented = viewModel.freezeRecovery(job)
+                    isDeleteRecoveryPresented = recovery.freezeRecovery(job)
                 } label: {
                     Label("刪除保留資料…", systemImage: "trash.slash")
                 }
-                .disabled(viewModel.isRecoveryDirectoryInUse(for: job))
+                .disabled(recovery.isRecoveryDirectoryInUse(for: job))
             }
         }
     }
@@ -1019,9 +1045,9 @@ struct JobRowView: View {
             detailsMenuItem
             Button("檢視轉錄提示") { isPromptPresented = true }
             if job.stage == .queued {
-                if viewModel.splittableQueuedJobs.contains(where: { $0.id == job.id }) {
+                if scheduler.splittableQueuedJobs.contains(where: { $0.id == job.id }) {
                     Button("切成前後兩段（保留待轉）") {
-                        viewModel.splitQueuedAudioFileInHalf(job.id, autoStart: false)
+                        scheduler.splitQueuedAudioFileInHalf(job.id, autoStart: false)
                     }
                     .disabled(!viewModel.canPrepareQueuedWork)
                 }

@@ -4,6 +4,9 @@ import SwiftUI
 /// Sticky bottom bar appearing only when queue work, active execution, or sleep notifications exist.
 struct QueueActionBar: View {
     @ObservedObject var viewModel: AppViewModel
+    @ObservedObject private var scheduler: QueueSchedulerController
+    @ObservedObject private var batch: OpenAIBatchController
+    @ObservedObject private var recovery: RecoveryCleanupController
     @ObservedObject private var queueSleep: QueueCompletionSleepCoordinator
 
     @Environment(\.colorSchemeContrast) private var contrast
@@ -11,6 +14,9 @@ struct QueueActionBar: View {
 
     init(viewModel: AppViewModel) {
         self.viewModel = viewModel
+        self.scheduler = viewModel.queueScheduler
+        self.batch = viewModel.openAIBatch
+        self.recovery = viewModel.recoveryCleanup
         self.queueSleep = viewModel.queueSleep
     }
 
@@ -120,7 +126,7 @@ struct QueueActionBar: View {
     // MARK: - Scenario A: Queued work waiting to start
 
     private var isSplittingAudio: Bool {
-        !viewModel.splittingJobIDs.isEmpty
+        !scheduler.splittingJobIDs.isEmpty
     }
 
     private var hasCloudRecoveryPausedJob: Bool {
@@ -242,9 +248,9 @@ struct QueueActionBar: View {
             HStack(spacing: AppSpacing.sm) {
 
                 Button(role: .destructive) {
-                    viewModel.cancelCurrentJob()
+                    scheduler.cancelCurrentJob()
                 } label: {
-                    Label(viewModel.isCancellingCurrentJob ? "正在取消…" : "取消目前工作", systemImage: "stop.fill")
+                    Label(scheduler.isCancellingCurrentJob ? "正在取消…" : "取消目前工作", systemImage: "stop.fill")
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.regular)
@@ -304,23 +310,24 @@ struct QueueActionBar: View {
 
     @ViewBuilder
     private var splitQueuedAction: some View {
-        if let job = viewModel.splittableQueuedJobs.first,
-           viewModel.splittableQueuedJobs.count == 1
+        let splittable = scheduler.splittableQueuedJobs
+        if let job = splittable.first,
+           splittable.count == 1
         {
             Button {
-                viewModel.splitQueuedAudioFileInHalf(job.id)
+                scheduler.splitQueuedAudioFileInHalf(job.id)
             } label: {
                 Label("切分再依序轉", systemImage: "scissors")
             }
             .buttonStyle(.bordered)
-            .controlSize(viewModel.hasActiveJob ? .regular : .large)
+            .controlSize(scheduler.hasActiveJob ? .regular : .large)
             .disabled(!viewModel.canPrepareAndStartQueuedWork)
             .help("把已加入佇列的錄音切成前後兩段；第一段先處理，第二段排在後面")
-        } else if viewModel.hasSplittableQueuedJobs {
+        } else if !splittable.isEmpty {
             Menu {
-                ForEach(viewModel.splittableQueuedJobs) { job in
+                ForEach(splittable) { job in
                     Button {
-                        viewModel.splitQueuedAudioFileInHalf(job.id)
+                        scheduler.splitQueuedAudioFileInHalf(job.id)
                     } label: {
                         Label(job.displayName, systemImage: "scissors")
                     }
@@ -329,7 +336,7 @@ struct QueueActionBar: View {
                 Label("切分再依序轉", systemImage: "scissors")
             }
             .buttonStyle(.bordered)
-            .controlSize(viewModel.hasActiveJob ? .regular : .large)
+            .controlSize(scheduler.hasActiveJob ? .regular : .large)
             .disabled(!viewModel.canPrepareAndStartQueuedWork)
             .help("選擇已加入佇列的錄音，切成前後兩段並依序處理")
         }

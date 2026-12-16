@@ -154,3 +154,74 @@ public enum PromptBuilder {
         return PromptBuildResult(terms: terms, prompt: prompt, sources: sources)
     }
 }
+
+public enum GlossaryHelper {
+    public struct NameValidationFailure: Equatable, Sendable {
+        public let title: String
+        public let message: String
+        public let inlineMessage: String
+    }
+
+    public static func uniqueName(
+        _ requestedName: String,
+        existingNames: Set<String>
+    ) -> String {
+        let trimmed = requestedName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = trimmed.isEmpty ? "新詞庫" : trimmed
+        guard existingNames.contains(base) else {
+            return base
+        }
+
+        var index = 2
+        while existingNames.contains("\(base) \(index)") {
+            index += 1
+        }
+        return "\(base) \(index)"
+    }
+
+    public static func validateName(
+        _ name: String,
+        excludingID id: String,
+        in glossaries: [GlossaryPreset]
+    ) -> NameValidationFailure? {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedName.isEmpty {
+            return NameValidationFailure(
+                title: "詞庫名稱不能空白",
+                message: "請輸入一個容易辨識的名稱。",
+                inlineMessage: "詞庫名稱不能空白，請輸入一個容易辨識的名稱。"
+            )
+        }
+        if glossaries.contains(where: {
+            $0.id != id && $0.name.caseInsensitiveCompare(trimmedName) == .orderedSame
+        }) {
+            return NameValidationFailure(
+                title: "詞庫名稱重複",
+                message: "已有另一個名為「\(trimmedName)」的專案詞庫，請改用不同名稱。",
+                inlineMessage: "已有另一個名為「\(trimmedName)」的專案詞庫，請改用不同名稱。"
+            )
+        }
+        return nil
+    }
+
+    public static func parseImportedTerms(
+        data: Data,
+        pathExtension: String
+    ) -> [String] {
+        if pathExtension.lowercased() == "json" {
+            if let decodedCollection = try? JSONDecoder().decode(GlossaryCollection.self, from: data) {
+                let allTerms = decodedCollection.commonTerms
+                    + decodedCollection.glossaries.flatMap(\.terms)
+                return TermParser.parse(allTerms.joined(separator: "\n"))
+            }
+            if let decodedPreset = try? JSONDecoder().decode(GlossaryPreset.self, from: data) {
+                return TermParser.parse(decodedPreset.terms.joined(separator: "\n"))
+            }
+            if let stringArray = try? JSONDecoder().decode([String].self, from: data) {
+                return TermParser.parse(stringArray.joined(separator: "\n"))
+            }
+        }
+        let rawText = String(decoding: data, as: UTF8.self)
+        return TermParser.parse(rawText)
+    }
+}

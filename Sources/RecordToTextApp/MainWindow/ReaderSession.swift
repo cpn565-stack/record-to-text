@@ -327,6 +327,7 @@ final class ReaderSession: ObservableObject, Identifiable {
                 let audioPlayer = try AVAudioPlayer(contentsOf: url)
                 audioPlayer.enableRate = true
                 audioPlayer.rate = rate
+                audioPlayer.prepareToPlay()
                 player = audioPlayer
                 lower = known?.startMs ?? 0
                 upper = min(known?.endMs ?? Int.max, Int((audioPlayer.duration * 1000).rounded()))

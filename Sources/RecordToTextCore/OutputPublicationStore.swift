@@ -84,4 +84,334 @@ public struct OutputPublicationStore: Sendable {
     private static func digest(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
+
+    static func resolvedOutputDirectory(
+        for sourceURL: URL,
+        snapshot: JobSnapshot
+    ) throws -> URL {
+        switch snapshot.outputLocationMode {
+        case .sameAsSource:
+            return sourceURL.deletingLastPathComponent()
+        case .fixedDirectory, .askEveryTime:
+            guard !snapshot.outputDirectory.isEmpty else {
+                throw CocoaError(.fileNoSuchFile)
+            }
+            return URL(fileURLWithPath: snapshot.outputDirectory, isDirectory: true)
+        }
+    }
+
+    static func outputSuffix(
+        _ base: String,
+        sourceSlice: TranscriptionSourceSlice?
+    ) -> String {
+        guard let sourceSlice else {
+            return base
+        }
+        return "\(base)_第\(sourceSlice.partIndex)-\(sourceSlice.partCount)段"
+    }
+
+    func writeUniqueText(
+        _ text: String,
+        sourceURL: URL,
+        directory: URL,
+        suffix: String,
+        publicationJob: TranscriptionJob? = nil,
+        publicationResult: ((URL) -> PipelineResult)? = nil
+    ) throws -> URL {
+        while true {
+            let candidate = OutputNameBuilder.availableOutputURL(
+                sourceURL: sourceURL,
+                directory: directory,
+                suffix: suffix
+            )
+            do {
+                if let publicationJob, let publicationResult {
+                    try prepare(job: publicationJob, result: publicationResult(candidate), text: text)
+                }
+                try AtomicFileWriter.writeTextNew(text, to: candidate)
+                return candidate
+            } catch AtomicFileWriterError.destinationExists {
+                continue
+            }
+        }
+    }
+
+    static func writeSegmentManifest(
+        _ manifest: AudioSegmentManifest,
+        to destinationURL: URL
+    ) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        try AtomicFileWriter.write(try encoder.encode(manifest), to: destinationURL)
+    }
+
+    static func writePrivateJSON<T: Encodable>(_ value: T, to url: URL) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        try AtomicFileWriter.write(try encoder.encode(value), to: url)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
+    static func writePartialTranscript(
+        from manifestURL: URL,
+        error: Error,
+        to recoveryDirectory: URL
+    ) throws {
+        guard let data = try? Data(contentsOf: manifestURL),
+              let manifest = try? JSONDecoder().decode(AudioSegmentManifest.self, from: data)
+        else {
+            return
+        }
+        var sections: [String] = []
+        let fileManager = FileManager.default
+        for segment in manifest.segments.sorted(by: { $0.segmentIndex < $1.segmentIndex }) {
+            let outputURL = URL(fileURLWithPath: segment.outputPath)
+            let partialURL = URL(fileURLWithPath: segment.outputPath + ".partial.txt")
+            let outputText = fileManager.fileExists(atPath: outputURL.path)
+                ? try? TextFileValidator.readNonEmptyUTF8(at: outputURL) : nil
+            let partialText = fileManager.fileExists(atPath: partialURL.path)
+                ? try? TextFileValidator.readNonEmptyUTF8(at: partialURL) : nil
+            guard let text = outputText ?? partialText,
+                  !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            else {
+                continue
+            }
+            let label: String
+            switch segment.status {
+            case .completed: label = "已完成"
+            case .completedWithGaps: label = "完成但有缺口"
+            default: label = "未完成草稿"
+            }
+            sections.append("【第 \(segment.segmentIndex) 段｜\(label)】\n\(text)")
+        }
+        guard !sections.isEmpty else { return }
+        let header = """
+        【未完成逐字稿｜可能缺漏】
+        失敗原因：\(error.localizedDescription)
+        此檔僅供救援與人工整理，不代表完整正式逐字稿。
+
+        """
+        try AtomicFileWriter.writeText(
+            header + sections.joined(separator: "\n\n"),
+            to: recoveryDirectory.appendingPathComponent(RecoveryScanner.partialTranscriptFileName)
+        )
+    }
+
+    static func preserveCloudRecoveryData(
+        job: TranscriptionJob,
+        stage: TranscriptionStage,
+        error: Error,
+        segmentManifestURL: URL,
+        recoveryDirectory: URL
+    ) throws -> URL {
+        let fileManager = FileManager.default
+        try fileManager.createDirectory(
+            at: recoveryDirectory,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        try fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: recoveryDirectory.path)
+        let staleNormalized = recoveryDirectory.appendingPathComponent(RecoveryScanner.normalizedWAVFileName)
+        if fileManager.fileExists(atPath: staleNormalized.path) {
+            try fileManager.removeItem(at: staleNormalized)
+        }
+        let recoveredPartial = recoveryDirectory.appendingPathComponent(RecoveryScanner.partialTranscriptFileName)
+        if fileManager.fileExists(atPath: recoveredPartial.path) {
+            try fileManager.removeItem(at: recoveredPartial)
+        }
+        try writePartialTranscript(from: segmentManifestURL, error: error, to: recoveryDirectory)
+
+        let sourceManifest = try JSONDecoder().decode(
+            AudioSegmentManifest.self,
+            from: try Data(contentsOf: segmentManifestURL)
+        )
+        let recoveredSegments = recoveryDirectory.appendingPathComponent(
+            RecoveryScanner.segmentsDirectoryName,
+            isDirectory: true
+        )
+        if fileManager.fileExists(atPath: recoveredSegments.path) {
+            try fileManager.removeItem(at: recoveredSegments)
+        }
+        try fileManager.createDirectory(
+            at: recoveredSegments,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        let recoveredRecords = try copyRecoveredCloudSegments(
+            from: sourceManifest,
+            to: recoveredSegments,
+            fileManager: fileManager
+        )
+        var recoveredManifest = AudioSegmentManifest(
+            schemaVersion: sourceManifest.schemaVersion,
+            jobID: sourceManifest.jobID,
+            sourceDurationSeconds: sourceManifest.sourceDurationSeconds,
+            maximumSegmentDurationSeconds: sourceManifest.maximumSegmentDurationSeconds,
+            expectedSegmentCount: sourceManifest.expectedSegmentCount,
+            segments: recoveredRecords,
+            speakerRoster: sourceManifest.speakerRoster
+        )
+        recoveredManifest.origin = sourceManifest.origin
+        recoveredManifest.discardedDiagnostics = sourceManifest.discardedDiagnostics
+        recoveredManifest.failureHistory = sourceManifest.failureHistory
+        recoveredManifest.networkRecovery = sourceManifest.networkRecovery
+        recoveredManifest.serviceRecovery = sourceManifest.serviceRecovery
+        recoveredManifest.pendingDiscardedByRoot = sourceManifest.pendingDiscardedByRoot
+        try writeSegmentManifest(
+            recoveredManifest,
+            to: recoveryDirectory.appendingPathComponent(RecoveryScanner.segmentManifestFileName)
+        )
+        try writeCloudRecoveryMetadata(job: job, stage: stage, error: error, to: recoveryDirectory)
+        return recoveryDirectory
+    }
+
+    private static func copyRecoveredCloudSegments(
+        from sourceManifest: AudioSegmentManifest,
+        to recoveredSegments: URL,
+        fileManager: FileManager
+    ) throws -> [AudioSegmentRecord] {
+        // Recovery keeps only completed text; MP3 segments are excluded so
+        // audio retention does not duplicate sensitive source recordings.
+        var recoveredRecords: [AudioSegmentRecord] = []
+        for sourceRecord in sourceManifest.segments {
+            let recoveredTranscript = recoveredSegments.appendingPathComponent(
+                String(format: "segment-%04d.txt", sourceRecord.segmentIndex)
+            )
+            let sourceTranscript = URL(fileURLWithPath: sourceRecord.outputPath)
+            if fileManager.fileExists(atPath: sourceTranscript.path) {
+                try fileManager.copyItem(at: sourceTranscript, to: recoveredTranscript)
+            }
+            var recoveredTurnsPath: String?
+            var recoveredTurnsHash: String?
+            if let sourceTurnsPath = sourceRecord.turnsPath,
+               let sourceTurnsHash = sourceRecord.turnsHash {
+                let sourceTurns = URL(fileURLWithPath: sourceTurnsPath)
+                if fileManager.fileExists(atPath: sourceTurns.path) {
+                    let recoveredTurns = recoveredSegments.appendingPathComponent(
+                        String(format: "segment-%04d.turns.json", sourceRecord.segmentIndex)
+                    )
+                    try fileManager.copyItem(at: sourceTurns, to: recoveredTurns)
+                    try? fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: recoveredTurns.path)
+                    recoveredTurnsPath = recoveredTurns.path
+                    recoveredTurnsHash = sourceTurnsHash
+                }
+            }
+            var record = AudioSegmentRecord(
+                segmentIndex: sourceRecord.segmentIndex,
+                segmentCount: sourceRecord.segmentCount,
+                startSeconds: sourceRecord.startSeconds,
+                endSeconds: sourceRecord.endSeconds,
+                audioPath: "",
+                outputPath: recoveredTranscript.path,
+                status: sourceRecord.status,
+                completedEventCount: sourceRecord.completedEventCount,
+                failureMessage: sourceRecord.failureMessage,
+                cloudMetadata: sourceRecord.cloudMetadata,
+                reusedFromCheckpoint: sourceRecord.reusedFromCheckpoint,
+                splitDepth: sourceRecord.splitDepth,
+                rootSegmentID: sourceRecord.rootSegmentID,
+                deadlineReason: sourceRecord.deadlineReason,
+                diagnostic: sourceRecord.diagnostic,
+                turnsPath: recoveredTurnsPath,
+                turnsHash: recoveredTurnsHash
+            )
+            record.transcriptHash = sourceRecord.transcriptHash
+            record.astraPrior = sourceRecord.astraPrior
+            recoveredRecords.append(record)
+        }
+        return recoveredRecords
+    }
+
+    private static func writeCloudRecoveryMetadata(
+        job: TranscriptionJob,
+        stage: TranscriptionStage,
+        error: Error,
+        to recoveryDirectory: URL
+    ) throws {
+        struct CloudRecoveryMetadata: Codable {
+            let schemaVersion: Int
+            let recoveryKind: String
+            let jobID: UUID
+            let sourcePath: String
+            let sourceSlice: TranscriptionSourceSlice?
+            let backendType: ASRBackendType
+            let failureStage: String
+            let createdAt: Date
+            let technicalError: String
+            let checkpointFile: String
+            let segmentsDirectory: String
+            let partialTranscriptFile: String
+        }
+        let metadata = CloudRecoveryMetadata(
+            schemaVersion: 2,
+            recoveryKind: "cloudCheckpoint",
+            jobID: job.id,
+            sourcePath: job.sourcePath,
+            sourceSlice: job.sourceSlice,
+            backendType: job.snapshot.backendType,
+            failureStage: stage.rawValue,
+            createdAt: Date(),
+            technicalError: error.localizedDescription,
+            checkpointFile: RecoveryScanner.segmentManifestFileName,
+            segmentsDirectory: RecoveryScanner.segmentsDirectoryName,
+            partialTranscriptFile: RecoveryScanner.partialTranscriptFileName
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        encoder.dateEncodingStrategy = .iso8601
+        try AtomicFileWriter.write(
+            try encoder.encode(metadata),
+            to: recoveryDirectory.appendingPathComponent(RecoveryScanner.recoveryJSONFileName)
+        )
+    }
+
+    func writePreservedRawTranscript(
+        job: TranscriptionJob,
+        sourceURL: URL,
+        rawTranscriptURL: URL,
+        outputDirectory: URL,
+        update: (PipelineUpdate) -> Void
+    ) -> URL? {
+        guard job.snapshot.keepRawTranscript else { return nil }
+        do {
+            let rawText = try OutputContractValidator.readTranscript(at: rawTranscriptURL)
+            return try writeUniqueText(
+                rawText, sourceURL: sourceURL, directory: outputDirectory,
+                suffix: Self.outputSuffix(job.snapshot.rawFilenameSuffix, sourceSlice: job.sourceSlice)
+            )
+        } catch {
+            update(.warning(
+                code: "raw_transcript_write_failed",
+                message: "正式繁體逐字稿已完成，但無法另外保留 Qwen 原始稿：\(error.localizedDescription)"
+            ))
+            return nil
+        }
+    }
+
+    static func preserveCloudSafetyGapRecoveryIfNeeded(
+        blockedSegments: [AudioSegmentRecord],
+        mergeableSegments: [AudioSegmentRecord],
+        job: TranscriptionJob,
+        segmentManifestURL: URL,
+        paths: ApplicationPaths,
+        update: (PipelineUpdate) -> Void
+    ) -> URL? {
+        guard !blockedSegments.isEmpty,
+              mergeableSegments.contains(where: { $0.status == .completed || $0.status == .completedWithGaps })
+        else { return nil }
+        let recoveryDirectory = paths.tempRecovery.appendingPathComponent(job.id.uuidString, isDirectory: true)
+        do {
+            return try preserveCloudRecoveryData(
+                job: job, stage: .transcribing,
+                error: CloudSafetyGapSummaryError(segmentIndices: blockedSegments.map(\.segmentIndex)),
+                segmentManifestURL: segmentManifestURL, recoveryDirectory: recoveryDirectory
+            )
+        } catch {
+            update(.warning(
+                code: "cloud_gap_recovery_incomplete",
+                message: "其餘片段已產生輸出，但無法保存「只重送未完成片段」的檢查點：\(error.localizedDescription)"
+            ))
+            return nil
+        }
+    }
 }

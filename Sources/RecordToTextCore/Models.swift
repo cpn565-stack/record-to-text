@@ -208,21 +208,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
         case customPythonPath
         case customHelperPath
         case hasCompletedOnboarding
-        case backendType, openAI
         // Decode-only migration key. `encode(to:)` deliberately omits it.
         case googleAIStudioAPIKey
-        case googleAIStudioModelID
-        case vertexAIProjectID
-        case vertexAILocation
-        case vertexAIModelID
-        case vertexAIGCSBucket
-        case vertexAIIncludeSummary
-        case geminiThinkingLevel
-        case geminiThinkingLevelsByModel
-        case cloudFallbackPolicy
-        case vertexFastRateLimitFailover
-        case silenceAwareCloudSegmentation
-        case localSilenceAwareSegmentation
         case customGCloudPath
     }
 
@@ -233,7 +220,18 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var lastOutputDirectory: String?
     public var lastSelectedGlossaryID: String?
     public var lastTemporaryTerms: String
-    public var selectedModels: [String: String]
+    public var selectedModels: [String: String] {
+        didSet {
+            let resolved = selectedModelID
+            if engine.localModelID != resolved {
+                engine.localModelID = resolved
+            }
+            let revision = ASRModelDescriptor.revision(forModelID: resolved)
+            if engine.localModelRevision != revision {
+                engine.localModelRevision = revision
+            }
+        }
+    }
     public var autoStartAfterSelection: Bool
     public var revealInFinderWhenCompleted: Bool
     public var openTextWhenCompleted: Bool
@@ -249,49 +247,111 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var customHelperPath: String?
     public var hasCompletedOnboarding: Bool
 
-    // MARK: - Cloud Gemini Settings (Google AI Studio & Vertex AI)
-    public var openAI = OpenAIOptions()
-    public var backendType: ASRBackendType
+    // MARK: - Shared Engine Settings
+
+    public var engine: EngineConfiguration {
+        didSet {
+            if engine.geminiThinkingLevelsByModel?.isEmpty == true {
+                engine.geminiThinkingLevelsByModel = nil
+            }
+            if oldValue.localModelID != engine.localModelID {
+                if selectedModelID != engine.localModelID {
+                    selectedModels[CPUArchitecture.current.rawValue] = engine.localModelID
+                }
+                let revision = ASRModelDescriptor.revision(forModelID: engine.localModelID)
+                if engine.localModelRevision != revision {
+                    engine.localModelRevision = revision
+                }
+            }
+        }
+    }
+
     /// In-memory credential value. Old JSON can still decode this field for
     /// Keychain migration, but new JSON never encodes it.
     public var googleAIStudioAPIKey: String?
-    public var googleAIStudioModelID: String
-    public var vertexAIProjectID: String?
-    public var vertexAILocation: String
-    public var vertexAIModelID: String
-    public var vertexAIGCSBucket: String?
-    public var vertexAIIncludeSummary: Bool
-    /// Legacy global preference is the migration default for pre-Hydrogen models.
-    private var legacyGeminiThinkingLevel: GeminiThinkingLevel
-    public var geminiThinkingLevelsByModel: [String: GeminiThinkingLevel]
+    public var customGCloudPath: String?
+
+    public var openAI: OpenAIOptions {
+        get { engine.openAI }
+        set { engine.openAI = newValue }
+    }
+    public var backendType: ASRBackendType {
+        get { engine.backendType }
+        set { engine.backendType = newValue }
+    }
+    public var googleAIStudioModelID: String {
+        get { engine.googleAIStudioModelID }
+        set { engine.googleAIStudioModelID = newValue }
+    }
+    public var vertexAIProjectID: String? {
+        get { engine.vertexAIProjectID }
+        set { engine.vertexAIProjectID = newValue }
+    }
+    public var vertexAILocation: String {
+        get { engine.vertexAILocation }
+        set { engine.vertexAILocation = newValue }
+    }
+    public var vertexAIModelID: String {
+        get { engine.vertexAIModelID }
+        set { engine.vertexAIModelID = newValue }
+    }
+    public var vertexAIGCSBucket: String? {
+        get { engine.vertexAIGCSBucket }
+        set { engine.vertexAIGCSBucket = newValue }
+    }
+    public var vertexAIIncludeSummary: Bool {
+        get { engine.vertexAIIncludeSummary }
+        set { engine.vertexAIIncludeSummary = newValue }
+    }
+    public var geminiThinkingLevelsByModel: [String: GeminiThinkingLevel] {
+        get { engine.geminiThinkingLevelsByModel ?? [:] }
+        set { engine.geminiThinkingLevelsByModel = newValue.isEmpty ? nil : newValue }
+    }
 
     public var selectedGeminiModelID: String {
         backendType == .vertexAI ? vertexAIModelID : googleAIStudioModelID
     }
 
     /// Each model remembers its own choice, shared across AI Studio and Vertex.
-    /// JobSnapshot still captures a single immutable value for execution/resume.
+    /// `engine.geminiThinkingLevel` holds the legacy global preference for
+    /// pre-Hydrogen models; `JobSnapshot` captures a single resolved value.
     public var geminiThinkingLevel: GeminiThinkingLevel {
         get {
             let model = selectedGeminiModelID
             let fallback = GeminiGenerationConfig.usesModelDefaultThinkingLevel(modelID: model)
                 ? GeminiGenerationConfig.defaultThinkingLevel(modelID: model)
-                : legacyGeminiThinkingLevel
+                : engine.geminiThinkingLevel
             return GeminiGenerationConfig.resolvedThinkingLevel(
-                geminiThinkingLevelsByModel[model] ?? fallback, modelID: model)
+                geminiThinkingLevelsByModel[model] ?? fallback,
+                modelID: model
+            )
         }
         set {
             geminiThinkingLevelsByModel[selectedGeminiModelID] =
-                GeminiGenerationConfig.resolvedThinkingLevel(newValue, modelID: selectedGeminiModelID)
+                GeminiGenerationConfig.resolvedThinkingLevel(
+                    newValue,
+                    modelID: selectedGeminiModelID
+                )
         }
     }
-    public var cloudFallbackPolicy: CloudFallbackPolicy
-    public var vertexFastRateLimitFailover: Bool
-    public var silenceAwareCloudSegmentation: Bool
+    public var cloudFallbackPolicy: CloudFallbackPolicy {
+        get { engine.cloudFallbackPolicy }
+        set { engine.cloudFallbackPolicy = newValue }
+    }
+    public var vertexFastRateLimitFailover: Bool {
+        get { engine.vertexFastRateLimitFailover }
+        set { engine.vertexFastRateLimitFailover = newValue }
+    }
+    public var silenceAwareCloudSegmentation: Bool {
+        get { engine.silenceAwareCloudSegmentation }
+        set { engine.silenceAwareCloudSegmentation = newValue }
+    }
     /// Local Qwen only. Deliberately a separate field: §2 of the phase 1 spec
     /// forbids reusing the cloud switch to change cloud behaviour.
-    public var localSilenceAwareSegmentation: Bool
-    public var customGCloudPath: String?
+    public var localSilenceAwareSegmentation: Bool {
+        get { engine.localSilenceAwareSegmentation }
+        set { engine.localSilenceAwareSegmentation = newValue }
+    }
 
     public static let currentSchemaVersion = 2
 
@@ -355,20 +415,29 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.customPythonPath = customPythonPath
         self.customHelperPath = customHelperPath
         self.hasCompletedOnboarding = hasCompletedOnboarding
-        self.backendType = backendType
+        let resolvedLocalModelID = selectedModels[CPUArchitecture.current.rawValue]
+            ?? ASRModelDescriptor.currentDefault.id
+        self.engine = EngineConfiguration(
+            backendType: backendType,
+            localModelID: resolvedLocalModelID,
+            localModelRevision: ASRModelDescriptor.revision(forModelID: resolvedLocalModelID),
+            googleAIStudioModelID: AppSettings.migratedGeminiModelID(googleAIStudioModelID),
+            vertexAIProjectID: vertexAIProjectID,
+            vertexAILocation: vertexAILocation,
+            vertexAIModelID: AppSettings.migratedGeminiModelID(vertexAIModelID),
+            vertexAIGCSBucket: vertexAIGCSBucket,
+            vertexAIIncludeSummary: vertexAIIncludeSummary,
+            geminiThinkingLevel: geminiThinkingLevel ?? .high,
+            geminiThinkingLevelsByModel: geminiThinkingLevelsByModel.isEmpty
+                ? nil
+                : geminiThinkingLevelsByModel,
+            cloudFallbackPolicy: cloudFallbackPolicy,
+            vertexFastRateLimitFailover: vertexFastRateLimitFailover,
+            silenceAwareCloudSegmentation: silenceAwareCloudSegmentation,
+            localSilenceAwareSegmentation: localSilenceAwareSegmentation,
+            openAI: OpenAIOptions()
+        )
         self.googleAIStudioAPIKey = googleAIStudioAPIKey
-        self.googleAIStudioModelID = AppSettings.migratedGeminiModelID(googleAIStudioModelID)
-        self.vertexAIProjectID = vertexAIProjectID
-        self.vertexAILocation = vertexAILocation
-        self.vertexAIModelID = AppSettings.migratedGeminiModelID(vertexAIModelID)
-        self.vertexAIGCSBucket = vertexAIGCSBucket
-        self.vertexAIIncludeSummary = vertexAIIncludeSummary
-        self.legacyGeminiThinkingLevel = geminiThinkingLevel ?? .high
-        self.geminiThinkingLevelsByModel = geminiThinkingLevelsByModel
-        self.cloudFallbackPolicy = cloudFallbackPolicy
-        self.vertexFastRateLimitFailover = vertexFastRateLimitFailover
-        self.silenceAwareCloudSegmentation = silenceAwareCloudSegmentation
-        self.localSilenceAwareSegmentation = localSilenceAwareSegmentation
         self.customGCloudPath = customGCloudPath
         if let geminiThinkingLevel {
             self.geminiThinkingLevel = geminiThinkingLevel
@@ -385,10 +454,11 @@ public struct AppSettings: Codable, Equatable, Sendable {
         lastOutputDirectory = try container.decodeIfPresent(String.self, forKey: .lastOutputDirectory)
         lastSelectedGlossaryID = try container.decodeIfPresent(String.self, forKey: .lastSelectedGlossaryID)
         lastTemporaryTerms = try container.decodeIfPresent(String.self, forKey: .lastTemporaryTerms) ?? ""
-        selectedModels = try container.decodeIfPresent([String: String].self, forKey: .selectedModels) ?? [
+        let decodedSelectedModels = try container.decodeIfPresent([String: String].self, forKey: .selectedModels) ?? [
             CPUArchitecture.arm64.rawValue: ASRModelDescriptor.appleSiliconDefault.id,
             CPUArchitecture.x86_64.rawValue: ASRModelDescriptor.intelDefault.id
         ]
+        selectedModels = decodedSelectedModels
         autoStartAfterSelection = try container.decodeIfPresent(Bool.self, forKey: .autoStartAfterSelection) ?? false
         revealInFinderWhenCompleted = try container.decodeIfPresent(Bool.self, forKey: .revealInFinderWhenCompleted) ?? true
         openTextWhenCompleted = try container.decodeIfPresent(Bool.self, forKey: .openTextWhenCompleted) ?? false
@@ -401,55 +471,15 @@ public struct AppSettings: Codable, Equatable, Sendable {
         customPythonPath = try container.decodeIfPresent(String.self, forKey: .customPythonPath)
         customHelperPath = try container.decodeIfPresent(String.self, forKey: .customHelperPath)
         hasCompletedOnboarding = try container.decodeIfPresent(Bool.self, forKey: .hasCompletedOnboarding) ?? false
-
-        backendType = try container.decodeIfPresent(ASRBackendType.self, forKey: .backendType) ?? .googleAIStudio
-        if backendType == .openAI || container.contains(.openAI) {
-            openAI = try container.decode(OpenAIOptions.self, forKey: .openAI)
-        }
         googleAIStudioAPIKey = try container.decodeIfPresent(String.self, forKey: .googleAIStudioAPIKey)
-        let rawGoogleModelID = try container.decodeIfPresent(String.self, forKey: .googleAIStudioModelID)
-            ?? GeminiModelDescriptor.defaultCloudModelID
-        vertexAIProjectID = try container.decodeIfPresent(String.self, forKey: .vertexAIProjectID)
-        vertexAILocation = try container.decodeIfPresent(String.self, forKey: .vertexAILocation) ?? "global"
-        let rawVertexModelID = try container.decodeIfPresent(String.self, forKey: .vertexAIModelID)
-            ?? GeminiModelDescriptor.defaultCloudModelID
-        if decodedSchemaVersion < Self.currentSchemaVersion {
-            googleAIStudioModelID = Self.migratedLegacySettingsGeminiModelID(rawGoogleModelID)
-            vertexAIModelID = Self.migratedLegacySettingsGeminiModelID(rawVertexModelID)
-        } else {
-            googleAIStudioModelID = Self.migratedGeminiModelID(rawGoogleModelID)
-            vertexAIModelID = Self.migratedGeminiModelID(rawVertexModelID)
-        }
-        vertexAIGCSBucket = try container.decodeIfPresent(String.self, forKey: .vertexAIGCSBucket)
-        vertexAIIncludeSummary = try container.decodeIfPresent(Bool.self, forKey: .vertexAIIncludeSummary) ?? false
-        legacyGeminiThinkingLevel = try container.decodeIfPresent(
-            GeminiThinkingLevel.self,
-            forKey: .geminiThinkingLevel
-        ) ?? .high
-        geminiThinkingLevelsByModel = try container.decodeIfPresent(
-            [String: GeminiThinkingLevel].self, forKey: .geminiThinkingLevelsByModel
-        ) ?? [:]
-        if decodedSchemaVersion < Self.currentSchemaVersion {
-            cloudFallbackPolicy = .disabled
-        } else {
-            cloudFallbackPolicy = try container.decodeIfPresent(
-                CloudFallbackPolicy.self,
-                forKey: .cloudFallbackPolicy
-            ) ?? .disabled
-        }
-        vertexFastRateLimitFailover = try container.decodeIfPresent(
-            Bool.self,
-            forKey: .vertexFastRateLimitFailover
-        ) ?? true
-        silenceAwareCloudSegmentation = try container.decodeIfPresent(
-            Bool.self,
-            forKey: .silenceAwareCloudSegmentation
-        ) ?? true
-        localSilenceAwareSegmentation = try container.decodeIfPresent(
-            Bool.self,
-            forKey: .localSilenceAwareSegmentation
-        ) ?? false
         customGCloudPath = try container.decodeIfPresent(String.self, forKey: .customGCloudPath)
+        let resolvedLocalModelID = decodedSelectedModels[CPUArchitecture.current.rawValue]
+            ?? ASRModelDescriptor.currentDefault.id
+        engine = try EngineConfiguration.decode(
+            from: decoder,
+            mode: .settings(schemaVersion: decodedSchemaVersion),
+            selectedLocalModelID: resolvedLocalModelID
+        )
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -474,27 +504,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
         try container.encodeIfPresent(customPythonPath, forKey: .customPythonPath)
         try container.encodeIfPresent(customHelperPath, forKey: .customHelperPath)
         try container.encode(hasCompletedOnboarding, forKey: .hasCompletedOnboarding)
-        try container.encode(backendType, forKey: .backendType)
-        if backendType == .openAI || openAI != OpenAIOptions() { try container.encode(openAI, forKey: .openAI) }
         // googleAIStudioAPIKey is intentionally stored only in Keychain.
-        try container.encode(googleAIStudioModelID, forKey: .googleAIStudioModelID)
-        try container.encodeIfPresent(vertexAIProjectID, forKey: .vertexAIProjectID)
-        try container.encode(vertexAILocation, forKey: .vertexAILocation)
-        try container.encode(vertexAIModelID, forKey: .vertexAIModelID)
-        try container.encodeIfPresent(vertexAIGCSBucket, forKey: .vertexAIGCSBucket)
-        try container.encode(vertexAIIncludeSummary, forKey: .vertexAIIncludeSummary)
-        try container.encode(legacyGeminiThinkingLevel, forKey: .geminiThinkingLevel)
-        try container.encode(geminiThinkingLevelsByModel, forKey: .geminiThinkingLevelsByModel)
-        try container.encode(cloudFallbackPolicy, forKey: .cloudFallbackPolicy)
-        try container.encode(vertexFastRateLimitFailover, forKey: .vertexFastRateLimitFailover)
-        try container.encode(
-            silenceAwareCloudSegmentation,
-            forKey: .silenceAwareCloudSegmentation
-        )
-        try container.encode(
-            localSilenceAwareSegmentation,
-            forKey: .localSilenceAwareSegmentation
-        )
+        try engine.encode(to: encoder, mode: .settings(schemaVersion: schemaVersion))
         try container.encodeIfPresent(customGCloudPath, forKey: .customGCloudPath)
     }
 
@@ -649,8 +660,6 @@ public enum TranscriptionStage: String, Codable, CaseIterable, Sendable {
 
 public struct JobSnapshot: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
-        case modelID
-        case modelRevision
         case language
         case glossaryID
         case glossaryName
@@ -663,21 +672,8 @@ public struct JobSnapshot: Codable, Equatable, Sendable {
         case keepRawTranscript
         case outputFilenameSuffix
         case rawFilenameSuffix
-        case backendType, openAI
         // Decode-only migration key. `encode(to:)` deliberately omits it.
         case googleAIStudioAPIKey
-        case googleAIStudioModelID
-        case vertexAIProjectID
-        case vertexAILocation
-        case vertexAIModelID
-        case vertexAIGCSBucket
-        case vertexAIIncludeSummary
-        case geminiThinkingLevel
-        case geminiThinkingLevelsByModel
-        case cloudFallbackPolicy
-        case vertexFastRateLimitFailover
-        case silenceAwareCloudSegmentation
-        case localSilenceAwareSegmentation
         // Legacy runtime-selection keys are intentionally ignored. Runtime
         // paths and the Developer Runtime consent are live authorization, not
         // immutable transcription semantics.
@@ -688,8 +684,7 @@ public struct JobSnapshot: Codable, Equatable, Sendable {
         case runtimeSettingsCaptured
     }
 
-    public let modelID: String
-    public let modelRevision: String?
+    public var engine: EngineConfiguration
     public let language: String
     public let glossaryID: String?
     public let glossaryName: String?
@@ -698,14 +693,20 @@ public struct JobSnapshot: Codable, Equatable, Sendable {
     public private(set) var prompt: String
 
     public func sources(for word: String) -> [String] {
-        guard let i = terms.firstIndex(of:word) else { return ["本筆"] }
+        guard let i = terms.firstIndex(of: word) else { return ["本筆"] }
         guard let termSources, termSources.indices.contains(i) else { return ["加入時"] }
         return termSources[i]
     }
 
-    public func revisingAstra(profile: AstraProfile, terms: [String], references: AstraReferences?,
-                             sources newSources: [[String]]? = nil) throws -> JobSnapshot {
-        guard backendType == .openAI, openAI.mode == .deep, profile.supported else { throw OpenAIError.parameters }
+    public func revisingAstra(
+        profile: AstraProfile,
+        terms: [String],
+        references: AstraReferences?,
+        sources newSources: [[String]]? = nil
+    ) throws -> JobSnapshot {
+        guard backendType == .openAI, openAI.mode == .deep, profile.supported else {
+            throw OpenAIError.parameters
+        }
         let effective = try PromptBuilder.build(commonTerms: [], glossaryTerms: terms, temporaryTerms: [])
         var copy = self
         copy.terms = effective.terms
@@ -713,32 +714,84 @@ public struct JobSnapshot: Codable, Equatable, Sendable {
         copy.prompt = effective.prompt
         copy.openAI.profile = profile
         copy.openAI.references = references == AstraReferences() ? nil : references
-        _ = try AstraRequest.transcription(snapshot:copy,ms:1)
+        _ = try AstraRequest.transcription(snapshot: copy, ms: 1)
         return copy
     }
+
     public let cloudRecordingContext: String
     public let outputLocationMode: OutputLocationMode
     public let outputDirectory: String
     public let keepRawTranscript: Bool
     public let outputFilenameSuffix: String
     public let rawFilenameSuffix: String
-    public var openAI = OpenAIOptions()
-    public let backendType: ASRBackendType
     /// Transient execution credential. This is decoded from legacy ledgers for
     /// migration only and is never encoded into a new ledger.
-    public let googleAIStudioAPIKey: String?
-    public let googleAIStudioModelID: String
-    public let vertexAIProjectID: String?
-    public let vertexAILocation: String
-    public let vertexAIModelID: String
-    public let vertexAIGCSBucket: String?
-    public let vertexAIIncludeSummary: Bool
-    public let geminiThinkingLevel: GeminiThinkingLevel
-    public var geminiThinkingLevelsByModel: [String: GeminiThinkingLevel]?
-    public let cloudFallbackPolicy: CloudFallbackPolicy
-    public let vertexFastRateLimitFailover: Bool
-    public let silenceAwareCloudSegmentation: Bool
-    public let localSilenceAwareSegmentation: Bool
+    public private(set) var googleAIStudioAPIKey: String?
+
+    public var modelID: String { engine.localModelID }
+    public var modelRevision: String? { engine.localModelRevision }
+    public var backendType: ASRBackendType { engine.backendType }
+    public var openAI: OpenAIOptions {
+        get { engine.openAI }
+        set { engine.openAI = newValue }
+    }
+    public var googleAIStudioModelID: String { engine.googleAIStudioModelID }
+    public var vertexAIProjectID: String? { engine.vertexAIProjectID }
+    public var vertexAILocation: String { engine.vertexAILocation }
+    public var vertexAIModelID: String { engine.vertexAIModelID }
+    public var vertexAIGCSBucket: String? { engine.vertexAIGCSBucket }
+    public var vertexAIIncludeSummary: Bool { engine.vertexAIIncludeSummary }
+    public var geminiThinkingLevel: GeminiThinkingLevel { engine.geminiThinkingLevel }
+    public var geminiThinkingLevelsByModel: [String: GeminiThinkingLevel]? {
+        get { engine.geminiThinkingLevelsByModel }
+        set { engine.geminiThinkingLevelsByModel = newValue?.isEmpty == true ? nil : newValue }
+    }
+    public var cloudFallbackPolicy: CloudFallbackPolicy { engine.cloudFallbackPolicy }
+    public var vertexFastRateLimitFailover: Bool { engine.vertexFastRateLimitFailover }
+    public var silenceAwareCloudSegmentation: Bool { engine.silenceAwareCloudSegmentation }
+    public var localSilenceAwareSegmentation: Bool { engine.localSilenceAwareSegmentation }
+
+    internal mutating func clearGoogleAIStudioAPIKey() {
+        googleAIStudioAPIKey = nil
+    }
+
+    public init(
+        engine: EngineConfiguration,
+        language: String = "Chinese",
+        glossaryID: String?,
+        glossaryName: String?,
+        terms: [String],
+        prompt: String,
+        termSources: [[String]]? = nil,
+        cloudRecordingContext: String = "",
+        outputLocationMode: OutputLocationMode,
+        outputDirectory: String,
+        keepRawTranscript: Bool,
+        outputFilenameSuffix: String = OutputNameBuilder.defaultFinalSuffix,
+        rawFilenameSuffix: String = OutputNameBuilder.defaultRawSuffix,
+        googleAIStudioAPIKey: String? = nil
+    ) {
+        self.engine = engine.normalizedForSnapshot()
+        self.language = language
+        self.glossaryID = glossaryID
+        self.glossaryName = glossaryName
+        self.terms = terms
+        self.termSources = termSources
+        self.prompt = prompt
+        self.cloudRecordingContext = cloudRecordingContext
+        self.outputLocationMode = outputLocationMode
+        self.outputDirectory = outputDirectory
+        self.keepRawTranscript = keepRawTranscript
+        self.outputFilenameSuffix = OutputNameBuilder.sanitizedSuffix(
+            outputFilenameSuffix,
+            fallback: OutputNameBuilder.defaultFinalSuffix
+        )
+        self.rawFilenameSuffix = OutputNameBuilder.sanitizedSuffix(
+            rawFilenameSuffix,
+            fallback: OutputNameBuilder.defaultRawSuffix
+        )
+        self.googleAIStudioAPIKey = googleAIStudioAPIKey
+    }
 
     public init(
         modelID: String,
@@ -770,48 +823,44 @@ public struct JobSnapshot: Codable, Equatable, Sendable {
         silenceAwareCloudSegmentation: Bool = true,
         localSilenceAwareSegmentation: Bool = false
     ) {
-        self.modelID = modelID
-        self.modelRevision = modelRevision
-        self.language = language
-        self.glossaryID = glossaryID
-        self.glossaryName = glossaryName
-        self.terms = terms
-        self.termSources = termSources
-        self.prompt = prompt
-        self.cloudRecordingContext = cloudRecordingContext
-        self.outputLocationMode = outputLocationMode
-        self.outputDirectory = outputDirectory
-        self.keepRawTranscript = keepRawTranscript
-        self.outputFilenameSuffix = OutputNameBuilder.sanitizedSuffix(
-            outputFilenameSuffix,
-            fallback: OutputNameBuilder.defaultFinalSuffix
+        self.init(
+            engine: EngineConfiguration(
+                backendType: backendType,
+                localModelID: modelID,
+                localModelRevision: modelRevision,
+                googleAIStudioModelID: googleAIStudioModelID,
+                vertexAIProjectID: vertexAIProjectID,
+                vertexAILocation: vertexAILocation,
+                vertexAIModelID: vertexAIModelID,
+                vertexAIGCSBucket: vertexAIGCSBucket,
+                vertexAIIncludeSummary: vertexAIIncludeSummary,
+                geminiThinkingLevel: geminiThinkingLevel,
+                geminiThinkingLevelsByModel: geminiThinkingLevelsByModel,
+                cloudFallbackPolicy: cloudFallbackPolicy,
+                vertexFastRateLimitFailover: vertexFastRateLimitFailover,
+                silenceAwareCloudSegmentation: silenceAwareCloudSegmentation,
+                localSilenceAwareSegmentation: localSilenceAwareSegmentation,
+                openAI: OpenAIOptions()
+            ),
+            language: language,
+            glossaryID: glossaryID,
+            glossaryName: glossaryName,
+            terms: terms,
+            prompt: prompt,
+            termSources: termSources,
+            cloudRecordingContext: cloudRecordingContext,
+            outputLocationMode: outputLocationMode,
+            outputDirectory: outputDirectory,
+            keepRawTranscript: keepRawTranscript,
+            outputFilenameSuffix: outputFilenameSuffix,
+            rawFilenameSuffix: rawFilenameSuffix,
+            googleAIStudioAPIKey: googleAIStudioAPIKey
         )
-        self.rawFilenameSuffix = OutputNameBuilder.sanitizedSuffix(
-            rawFilenameSuffix,
-            fallback: OutputNameBuilder.defaultRawSuffix
-        )
-        self.backendType = backendType
-        self.googleAIStudioAPIKey = googleAIStudioAPIKey
-        self.googleAIStudioModelID = AppSettings.migratedGeminiModelID(googleAIStudioModelID)
-        self.vertexAIProjectID = vertexAIProjectID
-        self.vertexAILocation = vertexAILocation
-        self.vertexAIModelID = AppSettings.migratedGeminiModelID(vertexAIModelID)
-        self.vertexAIGCSBucket = vertexAIGCSBucket
-        self.vertexAIIncludeSummary = vertexAIIncludeSummary
-        self.geminiThinkingLevel = geminiThinkingLevel
-        self.geminiThinkingLevelsByModel = geminiThinkingLevelsByModel?.isEmpty == true
-            ? nil
-            : geminiThinkingLevelsByModel
-        self.cloudFallbackPolicy = cloudFallbackPolicy
-        self.vertexFastRateLimitFailover = vertexFastRateLimitFailover
-        self.silenceAwareCloudSegmentation = silenceAwareCloudSegmentation
-        self.localSilenceAwareSegmentation = localSilenceAwareSegmentation
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        modelID = try container.decode(String.self, forKey: .modelID)
-        modelRevision = try container.decodeIfPresent(String.self, forKey: .modelRevision)
+        engine = try EngineConfiguration.decode(from: decoder, mode: .jobSnapshot)
         language = try container.decodeIfPresent(String.self, forKey: .language) ?? "Chinese"
         glossaryID = try container.decodeIfPresent(String.self, forKey: .glossaryID)
         glossaryName = try container.decodeIfPresent(String.self, forKey: .glossaryName)
@@ -833,59 +882,12 @@ public struct JobSnapshot: Codable, Equatable, Sendable {
             try container.decodeIfPresent(String.self, forKey: .rawFilenameSuffix),
             fallback: OutputNameBuilder.defaultRawSuffix
         )
-        backendType = try container.decodeIfPresent(ASRBackendType.self, forKey: .backendType) ?? .googleAIStudio
-        if backendType == .openAI || container.contains(.openAI) {
-            openAI = try container.decode(OpenAIOptions.self, forKey: .openAI)
-        }
         googleAIStudioAPIKey = try container.decodeIfPresent(String.self, forKey: .googleAIStudioAPIKey)
-        googleAIStudioModelID = AppSettings.migratedGeminiModelID(
-            try container.decodeIfPresent(String.self, forKey: .googleAIStudioModelID)
-                ?? GeminiModelDescriptor.defaultCloudModelID
-        )
-        vertexAIProjectID = try container.decodeIfPresent(String.self, forKey: .vertexAIProjectID)
-        vertexAILocation = try container.decodeIfPresent(String.self, forKey: .vertexAILocation) ?? "global"
-        vertexAIModelID = AppSettings.migratedGeminiModelID(
-            try container.decodeIfPresent(String.self, forKey: .vertexAIModelID)
-                ?? GeminiModelDescriptor.defaultCloudModelID
-        )
-        vertexAIGCSBucket = try container.decodeIfPresent(String.self, forKey: .vertexAIGCSBucket)
-        vertexAIIncludeSummary = try container.decodeIfPresent(Bool.self, forKey: .vertexAIIncludeSummary) ?? false
-        geminiThinkingLevel = try container.decodeIfPresent(
-            GeminiThinkingLevel.self,
-            forKey: .geminiThinkingLevel
-        ) ?? .high
-        let decodedThinkingByModel = try container.decodeIfPresent(
-            [String: GeminiThinkingLevel].self,
-            forKey: .geminiThinkingLevelsByModel
-        )
-        geminiThinkingLevelsByModel = decodedThinkingByModel?.isEmpty == true
-            ? nil
-            : decodedThinkingByModel
-        cloudFallbackPolicy = try container.decodeIfPresent(
-            CloudFallbackPolicy.self,
-            forKey: .cloudFallbackPolicy
-        ) ?? .disabled
-        vertexFastRateLimitFailover = try container.decodeIfPresent(
-            Bool.self,
-            forKey: .vertexFastRateLimitFailover
-        ) ?? true
-        silenceAwareCloudSegmentation = try container.decodeIfPresent(
-            Bool.self,
-            forKey: .silenceAwareCloudSegmentation
-        ) ?? true
-        // §2: a queued snapshot written before this field existed keeps the
-        // fixed cut points it was queued with. Defaulting to `true` here would
-        // silently re-plan somebody else's already-accepted job.
-        localSilenceAwareSegmentation = try container.decodeIfPresent(
-            Bool.self,
-            forKey: .localSilenceAwareSegmentation
-        ) ?? false
     }
 
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encode(modelID, forKey: .modelID)
-        try container.encodeIfPresent(modelRevision, forKey: .modelRevision)
+        try engine.encode(to: encoder, mode: .jobSnapshot)
         try container.encode(language, forKey: .language)
         try container.encodeIfPresent(glossaryID, forKey: .glossaryID)
         try container.encodeIfPresent(glossaryName, forKey: .glossaryName)
@@ -898,29 +900,7 @@ public struct JobSnapshot: Codable, Equatable, Sendable {
         try container.encode(keepRawTranscript, forKey: .keepRawTranscript)
         try container.encode(outputFilenameSuffix, forKey: .outputFilenameSuffix)
         try container.encode(rawFilenameSuffix, forKey: .rawFilenameSuffix)
-        try container.encode(backendType, forKey: .backendType)
-        if backendType == .openAI || openAI != OpenAIOptions() { try container.encode(openAI, forKey: .openAI) }
         // googleAIStudioAPIKey is intentionally stored only in Keychain.
-        try container.encode(googleAIStudioModelID, forKey: .googleAIStudioModelID)
-        try container.encodeIfPresent(vertexAIProjectID, forKey: .vertexAIProjectID)
-        try container.encode(vertexAILocation, forKey: .vertexAILocation)
-        try container.encode(vertexAIModelID, forKey: .vertexAIModelID)
-        try container.encodeIfPresent(vertexAIGCSBucket, forKey: .vertexAIGCSBucket)
-        try container.encode(vertexAIIncludeSummary, forKey: .vertexAIIncludeSummary)
-        try container.encode(geminiThinkingLevel, forKey: .geminiThinkingLevel)
-        if let geminiThinkingLevelsByModel, !geminiThinkingLevelsByModel.isEmpty {
-            try container.encode(geminiThinkingLevelsByModel, forKey: .geminiThinkingLevelsByModel)
-        }
-        try container.encode(cloudFallbackPolicy, forKey: .cloudFallbackPolicy)
-        try container.encode(vertexFastRateLimitFailover, forKey: .vertexFastRateLimitFailover)
-        try container.encode(
-            silenceAwareCloudSegmentation,
-            forKey: .silenceAwareCloudSegmentation
-        )
-        try container.encode(
-            localSilenceAwareSegmentation,
-            forKey: .localSilenceAwareSegmentation
-        )
     }
 
     /// Returns a copy suitable for transient execution. The credential remains
@@ -932,36 +912,12 @@ public struct JobSnapshot: Codable, Equatable, Sendable {
     }
 
     public func withGoogleAIStudioAPIKey(_ apiKey: String?) -> JobSnapshot {
-        JobSnapshot(
-            modelID: modelID,
-            modelRevision: modelRevision,
-            language: language,
-            glossaryID: glossaryID,
-            glossaryName: glossaryName,
-            terms: terms,
-            prompt: prompt,
-            termSources: termSources,
-            cloudRecordingContext: cloudRecordingContext,
-            outputLocationMode: outputLocationMode,
-            outputDirectory: outputDirectory,
-            keepRawTranscript: keepRawTranscript,
-            outputFilenameSuffix: outputFilenameSuffix,
-            rawFilenameSuffix: rawFilenameSuffix,
-            backendType: backendType,
-            googleAIStudioAPIKey: backendType.google ? apiKey : nil,
-            googleAIStudioModelID: googleAIStudioModelID,
-            vertexAIProjectID: vertexAIProjectID,
-            vertexAILocation: vertexAILocation,
-            vertexAIModelID: vertexAIModelID,
-            vertexAIGCSBucket: vertexAIGCSBucket,
-            vertexAIIncludeSummary: vertexAIIncludeSummary,
-            geminiThinkingLevel: geminiThinkingLevel,
-            geminiThinkingLevelsByModel: geminiThinkingLevelsByModel,
-            cloudFallbackPolicy: cloudFallbackPolicy,
-            vertexFastRateLimitFailover: vertexFastRateLimitFailover,
-            silenceAwareCloudSegmentation: silenceAwareCloudSegmentation,
-            localSilenceAwareSegmentation: localSilenceAwareSegmentation
-        ).configured(openAI)
+        var copy = self
+        copy.googleAIStudioAPIKey = backendType.google ? apiKey : nil
+        if backendType != .openAI {
+            copy.openAI = OpenAIOptions()
+        }
+        return copy
     }
 
     public func effectiveThinkingLevel(forModelID targetModelID: String) -> GeminiThinkingLevel {
@@ -985,22 +941,8 @@ public extension AppSettings {
     /// must take effect for work that is already queued.
     func applyingRuntimeConfiguration(from snapshot: JobSnapshot) -> AppSettings {
         var resolved = self
-        resolved.backendType = snapshot.backendType
-        resolved.openAI = snapshot.openAI
-        resolved.selectedModels[CPUArchitecture.current.rawValue] = snapshot.modelID
-        resolved.googleAIStudioModelID = snapshot.googleAIStudioModelID
-        resolved.vertexAIProjectID = snapshot.vertexAIProjectID
-        resolved.vertexAILocation = snapshot.vertexAILocation
-        resolved.vertexAIModelID = snapshot.vertexAIModelID
-        resolved.vertexAIGCSBucket = snapshot.vertexAIGCSBucket
-        resolved.vertexAIIncludeSummary = snapshot.vertexAIIncludeSummary
+        resolved.engine = snapshot.engine
         resolved.geminiThinkingLevel = snapshot.geminiThinkingLevel
-        resolved.cloudFallbackPolicy = snapshot.cloudFallbackPolicy
-        resolved.vertexFastRateLimitFailover = snapshot.vertexFastRateLimitFailover
-        resolved.silenceAwareCloudSegmentation =
-            snapshot.silenceAwareCloudSegmentation
-        resolved.localSilenceAwareSegmentation =
-            snapshot.localSilenceAwareSegmentation
         return resolved
     }
 }

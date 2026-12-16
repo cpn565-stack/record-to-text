@@ -6,9 +6,25 @@ import SwiftUI
 /// 進行中 (Active) -> 等待中 (Queued) -> 已結束 (Finished, with collapsible older history).
 struct JobListView: View {
     @ObservedObject var viewModel: AppViewModel
+    @ObservedObject private var scheduler: QueueSchedulerController
+    @ObservedObject private var recovery: RecoveryCleanupController
     @Binding var logExpansion: JobLogExpansionState
     @Binding var recentDiagnosticsExpansion: JobLogExpansionState
     var onAvailableCompletedOutputChanged: (UUID?) -> Void = { _ in }
+
+    init(
+        viewModel: AppViewModel,
+        logExpansion: Binding<JobLogExpansionState>,
+        recentDiagnosticsExpansion: Binding<JobLogExpansionState>,
+        onAvailableCompletedOutputChanged: @escaping (UUID?) -> Void = { _ in }
+    ) {
+        self.viewModel = viewModel
+        self.scheduler = viewModel.queueScheduler
+        self.recovery = viewModel.recoveryCleanup
+        self._logExpansion = logExpansion
+        self._recentDiagnosticsExpansion = recentDiagnosticsExpansion
+        self.onAvailableCompletedOutputChanged = onAvailableCompletedOutputChanged
+    }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var jobCardNamespace
@@ -108,7 +124,7 @@ struct JobListView: View {
         let structureSignature = Self.makeStructureSignature(
             active: active, queued: queued, finished: finished,
             primaryCompletedID: primaryCompletedID,
-            hasUnsuccessfulItemsToClean: viewModel.hasUnsuccessfulItemsToClean
+            hasUnsuccessfulItemsToClean: recovery.hasUnsuccessfulItemsToClean
         )
         let rowTransition = AppMotion.transition(.opacity, reduceMotion: reduceMotion)
 
@@ -146,7 +162,7 @@ struct JobListView: View {
                         .transition(rowTransition)
                     }
                 }
-                .onChange(of: viewModel.focusPausedRequest) { _, _ in attentionFocus = attention.first?.id }
+                .onChange(of: scheduler.focusPausedRequest) { _, _ in attentionFocus = attention.first?.id }
             }
 
             if !queued.isEmpty {
@@ -224,14 +240,14 @@ struct JobListView: View {
                         }
                     }
                 }
-            } else if viewModel.hasUnsuccessfulItemsToClean {
+            } else if recovery.hasUnsuccessfulItemsToClean {
                 HStack { Spacer(); organizeMenu }
             }
         }
         .animation(AppMotion.resolved(AppMotion.layout, reduceMotion: reduceMotion), value: structureSignature)
         .transcriptQuickLookPreview($previewURL)
         .onAppear {
-            previousActiveJobID = viewModel.activeJobID
+            previousActiveJobID = scheduler.activeJobID
             refreshPreferredOutput(outputCandidates)
         }
         .onChange(of: outputCandidates) { _, candidates in
@@ -240,7 +256,7 @@ struct JobListView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             refreshPreferredOutput(outputCandidates)
         }
-        .onChange(of: viewModel.activeJobID) { oldID, newID in
+        .onChange(of: scheduler.activeJobID) { oldID, newID in
             previousActiveJobID = newID
             handlePotentialCompletionTransition(from: oldID, to: newID)
         }
@@ -261,10 +277,10 @@ struct JobListView: View {
             isPresented: $isClearFinishedJobsPresented,
             titleVisibility: .visible
         ) {
-            Button("刪除全部已結束", role: .destructive) { viewModel.removeAllFinishedJobs() }
+            Button("刪除全部已結束", role: .destructive) { recovery.removeAllFinishedJobs() }
             Button("取消", role: .cancel) {}
         } message: {
-            Text(viewModel.finishedCleanupPreview.message)
+            Text(recovery.finishedCleanupPreview.message)
         }
     }
 
@@ -304,15 +320,15 @@ struct JobListView: View {
 
     private var organizeMenu: some View {
         Menu {
-            if viewModel.hasUnsuccessfulItemsToClean {
-                Button { viewModel.requestUnsuccessfulCleanup() } label: {
+            if recovery.hasUnsuccessfulItemsToClean {
+                Button { recovery.requestUnsuccessfulCleanup() } label: {
                     Label(unsuccessfulCleanupButtonTitle + "…", systemImage: "xmark.bin")
                 }
-                .disabled(viewModel.isUnsuccessfulCleanupRunning)
+                .disabled(recovery.isUnsuccessfulCleanupRunning)
             }
-            if viewModel.hasUnsuccessfulItemsToClean && viewModel.hasClearableFinishedJobs { Divider() }
-            if viewModel.hasClearableFinishedJobs {
-                Button(role: .destructive) { viewModel.freezeFinished(); isClearFinishedJobsPresented = true } label: {
+            if recovery.hasUnsuccessfulItemsToClean && recovery.hasClearableFinishedJobs { Divider() }
+            if recovery.hasClearableFinishedJobs {
+                Button(role: .destructive) { recovery.freezeFinished(); isClearFinishedJobsPresented = true } label: {
                     Label("刪除全部已結束…", systemImage: "trash")
                 }
             }
@@ -451,20 +467,15 @@ struct JobListView: View {
             missingOutputIDs: missingOutputIDs
         )
         return makeStructureSignature(
-            active: active,
-            queued: queued,
-            finished: finished,
+            active: active, queued: queued, finished: finished,
             primaryCompletedID: primaryCompletedID,
             hasUnsuccessfulItemsToClean: viewModel.hasUnsuccessfulItemsToClean
         )
     }
 
     private static func makeStructureSignature(
-        active: [TranscriptionJob],
-        queued: [TranscriptionJob],
-        finished: [FinishedJobItem],
-        primaryCompletedID: UUID?,
-        hasUnsuccessfulItemsToClean: Bool
+        active: [TranscriptionJob], queued: [TranscriptionJob], finished: [FinishedJobItem],
+        primaryCompletedID: UUID?, hasUnsuccessfulItemsToClean: Bool
     ) -> ListStructureSignature {
         ListStructureSignature(
             activeIDs: active.map(\.id),
@@ -548,10 +559,7 @@ struct JobListView: View {
         }
     }
 
-    private func expansionBinding(
-        in storage: Binding<JobLogExpansionState>,
-        for id: UUID
-    ) -> Binding<Bool> {
+    private func expansionBinding(in storage: Binding<JobLogExpansionState>, for id: UUID) -> Binding<Bool> {
         Binding(
             get: { storage.wrappedValue.isExpanded(id) },
             set: { storage.wrappedValue.setExpanded($0, for: id) }
@@ -559,32 +567,26 @@ struct JobListView: View {
     }
 
     static func organizeMenuTitle(finishedUnsuccessfulCount: Int, cleanableRecoveryItemCount: Int) -> String {
-        if finishedUnsuccessfulCount > 0 {
-            return "整理 · \(finishedUnsuccessfulCount) 筆未成功"
-        }
-        if cleanableRecoveryItemCount > 0 {
-            return "整理 · \(cleanableRecoveryItemCount) 項暫存"
-        }
+        if finishedUnsuccessfulCount > 0 { return "整理 · \(finishedUnsuccessfulCount) 筆未成功" }
+        if cleanableRecoveryItemCount > 0 { return "整理 · \(cleanableRecoveryItemCount) 項暫存" }
         return "整理"
     }
 
     private var organizeMenuTitle: String {
-        let finishedUnsuccessfulCount = max(0, viewModel.unsuccessfulJobCount - viewModel.pausedUnsuccessfulJobCount)
+        let finishedUnsuccessfulCount = max(0, recovery.unsuccessfulJobCount - recovery.pausedUnsuccessfulJobCount)
         return Self.organizeMenuTitle(
             finishedUnsuccessfulCount: finishedUnsuccessfulCount,
-            cleanableRecoveryItemCount: viewModel.cleanableRecoveryItemCount
+            cleanableRecoveryItemCount: recovery.cleanableRecoveryItemCount
         )
     }
 
     private var unsuccessfulCleanupButtonTitle: String {
-        let records = viewModel.unsuccessfulJobCount
+        let records = recovery.unsuccessfulJobCount
         if records > 0 {
-            let paused = viewModel.pausedUnsuccessfulJobCount
+            let paused = recovery.pausedUnsuccessfulJobCount
             let pausedSuffix = paused > 0 ? "（含 \(paused) 筆暫停中）" : ""
             return "清除未成功項目（\(records)）\(pausedSuffix)"
         }
-        return "清除殘留暫存（\(viewModel.cleanableRecoveryItemCount)）"
+        return "清除殘留暫存（\(recovery.cleanableRecoveryItemCount)）"
     }
-
-
 }

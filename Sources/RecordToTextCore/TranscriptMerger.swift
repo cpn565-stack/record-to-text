@@ -159,4 +159,65 @@ public enum TranscriptMerger {
         }
         return (index: index, count: count)
     }
+
+    static func mergeAndConvertCloudTranscript(
+        job: TranscriptionJob,
+        workingDirectory: URL,
+        mergeableSegments: [AudioSegmentRecord],
+        blockedSegments: [AudioSegmentRecord],
+        completedSegmentTexts: [String],
+        segmentMetadata: inout [CloudTranscriptionMetadata],
+        isAstraDeep: Bool,
+        validationPrompt: String,
+        validationTerms: [String],
+        validationContext: String,
+        openCCService: OpenCCService,
+        currentStage: PipelineStageTracker,
+        finalizeTranscript: (([String]) async -> (text: String, summaryMetadata: CloudTranscriptionMetadata?))?,
+        update: (PipelineUpdate) -> Void
+    ) async throws -> (text: String, turnIndex: AstraTurnIndex?) {
+        let astraTurnSegments = (isAstraDeep && finalizeTranscript == nil && blockedSegments.isEmpty)
+            ? try AstraTurns.loadAllSegmentTurns(segments: mergeableSegments, texts: completedSegmentTexts) : nil
+        let cloudRawURL = workingDirectory.appendingPathComponent("cloud-merged-raw.txt")
+        let cloudTraditionalURL = workingDirectory.appendingPathComponent("cloud-merged-taiwan.txt")
+        let postprocessingUnit = "postprocessing|\(mergeableSegments.count)|\(mergeableSegments.count)"
+        if let astraTurnSegments {
+            try Task.checkCancellation()
+            currentStage.set(.convertingTraditionalChinese)
+            update(.stage(.convertingTraditionalChinese))
+            update(.progress(current: 100, total: 100, unit: postprocessingUnit))
+            update(.log(level: "info", message: "正在以 OpenCC 校正台灣繁體字形（保護既有繁體選字並保留原始用詞）。"))
+            let assembled = try await AstraTurns.convertAndAssembleTurns(
+                job: job, segments: astraTurnSegments, cloudRawURL: cloudRawURL,
+                cloudTraditionalURL: cloudTraditionalURL, openCCService: openCCService,
+                validationPrompt: validationPrompt, validationTerms: validationTerms,
+                validationContext: validationContext
+            )
+            return (assembled.text, assembled.index)
+        }
+        let mergedText: String
+        if let finalizeTranscript {
+            let finalized = await finalizeTranscript(completedSegmentTexts)
+            mergedText = finalized.text
+            if let summaryMetadata = finalized.summaryMetadata { segmentMetadata.append(summaryMetadata) }
+        } else {
+            mergedText = completedSegmentTexts.joined(separator: "\n\n")
+        }
+        let validatedRaw = try OutputContractValidator.validate(
+            text: mergedText, path: cloudRawURL.path, canonicalPrompt: validationPrompt,
+            terms: validationTerms, recordingContextBlock: validationContext
+        )
+        try AtomicFileWriter.writeText(validatedRaw, to: cloudRawURL)
+        try Task.checkCancellation()
+        currentStage.set(.convertingTraditionalChinese)
+        update(.stage(.convertingTraditionalChinese))
+        update(.progress(current: 100, total: 100, unit: postprocessingUnit))
+        update(.log(level: "info", message: "正在以 OpenCC 校正台灣繁體字形（保護既有繁體選字並保留原始用詞）。"))
+        try await openCCService.convert(sourceURL: cloudRawURL, destinationURL: cloudTraditionalURL, mode: .traditionalAwareTaiwan)
+        let text = try OutputContractValidator.readTranscript(
+            at: cloudTraditionalURL, canonicalPrompt: validationPrompt,
+            terms: validationTerms, recordingContextBlock: validationContext
+        )
+        return (text, nil)
+    }
 }

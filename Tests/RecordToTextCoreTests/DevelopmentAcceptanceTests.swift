@@ -1,3 +1,4 @@
+import AVFoundation
 import Darwin
 import XCTest
 @testable import RecordToTextCore
@@ -240,6 +241,14 @@ final class DevelopmentAcceptanceTests: XCTestCase {
         }
         let model = AppViewModel(paths: f.paths, systemTempRoot: root.appendingPathComponent("Temp"), credentialStore: IsolatedKey())
         await model.waitForCredentialLoading()
+        do {
+            let warmupPlayer = try AVAudioPlayer(contentsOf: f.job.sourceURL)
+            warmupPlayer.volume = 0
+            if warmupPlayer.play() {
+                try? await TestSupport.eventually { warmupPlayer.currentTime > 0.01 }
+                warmupPlayer.stop()
+            }
+        }
         var durations = [Double](), errors = [Double]()
         for n in 0..<5 {
             let previous = model.reader

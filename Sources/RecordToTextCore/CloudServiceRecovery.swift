@@ -188,3 +188,49 @@ final class CloudServiceRecoveryContext: @unchecked Sendable {
         }
     }
 }
+
+extension CloudServiceRecoveryPolicy {
+    static func isVertexRateLimitFailoverTrigger(_ error: Error) -> Bool {
+        if let exhausted = error as? CloudServiceRecoveryExhausted {
+            return exhausted.recovery.stopReason == .attemptsExhausted
+                || exhausted.recovery.stopReason == .dailyQuota
+        }
+        if let vertexError = error as? VertexAIError {
+            switch vertexError {
+            case .rateLimited, .quotaExceeded: return true
+            default: return false
+            }
+        }
+        return false
+    }
+
+    static func shouldFailoverFromAIStudioToBackupVertex(_ error: Error) -> Bool {
+        if error is CancellationError || Task.isCancelled || error is CloudOutputTruncatedError { return false }
+        if error is CloudSegmentDeadlineExceeded || error is CloudRequestLimitExceeded { return false }
+        if let serviceExhausted = error as? CloudServiceRecoveryExhausted {
+            return serviceExhausted.recovery.stopReason != .rootDeadline
+        }
+        if error is CloudNetworkRecoveryExhausted || CloudFailureDiagnostic.isExplicitGoogleSafetyBlock(error) {
+            return false
+        }
+        if error is OutputContractValidationError || error is AudioSegmentationError || error is AudioServiceError {
+            return false
+        }
+        if let studioError = error as? GoogleAIStudioError {
+            switch studioError {
+            case .missingAPIKey, .invalidAPIKey, .permissionDenied, .modelNotFound,
+                 .quotaExceeded, .rateLimited, .emptyCompletedResponse,
+                 .fileUploadFailed, .fileProcessingTimedOut, .filesAPIUnsupported,
+                 .invalidJSONResponse, .emptyResponse, .transportMessageTooLarge,
+                 .audioPayloadTooLarge, .requestFailed:
+                return true
+            case .incompleteResponse:
+                return !studioError.isExplicitSafetyPolicyBlock
+            case .prohibitedContent, .promptBlocked, .invalidModelID, .tooManyVocabularyTerms,
+                 .invalidAudioReference, .cancelled:
+                return false
+            }
+        }
+        return error is CloudEmptyResponseExhausted || error is CloudHTTPFailure
+    }
+}

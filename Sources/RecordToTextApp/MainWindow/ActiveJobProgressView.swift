@@ -5,9 +5,16 @@ import SwiftUI
 /// Pipeline percentages are weighted estimates and deliberately are not shown as total completion.
 struct ActiveJobProgressView: View {
     let job: TranscriptionJob
-    @ObservedObject var viewModel: AppViewModel
+    let viewModel: AppViewModel
+    @ObservedObject private var scheduler: QueueSchedulerController
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    init(job: TranscriptionJob, viewModel: AppViewModel) {
+        self.job = job
+        self.viewModel = viewModel
+        self.scheduler = viewModel.queueScheduler
+    }
 
     private var progressDisplayMode: ActiveJobProgressMode {
         ActiveJobProgressMode.resolve(for: job)
@@ -124,13 +131,13 @@ struct ActiveJobProgressView: View {
 
                 Spacer(minLength: AppSpacing.sm)
 
-                if recovery.state == .waiting, job.id == viewModel.activeJobID {
+                if recovery.state == .waiting, job.id == scheduler.activeJobID {
                     Button("立刻重試") {
-                        viewModel.retryNetworkImmediately(job.id)
+                        scheduler.retryNetworkImmediately(job.id)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.regular)
-                    .disabled(!viewModel.canRetryNetworkImmediately(job.id))
+                    .disabled(!scheduler.canRetryNetworkImmediately(job.id))
                     .help("跳過目前的網路等待倒數，重新嘗試目前片段")
                 }
             }

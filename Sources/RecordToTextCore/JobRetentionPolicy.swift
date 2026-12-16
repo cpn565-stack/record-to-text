@@ -128,4 +128,194 @@ public enum JobRetentionPolicy {
     private static func summaryDate(_ summary: RecentJobSummary) -> Date {
         summary.completedAt ?? summary.startedAt ?? .distantPast
     }
+
+    public struct FileIntakePartition: Sendable {
+        public let accepted: [URL]
+        public let unsupported: [URL]
+        public let duplicates: [URL]
+    }
+
+    public static func partitionIncomingAudioURLs(
+        _ urls: [URL],
+        existingJobs: [TranscriptionJob],
+        allowingDuplicates: Bool
+    ) -> FileIntakePartition {
+        var accepted: [URL] = []
+        var unsupported: [URL] = []
+        var duplicates: [URL] = []
+        var seenIncoming = Set<String>()
+        let queuedPaths = Set(
+            existingJobs
+                .filter { !$0.stage.isTerminal }
+                .map { $0.sourceURL.standardizedFileURL.resolvingSymlinksInPath().path }
+        )
+        for url in urls {
+            let normalizedURL = url.standardizedFileURL
+            let key = normalizedURL.resolvingSymlinksInPath().path
+            let supported = normalizedURL.isFileURL
+                && AudioProbeService.supportedExtensions.contains(normalizedURL.pathExtension.lowercased())
+            guard supported else {
+                unsupported.append(normalizedURL)
+                continue
+            }
+            if !allowingDuplicates, queuedPaths.contains(key) || !seenIncoming.insert(key).inserted {
+                duplicates.append(normalizedURL)
+            } else {
+                seenIncoming.insert(key)
+                accepted.append(normalizedURL)
+            }
+        }
+        return FileIntakePartition(accepted: accepted, unsupported: unsupported, duplicates: duplicates)
+    }
+
+    public static func buildQueuedJobs(
+        entries: [(url: URL, sourceSlice: TranscriptionSourceSlice?)],
+        batchSettings: AppSettings,
+        currentSettings: AppSettings,
+        prompt: PromptBuildResult,
+        glossaryID: String?,
+        glossaryName: String?,
+        recordingContext: String,
+        outputDirectory: String
+    ) -> [TranscriptionJob] {
+        entries.map { entry in
+            let snapshot = JobSnapshot(
+                engine: batchSettings.snapshotEngineConfiguration,
+                glossaryID: glossaryID,
+                glossaryName: glossaryName,
+                terms: prompt.terms,
+                prompt: prompt.prompt,
+                termSources: prompt.sources,
+                cloudRecordingContext: recordingContext,
+                outputLocationMode: batchSettings.outputLocationMode,
+                outputDirectory: outputDirectory,
+                keepRawTranscript: batchSettings.keepRawTranscript,
+                outputFilenameSuffix: batchSettings.resolvedOutputFilenameSuffix,
+                rawFilenameSuffix: batchSettings.resolvedRawFilenameSuffix
+            )
+            var job = TranscriptionJob(
+                sourcePath: entry.url.standardizedFileURL.path,
+                snapshot: snapshot,
+                sourceSlice: entry.sourceSlice
+            )
+            if let slice = entry.sourceSlice {
+                job.logLines.append("來源切片：\(slice.displayName)，將依佇列順序逐段處理。")
+            }
+            if snapshot.backendType.recipient != currentSettings.backendType.recipient
+                || snapshot.outputContract != snapshot.withEngineSettings(currentSettings).outputContract
+            {
+                job.keepQueuedEngine = true
+            }
+            return job
+        }
+    }
+
+    public static func synchronizeQueuedEngineSettings(
+        in jobs: inout [TranscriptionJob],
+        settings: AppSettings,
+        activeJobID: UUID?,
+        approvedRoutes: Set<UUID>
+    ) -> [UUID] {
+        var changedIDs: [UUID] = []
+        for index in jobs.indices where jobs[index].keepQueuedEngine != true
+            && jobs[index].canUpdateQueuedEngine(activeJobID: activeJobID)
+        {
+            let previous = jobs[index].snapshot
+            var next = previous.withEngineSettings(settings)
+            if previous.backendType == .openAI, previous.openAI.mode == .deep,
+               next.backendType == .openAI, next.openAI.mode == .deep
+            {
+                next.openAI.preserveAstraSettings(from: previous.openAI)
+            }
+            if previous.backendType.recipient != next.backendType.recipient
+                || previous.outputContract != next.outputContract
+            {
+                guard approvedRoutes.contains(jobs[index].id) else { continue }
+            }
+            if previous != next {
+                jobs[index].snapshot = next
+                changedIDs.append(jobs[index].id)
+            }
+        }
+        return changedIDs
+    }
+
+    public static func readableCompletedSummaries(
+        jobs: [TranscriptionJob],
+        recentJobs: [RecentJobSummary]
+    ) -> [RecentJobSummary] {
+        var seen = Set<UUID>()
+        return (jobs.map(RecentJobSummary.init(job:)) + recentJobs)
+            .filter { $0.stage == .completed && $0.outputPath != nil && seen.insert($0.id).inserted }
+            .sorted { ($0.completedAt ?? .distantPast) > ($1.completedAt ?? .distantPast) }
+    }
+
+    public static func syncedRecentSummaries(
+        jobs: [TranscriptionJob],
+        recentJobs: [RecentJobSummary]
+    ) -> [RecentJobSummary] {
+        var terminal: [RecentJobSummary] = []
+        terminal.reserveCapacity(jobs.count)
+        var terminalIDs = Set<UUID>(minimumCapacity: jobs.count)
+        for job in jobs where job.stage.isTerminal {
+            terminal.append(RecentJobSummary(job: job))
+            terminalIDs.insert(job.id)
+        }
+        return recentJobs.filter { !terminalIDs.contains($0.id) } + terminal
+    }
+
+    public struct IntakeContext {
+        public var settings: AppSettings
+        public let prompt: PromptBuildResult
+        public let glossaryID: String?
+        public let glossaryName: String?
+        public let recordingContext: String
+
+        public init(
+            settings: AppSettings,
+            prompt: PromptBuildResult,
+            glossaryID: String?,
+            glossaryName: String?,
+            recordingContext: String
+        ) {
+            self.settings = settings
+            self.prompt = prompt
+            self.glossaryID = glossaryID
+            self.glossaryName = glossaryName
+            self.recordingContext = recordingContext
+        }
+
+        public mutating func synchronizeEngineSettings(from current: AppSettings) {
+            settings.selectedModels = current.selectedModels
+            settings.engine = current.engine
+        }
+    }
+
+    public static func isCloudRouteSetting(_ keyPath: AnyKeyPath) -> Bool {
+        let cloudRouteKeys: [AnyKeyPath] = [
+            \AppSettings.backendType,
+            \AppSettings.googleAIStudioModelID,
+            \AppSettings.vertexAIModelID,
+            \AppSettings.vertexAIProjectID,
+            \AppSettings.vertexAILocation,
+            \AppSettings.geminiThinkingLevel,
+            \AppSettings.geminiThinkingLevelsByModel
+        ]
+        return cloudRouteKeys.contains(keyPath)
+    }
+
+    public static func jobsAffectedByRouteSwitch(
+        jobs: [TranscriptionJob],
+        activeJobID: UUID?,
+        nextSettings: AppSettings
+    ) -> [TranscriptionJob] {
+        jobs.filter {
+            $0.keepQueuedEngine != true
+                && $0.canUpdateQueuedEngine(activeJobID: activeJobID)
+                && (
+                    $0.snapshot.backendType.recipient != nextSettings.backendType.recipient
+                        || ($0.snapshot.backendType == .openAI && $0.snapshot.openAI.mode != nextSettings.openAI.mode)
+                )
+        }
+    }
 }

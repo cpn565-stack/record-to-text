@@ -155,3 +155,155 @@ extension OutputContractValidator {
         }
     }
 }
+
+/// One whole-work-range silence scan (§3.2) and everything the freeze needs to
+/// turn it into a persisted plan.
+struct LocalSilenceScan {
+    let outerPlan: AudioSegmentationPlan
+    let candidates: LocalSilenceCandidateIndex
+    let intervals: [LocalSilenceInterval]
+    let truncated: Bool
+    let thresholds: LocalSilenceThresholds
+    let metrics: SilenceAnalysisMetrics
+    let scanPCMSHA256: String
+    let normalizationDigest: String
+    let sourceSHA256: String
+    let coveredStartSample: Int64
+    let coveredEndSample: Int64
+    let outerSilenceCuts: Int
+    let outerFallbacks: Int
+
+    func silencePlan(inner: LocalPlannerCutTally) -> LocalSilencePlan {
+        LocalSilencePlan(
+            thresholds: thresholds,
+            coveredStartSample: coveredStartSample,
+            coveredEndSample: coveredEndSample,
+            scanPCMSHA256: scanPCMSHA256,
+            normalizationDigest: normalizationDigest,
+            sourceSHA256: sourceSHA256,
+            truncated: truncated,
+            // §3.7: past the cap the cut plan survives but the list does not.
+            intervals: truncated ? [] : intervals,
+            scanCount: metrics.scanCount,
+            scannedAudioSeconds: metrics.scannedAudioSeconds,
+            scanElapsedMilliseconds: metrics.scanElapsedMilliseconds,
+            cacheHitCount: metrics.cacheHitCount,
+            outerSilenceCuts: outerSilenceCuts,
+            outerFallbacks: outerFallbacks,
+            innerSilenceCuts: inner.innerSilenceCuts,
+            innerFallbacks: inner.innerFallbacks
+        )
+    }
+}
+
+extension LocalSilenceValidation {
+    static func thresholds(
+        maximumRootSeconds: TimeInterval,
+        silenceDetectionService: any SilenceDetectionServicing
+    ) -> LocalSilenceThresholds {
+        LocalSilenceThresholds.current.resolving(
+            maximumRootSeconds: maximumRootSeconds,
+            noiseProfile: silenceDetectionService.noiseProfile,
+            minimumSilenceDurationSeconds: silenceDetectionService.minimumSilenceDuration
+        )
+    }
+
+    /// §3.1–§3.7: scan the whole work range once over normalized PCM.
+    static func planLocalSilenceBoundaries(
+        job: TranscriptionJob,
+        preparation: LocalV2Preparation,
+        measurement: LocalRootMeasurement,
+        normalizedAudioURL: URL,
+        maximumSegmentDuration: TimeInterval,
+        silenceDetectionService: any SilenceDetectionServicing,
+        update: (PipelineUpdate) -> Void
+    ) async throws -> LocalSilenceScan? {
+        guard job.snapshot.localSilenceAwareSegmentation else {
+            update(.log(level: "info", message: "本機靜音切點已於進階設定關閉，使用固定切點。"))
+            return nil
+        }
+        let thresholds = thresholds(
+            maximumRootSeconds: maximumSegmentDuration,
+            silenceDetectionService: silenceDetectionService
+        )
+        let workStartSample = try LocalAudioCoordinates.quantize(seconds: job.sourceSlice?.startSeconds ?? 0)
+        let workEndSample = workStartSample + measurement.sampleCount
+        let measuredSeconds = measurement.seconds
+        let cache = JobSilenceAnalysisCache(
+            sourceURL: normalizedAudioURL,
+            noiseProfile: thresholds.noiseProfile,
+            minimumSilenceDuration: thresholds.minimumSilenceDurationSeconds,
+            maximumIntervalCount: thresholds.maximumIntervalCount,
+            contentIdentity: SilenceAnalysisContentIdentity(
+                sourceSHA256: preparation.sourceFacts.sha256,
+                pcmSHA256: measurement.pcmSHA256,
+                normalizationProfile: LocalNormalizationProfile.current.version
+            )
+        )
+        let detected: [DetectedSilence]
+        do {
+            detected = try await cache.cachedOrDetect(
+                startSeconds: 0,
+                durationSeconds: measuredSeconds,
+                detector: silenceDetectionService
+            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as LocalSourceIdentityError {
+            throw error
+        } catch let error as LocalCheckpointError {
+            throw error
+        } catch let error as LocalPlannerError {
+            throw error
+        } catch {
+            cache.recordFallback()
+            update(.log(level: "info", message: "本次靜音掃描失敗：\(cache.metricsSummary)；fallback_reason=detector_error"))
+            update(.warning(code: "local_silence_scan_failed", message: "靜音分析失敗，本次改用固定切點：\(error.localizedDescription)"))
+            return nil
+        }
+        let intervals = LocalSilenceScanner.absoluteIntervals(
+            detected: detected,
+            scanStartSample: workStartSample,
+            scanEndSample: workEndSample
+        )
+        let candidates = LocalSilenceCandidateIndex(intervals: intervals)
+        let truncated = intervals.count > thresholds.maximumIntervalCount
+        let outerPlan = try LocalSilenceScanner.makeOuterPlan(
+            workStartSample: workStartSample,
+            sampleCount: measurement.sampleCount,
+            candidates: candidates,
+            thresholds: thresholds
+        )
+        let outer = LocalSilenceScanner.countOuterCuts(plan: outerPlan, maximumSegmentDuration: maximumSegmentDuration)
+        update(
+            .log(
+                level: "info",
+                message: String(
+                    format: "靜音切點：以實際解碼 %.3f 秒掃描完整工作範圍，%d 段靜音、%d 個候選切點；外層 %d 段，其中 %d 個切點移到停頓、%d 個維持上限。%@",
+                    measuredSeconds,
+                    detected.count,
+                    candidates.candidates.count,
+                    outerPlan.expectedSegmentCount,
+                    outer.silenceCuts,
+                    outer.fallbacks,
+                    truncated ? "（靜音區間超過保存上限，僅保留切點方案）" : ""
+                )
+            )
+        )
+        return LocalSilenceScan(
+            outerPlan: outerPlan,
+            candidates: candidates,
+            intervals: intervals,
+            truncated: truncated,
+            thresholds: thresholds,
+            metrics: cache.metrics,
+            scanPCMSHA256: measurement.pcmSHA256,
+            normalizationDigest: LocalDigest.sha256(LocalNormalizationProfile.current),
+            sourceSHA256: preparation.sourceFacts.sha256,
+            coveredStartSample: workStartSample,
+            coveredEndSample: workEndSample,
+            outerSilenceCuts: outer.silenceCuts,
+            outerFallbacks: outer.fallbacks
+        )
+    }
+}

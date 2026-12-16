@@ -3,6 +3,7 @@ import SwiftUI
 
 struct OpenAISettings: View {
     @ObservedObject var viewModel: AppViewModel
+    @ObservedObject private var credentials: CredentialProbeController
     @State private var draft = ""
     @State private var status = ""
     @State private var probe: Task<Void, Never>?
@@ -10,25 +11,30 @@ struct OpenAISettings: View {
     @State private var checking = OpenAIMode.deep
     @State private var budget = ""
 
+    init(viewModel: AppViewModel) {
+        self.viewModel = viewModel
+        self.credentials = viewModel.credentialProbe
+    }
+
     private var options: OpenAIOptions { viewModel.settings.openAI }
     private var empty: Bool { draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
     var body: some View {
         Section("OpenAI · 自備 API 金鑰") {
             SecureField("新金鑰（僅明確儲存才會寫入）", text: $draft)
-            Text(viewModel.openAIKeyStatus).font(.callout)
+            Text(credentials.openAIKeyStatus).font(.callout)
             HStack {
                 Button("儲存到 Keychain") { save(.save) }.disabled(empty)
                 Button("僅本次使用") { save(.session) }.disabled(empty)
                 Button("清除 OpenAI 金鑰", role: .destructive) { save(.clear) }
             }
-            .disabled(viewModel.keyBusy)
+            .disabled(credentials.keyBusy)
             HStack {
                 Picker("檢查模型", selection: $checking) {
                     ForEach(OpenAIMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                 }
                 Button("檢查模型存取") { check() }
-                    .disabled(viewModel.keyBusy || (empty && viewModel.openAIKey == nil))
+                    .disabled(credentials.keyBusy || (empty && credentials.openAIKey == nil))
             }
             if !status.isEmpty {
                 Text(status).font(.caption)
@@ -104,8 +110,8 @@ struct OpenAISettings: View {
         invalidate()
         let value = draft
         Task {
-            await viewModel.updateOpenAIKey(value, action: action)
-            if value == draft && !viewModel.openAIKeyStatus.contains("失敗") {
+            await credentials.updateOpenAIKey(value, action: action)
+            if value == draft && !credentials.openAIKeyStatus.contains("失敗") {
                 draft = ""
             }
         }
@@ -116,7 +122,7 @@ struct OpenAISettings: View {
         let token = generation
         let model = checking
         let client = OpenAIClient(
-            key: empty ? viewModel.openAIKey ?? "" : draft,
+            key: empty ? credentials.openAIKey ?? "" : draft,
             transport: viewModel.openAITransport
         )
         status = "正在檢查模型資訊…"

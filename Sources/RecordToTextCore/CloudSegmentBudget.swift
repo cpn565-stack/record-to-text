@@ -202,4 +202,47 @@ public enum CloudBudgetContext {
             throw error
         }
     }
+
+    /// Reports elapsed time while waiting on cloud responses without fabricating percentages.
+    static func makeStatusTask(
+        modelDisplay: String,
+        update: @escaping (PipelineUpdate) -> Void
+    ) -> Task<Void, Never> {
+        Task {
+            let statusStart = ContinuousClock.now
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 30_000_000_000) }
+                catch { return }
+                guard !Task.isCancelled else { return }
+                let elapsedSeconds = Int(statusStart.duration(to: .now).secondsValue)
+                let network = CloudNetworkContext.current?.snapshot()
+                let service = CloudNetworkContext.current?.service.snapshot
+                let activity: String
+                if network?.state == .waiting {
+                    if let retryAt = network?.nextRetryAt {
+                        activity = "等待網路重試，約 \(max(0, Int(ceil(retryAt.timeIntervalSinceNow)))) 秒後再嘗試"
+                    } else {
+                        activity = "等待網路連線恢復"
+                    }
+                } else if service?.state == .coolingDown {
+                    activity = "等待 Google 服務重試"
+                } else if CloudNetworkContext.current?.isReceivingResponse == true {
+                    activity = "正在接收 Google 回應"
+                } else if network?.state == .retrying {
+                    activity = "正在重新嘗試，等待 Google 回應"
+                } else {
+                    activity = CloudBudgetContext.current?.stage == "backoff" ? "等待重試" : "等待 Google 回應"
+                }
+                update(.log(level: "info", message: "\(modelDisplay) \(activity)（已耗時 \(elapsedSeconds) 秒）。"))
+            }
+        }
+    }
+
+    static func encodedPendingDiscarded(
+        _ map: [UUID: [CloudDiscardedModelUsage]]
+    ) -> [String: [CloudDiscardedModelUsage]]? {
+        let nonEmpty = map.filter { !$0.value.isEmpty }
+        guard !nonEmpty.isEmpty else { return nil }
+        return Dictionary(uniqueKeysWithValues: nonEmpty.map { ($0.key.uuidString, $0.value) })
+    }
 }

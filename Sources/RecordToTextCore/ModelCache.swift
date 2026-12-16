@@ -146,4 +146,92 @@ public enum ModelCache {
             )
         }
     }
+
+    public static func copyModelFromDefaultHFCache(
+        modelID: String,
+        revision: String? = nil,
+        defaultHubRoot: URL? = nil,
+        modelsDirectory: URL,
+        fileManager: FileManager
+    ) throws {
+        let hubSourceRoot = defaultHubRoot ?? defaultHuggingFaceHub(fileManager: fileManager)
+        let source = repositoryDirectory(modelID: modelID, hubRoot: hubSourceRoot)
+        let destinationRoot = hubRoot(modelsDirectory: modelsDirectory)
+        let destination = repositoryDirectory(modelID: modelID, hubRoot: destinationRoot)
+
+        guard fileManager.fileExists(atPath: source.path) else {
+            throw CocoaError(.fileNoSuchFile)
+        }
+
+        try fileManager.createDirectory(at: destinationRoot, withIntermediateDirectories: true)
+        let stagingModelsDirectory = modelsDirectory.appendingPathComponent(
+            ".import-\(UUID().uuidString)",
+            isDirectory: true
+        )
+        defer {
+            try? fileManager.removeItem(at: stagingModelsDirectory)
+        }
+        let stagingHubRoot = hubRoot(modelsDirectory: stagingModelsDirectory)
+        try fileManager.createDirectory(at: stagingHubRoot, withIntermediateDirectories: true)
+        let stagedRepository = repositoryDirectory(modelID: modelID, hubRoot: stagingHubRoot)
+        try fileManager.copyItem(at: source, to: stagedRepository)
+
+        guard isDownloaded(
+            modelID: modelID,
+            revision: revision,
+            modelsDirectory: stagingModelsDirectory,
+            fileManager: fileManager
+        ) else {
+            return
+        }
+
+        if fileManager.fileExists(atPath: destination.path) {
+            _ = try fileManager.replaceItemAt(destination, withItemAt: stagedRepository)
+        } else {
+            try fileManager.moveItem(at: stagedRepository, to: destination)
+        }
+    }
+
+    public static func modelDownloadEnvironment(
+        modelsDirectory: URL,
+        pythonURL: URL,
+        inheritedEnvironment: [String: String] = ProcessInfo.processInfo.environment,
+        fileManager: FileManager = .default
+    ) -> [String: String] {
+        var environment: [String: String] = [:]
+        for key in [
+            "HOME",
+            "TMPDIR",
+            "LANG",
+            "LC_ALL",
+            "TZ",
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR"
+        ] {
+            if let value = inheritedEnvironment[key], !value.isEmpty {
+                environment[key] = value
+            }
+        }
+        applyHuggingFaceTokenEnvironment(
+            &environment,
+            inherited: inheritedEnvironment,
+            fileManager: fileManager
+        )
+        let pathParts = [
+            pythonURL.deletingLastPathComponent().path,
+            "/usr/bin",
+            "/bin",
+            "/usr/sbin",
+            "/sbin"
+        ]
+        environment["PATH"] = pathParts.joined(separator: ":")
+        environment["HF_HOME"] = modelsDirectory.path
+        environment["HF_HUB_CACHE"] = hubRoot(modelsDirectory: modelsDirectory).path
+        environment["PYTHONUNBUFFERED"] = "1"
+        environment["PYTHONNOUSERSITE"] = "1"
+        environment["PYTHONUTF8"] = "1"
+        environment["HF_HUB_DISABLE_TELEMETRY"] = "1"
+        environment["HF_HUB_DISABLE_PROGRESS_BARS"] = "0"
+        return environment
+    }
 }

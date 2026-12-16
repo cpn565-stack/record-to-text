@@ -4,10 +4,19 @@ import SwiftUI
 
 struct EnvironmentCheckView: View {
     @ObservedObject var viewModel: AppViewModel
+    @ObservedObject private var localModel: LocalModelController
+    @ObservedObject private var credentials: CredentialProbeController
     var showsOpenSettingsButton = true
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openSettings) private var openSettings
     @Environment(\.colorSchemeContrast) private var contrast
+
+    init(viewModel: AppViewModel, showsOpenSettingsButton: Bool = true) {
+        self.viewModel = viewModel
+        self.localModel = viewModel.localModel
+        self.credentials = viewModel.credentialProbe
+        self.showsOpenSettingsButton = showsOpenSettingsButton
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -17,9 +26,9 @@ struct EnvironmentCheckView: View {
             ) {
                 HStack(spacing: AppSpacing.sm) {
                     Button {
-                        viewModel.refreshEnvironment()
+                        localModel.refreshEnvironment()
                         if viewModel.settings.backendType == .localQwen {
-                            viewModel.refreshSelectedModelCacheStatus()
+                            localModel.refreshSelectedModelCacheStatus()
                         }
                     } label: {
                         Label("重新檢查", systemImage: "arrow.clockwise")
@@ -75,7 +84,7 @@ struct EnvironmentCheckView: View {
             HStack {
                 Text(
                     viewModel.settings.backendType == .localQwen
-                        ? "目前後端：\(viewModel.settings.backendType.displayName) · \(viewModel.runtimeModeDescription)"
+                        ? "目前後端：\(viewModel.settings.backendType.displayName) · \(viewModel.settings.developerMode ? "Developer Mode" : "App 管理的 Runtime")"
                         : "目前後端：\(viewModel.settings.backendType.displayName)"
                 )
                 .font(.caption)
@@ -97,15 +106,15 @@ struct EnvironmentCheckView: View {
         }
         .frame(width: 680, height: 520)
         .onAppear {
-            viewModel.refreshEnvironment()
+            localModel.refreshEnvironment()
             if viewModel.settings.backendType == .localQwen {
-                viewModel.refreshSelectedModelCacheStatus()
+                localModel.refreshSelectedModelCacheStatus()
             }
         }
     }
 
     private var isFullyReadyForSelectedBackend: Bool {
-        guard let report = viewModel.environmentReport, report.isReady else {
+        guard let report = localModel.environmentReport, report.isReady else {
             return false
         }
         switch viewModel.settings.backendType {
@@ -115,15 +124,15 @@ struct EnvironmentCheckView: View {
             return hasKey
         case .vertexAI:
             return true
-        case .openAI: return viewModel.openAIKey != nil
+        case .openAI: return credentials.openAIKey != nil
         case .localQwen:
-            return viewModel.isSelectedModelCached
+            return localModel.isSelectedModelCached
         }
     }
 
     @ViewBuilder
     private var statusSummary: some View {
-        if let report = viewModel.environmentReport {
+        if let report = localModel.environmentReport {
             let allReady = isFullyReadyForSelectedBackend
             InlineCallout(color: allReady ? AppColors.success : AppColors.warning) {
                 HStack(spacing: AppSpacing.md) {
@@ -170,7 +179,7 @@ struct EnvironmentCheckView: View {
 
     private var componentListCard: some View {
         VStack(spacing: 0) {
-            if let report = viewModel.environmentReport {
+            if let report = localModel.environmentReport {
                 ForEach(Array(report.components.enumerated()), id: \.element.id) { index, component in
                     EnvironmentComponentRow(
                         component: component,
@@ -211,7 +220,7 @@ struct EnvironmentCheckView: View {
                 .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
             supplementaryRow(
                 title: "Google AI Studio API Key",
-                detail: viewModel.googleAIStudioCredentialStorageDescription,
+                detail: credentials.googleAIStudioCredentialStorageDescription,
                 badgeText: hasKey ? "已提供 · 連線另行驗證" : "未設定",
                 badgeColor: hasKey ? AppColors.success : AppColors.warning,
                 actionTitle: (hasKey || !showsOpenSettingsButton) ? nil : "前往設定…"
@@ -220,14 +229,14 @@ struct EnvironmentCheckView: View {
                 openSettings()
             }
 
-        case .openAI: Text("OpenAI · " + viewModel.openAIKeyStatus)
+        case .openAI: Text("OpenAI · " + credentials.openAIKeyStatus)
         case .localQwen:
-            let ready = viewModel.isSelectedModelCached
+            let ready = localModel.isSelectedModelCached
             supplementaryRow(
                 title: "Qwen 模型快取（\(viewModel.settings.selectedModelID)）",
                 detail: ready
                     ? "App 模型目錄已包含可用 snapshot。"
-                    : (viewModel.isSelectedModelInDefaultHFCache
+                    : (localModel.isSelectedModelInDefaultHFCache
                         ? "偵測到 ~/.cache/huggingface 有同模型，可於設定一鍵匯入。"
                         : "尚未下載模型；請至「設定 → 轉錄服務」下載。"),
                 badgeText: ready ? "就緒" : "需準備",
@@ -287,7 +296,7 @@ struct EnvironmentCheckView: View {
         viewModel.setSetting(\.customPythonPath, to: nil)
         viewModel.setSetting(\.customHelperPath, to: nil)
         viewModel.setSetting(\.developerMode, to: true)
-        viewModel.refreshEnvironment()
+        localModel.refreshEnvironment()
     }
 }
 

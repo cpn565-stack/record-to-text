@@ -52,7 +52,7 @@ struct ToolbarModelMenu: View {
             }
 
             Section("本機 Qwen（不上雲）") {
-                ForEach(viewModel.availableModels) { model in
+                ForEach(ASRModelDescriptor.currentAvailable) { model in
                     Button {
                         selectLocalModel(model.id)
                     } label: {
@@ -114,7 +114,7 @@ struct ToolbarModelMenu: View {
             return false
         }
         if viewModel.settings.backendType == .localQwen,
-           viewModel.availableModels.contains(where: { $0.id == viewModel.settings.selectedModelID })
+           ASRModelDescriptor.currentAvailable.contains(where: { $0.id == viewModel.settings.selectedModelID })
         {
             return false
         }
@@ -216,6 +216,12 @@ struct ToolbarThinkingMenu: View {
 /// Toolbar overflow menu grouping lower-frequency utility actions.
 struct ToolbarToolsMenu: View {
     @ObservedObject var viewModel: AppViewModel
+    @ObservedObject private var recovery: RecoveryCleanupController
+
+    init(viewModel: AppViewModel) {
+        self.viewModel = viewModel
+        self.recovery = viewModel.recoveryCleanup
+    }
 
     var body: some View {
         Menu {
@@ -235,7 +241,7 @@ struct ToolbarToolsMenu: View {
             }
 
             Button {
-                viewModel.refreshRecoveryScan()
+                recovery.refreshRecoveryScan()
             } label: {
                 Label("復原掃描…", systemImage: "tray.and.arrow.down")
             }
@@ -243,11 +249,11 @@ struct ToolbarToolsMenu: View {
             Divider()
 
             Button(role: .destructive) {
-                viewModel.requestUnsuccessfulCleanup()
+                recovery.requestUnsuccessfulCleanup()
             } label: {
                 Label("清除未成功項目與殘留檔…", systemImage: "xmark.bin")
             }
-            .disabled(!viewModel.hasUnsuccessfulItemsToClean || viewModel.isUnsuccessfulCleanupRunning)
+            .disabled(!recovery.hasUnsuccessfulItemsToClean || recovery.isUnsuccessfulCleanupRunning)
         } label: {
             Label("工具", systemImage: "wrench.and.screwdriver")
         }
