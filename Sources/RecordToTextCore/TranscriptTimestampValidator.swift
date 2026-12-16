@@ -31,10 +31,12 @@ public struct TranscriptTimestampResult: Equatable, Sendable {
 /// Only audio boundaries are authoritative; missing internal alignment is never invented.
 public enum TranscriptTimestampValidator {
     public static let reviewNotice = "[時間標記提示：本段時間標記不完整或不可靠，以下僅標示實際音訊範圍；段內時間待核對。]"
-    private static let marker = try! NSRegularExpression(
+    private static let marker = try? NSRegularExpression(
         pattern: #"^\s*\[(\d{1,6}:\d{2}(?::\d{2})?)\s*[-–—－]\s*(\d{1,6}:\d{2}(?::\d{2})?)\]\s*$"#
     )
-    private static let markerLike = try! NSRegularExpression(pattern: #"^\s*\[\d[^\]]*[:：][^\]]*[-–—－][^\]]*\]\s*$"#)
+    private static let markerLike = try? NSRegularExpression(
+        pattern: #"^\s*\[\d[^\]]*[:：][^\]]*[-–—－][^\]]*\]\s*$"#
+    )
 
     public static func timestamp(_ seconds: Double) -> String {
         let value = Int(max(0, seconds).rounded(.down))
@@ -65,7 +67,7 @@ public enum TranscriptTimestampValidator {
             if line.trimmingCharacters(in: .whitespacesAndNewlines) == reviewNotice {
                 headingLines.insert(index)
                 flag(.missingIntervals)
-            } else if let match = marker.firstMatch(in: line, range: nsRange) {
+            } else if let match = marker?.firstMatch(in: line, range: nsRange) {
                 headingLines.insert(index)
                 guard let a = Range(match.range(at: 1), in: line),
                       let b = Range(match.range(at: 2), in: line),
@@ -74,7 +76,7 @@ public enum TranscriptTimestampValidator {
                     continue
                 }
                 headings.append((index, from, to))
-            } else if markerLike.firstMatch(in: line, range: nsRange) != nil {
+            } else if markerLike?.firstMatch(in: line, range: nsRange) != nil {
                 headingLines.insert(index)
                 flag(.malformedMarker)
             }

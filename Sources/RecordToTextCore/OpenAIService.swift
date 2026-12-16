@@ -3,13 +3,26 @@ import Foundation
 public enum OpenAIMode: String, Codable, CaseIterable, Sendable {
     case standard = "gpt-transcribe"
     case deep = "gpt-6.3-astra"
-    public var label: String { self == .standard ? "GPT-Transcribe 一般文字稿" : "Astra 深度轉錄（實驗）" }
-    public var note: String { self == .standard ? "提供分段時間，無自動講者標記" : "講者與時間為估計，建議核對" }
+
+    public var label: String {
+        self == .standard ? "GPT-Transcribe 一般文字稿" : "Astra 深度轉錄（實驗）"
+    }
+
+    public var note: String {
+        self == .standard ? "提供分段時間，無自動講者標記" : "講者與時間為估計，建議核對"
+    }
+
     /// New full-recording requests. Review clips have a separate, explicit scope.
-    public var limit: Double { self == .standard ? 1200 : 300 }
+    public var limit: Double {
+        self == .standard ? 1200 : 300
+    }
+
     static let legacyDeepSegmentSeconds: Double = 900
     public static let reviewLimitMS = 900_000
-    public var contract: String { self == .standard ? "segment-text-v1" : "transcript_turns_v1" }
+
+    public var contract: String {
+        self == .standard ? "segment-text-v1" : "transcript_turns_v1"
+    }
 }
 
 public struct OpenAIOptions: Codable, Equatable, Sendable {
@@ -19,17 +32,21 @@ public struct OpenAIOptions: Codable, Equatable, Sendable {
     public var budgetUSD: Decimal?
     private var astraProfile: AstraProfile?
     public internal(set) var references: AstraReferences?
+
     public mutating func preserveAstraSettings(from previous: OpenAIOptions) {
         profile = previous.profile
         references = previous.references
     }
+
     public var profile: AstraProfile {
         get { astraProfile ?? .init() }
         set { astraProfile = newValue == .init() ? nil : newValue }
     }
+
     public var segmentLimit: Double {
         mode == .deep && profile.supported ? Double(profile.segmentSeconds) : mode.limit
     }
+
     public init() {}
 }
 
@@ -39,7 +56,9 @@ public extension ASRBackendType {
 }
 
 public enum OpenAIError: Error, LocalizedError, Equatable {
-    case key, access, missing, parameters, rate, quota, unknown, refusal, incomplete, invalid, size, budget, authorization, keywords, empty
+    case key, access, missing, parameters, rate, quota, unknown
+    case refusal, incomplete, invalid, size, budget, authorization, keywords, empty
+
     public var errorDescription: String? {
         switch self {
         case .key: return "請檢查 OpenAI 金鑰。"
@@ -64,16 +83,23 @@ public enum OpenAIError: Error, LocalizedError, Equatable {
 /// USD, short context, standard tier. No rounding until display.
 public enum OpenAIPricing {
     public static let date = "2026-12-12"
+
     public static func usd(_ mode: OpenAIMode, ms: Int, input: Int = 0, output: Int = 0) -> Decimal {
-        if mode == .standard { return Decimal(ms) * 45 / 600_000_000 }
+        if mode == .standard {
+            return Decimal(ms) * 45 / 600_000_000
+        }
         return Decimal(ms) * 160 / 1_000_000_000 + (Decimal(input) * 8 + Decimal(output) * 40) / 1_000_000
     }
+
     public static func display(_ amount: Decimal) -> String {
         String(format: "US$%.4f", NSDecimalNumber(decimal: amount).doubleValue)
     }
+
     public static func estimate(_ mode: OpenAIMode, ms: Int, count: Int, review: Bool = false, input: Int = 1000) -> String {
         let audio = usd(mode, ms: ms)
-        if mode == .standard { return "每分鐘 US$0.0045，約 \(display(audio))" }
+        if mode == .standard {
+            return "每分鐘 US$0.0045，約 \(display(audio))"
+        }
         let out = review ? 2000 : 5000
         let total = usd(mode, ms: ms, input: count * input, output: count * out)
         return "音訊 \(display(audio))，每段假設文字 \(input)、輸出含推理 \(out) tokens，合計約 \(display(total))"
@@ -84,9 +110,15 @@ public actor OpenAIAllowance {
     private var spent: Decimal = 0
     private var counts: [UUID: Int] = [:]
     public let cap: Decimal?
-    public init(_ cap: Decimal?) { self.cap = cap }
+
+    public init(_ cap: Decimal?) {
+        self.cap = cap
+    }
+
     public func reserve(root: UUID, amount: Decimal, limit: Int) throws {
-        guard amount > 0, counts[root, default: 0] < limit, cap.map({ spent + amount <= $0 }) ?? true else {
+        guard amount > 0,
+              counts[root, default: 0] < limit,
+              cap.map({ spent + amount <= $0 }) ?? true else {
             throw OpenAIError.budget
         }
         counts[root, default: 0] += 1
@@ -98,6 +130,7 @@ public struct OpenAIReply: Sendable {
     public let status: Int
     public let body: Data
     public let retryAfter: Double?
+
     public init(_ status: Int, _ body: Data, retryAfter: Double? = nil) {
         self.status = status
         self.body = body
@@ -109,6 +142,7 @@ public struct OpenAIReply: Sendable {
 /// classification crosses the transport boundary, never a raw provider error.
 struct OpenAIResultUnknown: LocalizedError, Sendable {
     let diagnostic: CloudFailureDiagnostic
+
     var errorDescription: String? {
         diagnostic.openAIMessage + OpenAIError.unknown.localizedDescription
     }
@@ -119,54 +153,301 @@ public protocol OpenAITransport: Sendable {
 }
 
 public final class OfficialTransport: NSObject, OpenAITransport, URLSessionTaskDelegate, @unchecked Sendable {
-    private let protocolClasses: [AnyClass]?
-    public override init() { protocolClasses = nil; super.init() }
-    init(protocolClasses: [AnyClass]) { self.protocolClasses = protocolClasses; super.init() }
-    public func urlSession(_ session: URLSession, task: URLSessionTask,
-        willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
-        completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
-
-    public static func allowed(_ request: URLRequest) -> Bool {
-        guard let url = request.url else { return false }
-        let paths = request.httpMethod == "GET" ? OpenAIMode.allCases.map { "models/" + $0.rawValue }
-            : request.httpMethod == "POST" ? ["responses", "audio/transcriptions"] : []
-        return paths.contains { url.absoluteString == "https://api.openai.com/v1/" + $0 }
+    private final class RedirectBlocker: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            completionHandler(nil)
+        }
     }
 
-    public func send(_ request: URLRequest) async throws -> OpenAIReply {
-        guard Self.allowed(request) else { throw OpenAIError.authorization }
+    private final class DataTaskDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        private static let maxUnaryBytes = 4_194_304
+
+        private let lock = NSLock()
+        private let expectedURL: URL?
+        private let isStreamingRequest: Bool
+        private let started: ContinuousClock.Instant
+
+        private var continuation: CheckedContinuation<OpenAIReply, Error>?
+        private var finished = false
+        private var cancelled = false
+        private var httpResponse: HTTPURLResponse?
+        private var sseParser: AstraResponseStream?
+        private var unaryBytes = Data()
+        private var firstByteSeconds: Double?
+
+        init(expectedURL: URL?, isStreamingRequest: Bool, started: ContinuousClock.Instant) {
+            self.expectedURL = expectedURL
+            self.isStreamingRequest = isStreamingRequest
+            self.started = started
+            super.init()
+        }
+
+        func start(task: URLSessionDataTask, continuation: CheckedContinuation<OpenAIReply, Error>) {
+            let shouldCancel: Bool = lock.withLock {
+                if cancelled || finished {
+                    finished = true
+                    return true
+                }
+                self.continuation = continuation
+                return false
+            }
+            if shouldCancel {
+                task.cancel()
+                continuation.resume(throwing: CancellationError())
+                return
+            }
+            task.resume()
+        }
+
+        func cancel(task: URLSessionDataTask) {
+            let pending: CheckedContinuation<OpenAIReply, Error>? = lock.withLock {
+                cancelled = true
+                return takeContinuationLocked()
+            }
+            task.cancel()
+            pending?.resume(throwing: CancellationError())
+        }
+
+        func recordDiagnostics(to diagnostics: CloudDiagnosticCollector?) {
+            guard let diagnostics else { return }
+            let snapshot: (status: Int?, isSSE: Bool, firstByte: Double?, received: Int, events: Int) = lock.withLock {
+                (
+                    status: httpResponse?.statusCode,
+                    isSSE: sseParser != nil,
+                    firstByte: firstByteSeconds,
+                    received: sseParser?.receivedBytes ?? unaryBytes.count,
+                    events: sseParser?.eventCount ?? 0
+                )
+            }
+            if let status = snapshot.status {
+                diagnostics.updateCurrentAttempt(httpStatus: status)
+            }
+            if snapshot.isSSE {
+                diagnostics.updateCurrentAttempt(
+                    firstResponseByteSeconds: snapshot.firstByte,
+                    receivedByteCount: snapshot.received,
+                    sseEventCount: snapshot.events
+                )
+            }
+        }
+
+        func urlSession(
+            _ session: URLSession, task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            completionHandler(nil)
+        }
+
+        func urlSession(
+            _ session: URLSession, dataTask: URLSessionDataTask,
+            didReceive response: URLResponse,
+            completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+        ) {
+            var disposition: URLSession.ResponseDisposition = .allow
+            var outcome: Result<OpenAIReply, Error>?
+            var pending: CheckedContinuation<OpenAIReply, Error>?
+
+            lock.withLock {
+                guard !finished else {
+                    disposition = .cancel
+                    return
+                }
+                guard let http = response as? HTTPURLResponse, http.url == expectedURL else {
+                    outcome = .failure(OpenAIError.unknown)
+                    pending = takeContinuationLocked()
+                    disposition = .cancel
+                    return
+                }
+                httpResponse = http
+                if (200...299).contains(http.statusCode), isStreamingRequest {
+                    guard http.mimeType?.lowercased() == "text/event-stream" else {
+                        outcome = .failure(OpenAIResultUnknown(diagnostic: .init(category: .invalidResponse, stage: .generation)))
+                        pending = takeContinuationLocked()
+                        disposition = .cancel
+                        return
+                    }
+                    sseParser = AstraResponseStream()
+                }
+            }
+            completionHandler(disposition)
+            if let pending, let outcome { pending.resume(with: outcome) }
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            guard !data.isEmpty else { return }
+            var outcome: Result<OpenAIReply, Error>?
+            var pending: CheckedContinuation<OpenAIReply, Error>?
+            var shouldCancelTask = false
+
+            lock.withLock {
+                guard !finished else { return }
+                if firstByteSeconds == nil { firstByteSeconds = started.duration(to: .now).secondsValue }
+                if let parser = sseParser {
+                    do {
+                        if let terminal = try parser.appendChunk(data) {
+                            outcome = .success(OpenAIReply(httpResponse?.statusCode ?? 200, terminal))
+                            pending = takeContinuationLocked()
+                            shouldCancelTask = true
+                        }
+                    } catch {
+                        outcome = .failure(error)
+                        pending = takeContinuationLocked()
+                        shouldCancelTask = true
+                    }
+                } else {
+                    guard unaryBytes.count + data.count <= Self.maxUnaryBytes else {
+                        outcome = .failure(OpenAIError.invalid)
+                        pending = takeContinuationLocked()
+                        shouldCancelTask = true
+                        return
+                    }
+                    unaryBytes.append(data)
+                }
+            }
+            if shouldCancelTask { dataTask.cancel() }
+            if let pending, let outcome { pending.resume(with: outcome) }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            var outcome: Result<OpenAIReply, Error>?
+            var pending: CheckedContinuation<OpenAIReply, Error>?
+
+            lock.withLock {
+                guard !finished else { return }
+                if let error {
+                    outcome = .failure(cancelled ? CancellationError() : error)
+                    pending = takeContinuationLocked()
+                    return
+                }
+                guard let http = httpResponse else {
+                    outcome = .failure(OpenAIError.unknown)
+                    pending = takeContinuationLocked()
+                    return
+                }
+                if let parser = sseParser {
+                    do { outcome = .success(OpenAIReply(http.statusCode, try parser.finish())) }
+                    catch { outcome = .failure(error) }
+                } else {
+                    outcome = .success(OpenAIReply(http.statusCode, unaryBytes, retryAfter: Self.parseRetryAfter(from: http)))
+                }
+                pending = takeContinuationLocked()
+            }
+            if let pending, let outcome { pending.resume(with: outcome) }
+        }
+
+        private func takeContinuationLocked() -> CheckedContinuation<OpenAIReply, Error>? {
+            finished = true
+            let pending = continuation
+            continuation = nil
+            return pending
+        }
+
+        private static func parseRetryAfter(from response: HTTPURLResponse) -> Double? {
+            response.value(forHTTPHeaderField: "Retry-After").flatMap { value -> Double? in
+                if let seconds = Double(value), seconds.isFinite {
+                    return max(0, seconds)
+                }
+                let formatter = DateFormatter()
+                formatter.locale = Locale(identifier: "en_US_POSIX")
+                formatter.dateFormat = "EEE',' dd MMM yyyy HH':'mm':'ss z"
+                return formatter.date(from: value).map { max(0, $0.timeIntervalSinceNow) }
+            }
+        }
+    }
+
+    private let redirectBlocker: RedirectBlocker
+    private let session: URLSession
+
+    public override init() {
+        let blocker = RedirectBlocker()
+        self.redirectBlocker = blocker
+        self.session = Self.makeSession(protocolClasses: nil, delegate: blocker)
+        super.init()
+    }
+
+    init(protocolClasses: [AnyClass]) {
+        let blocker = RedirectBlocker()
+        self.redirectBlocker = blocker
+        self.session = Self.makeSession(protocolClasses: protocolClasses, delegate: blocker)
+        super.init()
+    }
+
+    deinit {
+        session.invalidateAndCancel()
+    }
+
+    private static func makeSession(
+        protocolClasses: [AnyClass]?,
+        delegate: URLSessionTaskDelegate
+    ) -> URLSession {
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
         config.httpCookieStorage = nil
         config.urlCredentialStorage = nil
-        config.timeoutIntervalForResource = request.timeoutInterval
-        if let protocolClasses { config.protocolClasses = protocolClasses }
-        let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
+        config.timeoutIntervalForRequest = 300
+        config.timeoutIntervalForResource = 1_200
+        if let protocolClasses {
+            config.protocolClasses = protocolClasses
+        }
+        return URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+    }
+
+    public func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+
+    public static func allowed(_ request: URLRequest) -> Bool {
+        guard let url = request.url else { return false }
+        let paths: [String]
+        if request.httpMethod == "GET" {
+            paths = OpenAIMode.allCases.map { "models/" + $0.rawValue }
+        } else if request.httpMethod == "POST" {
+            paths = ["responses", "audio/transcriptions"]
+        } else {
+            paths = []
+        }
+        return paths.contains { url.absoluteString == "https://api.openai.com/v1/" + $0 }
+    }
+
+    public func send(_ request: URLRequest) async throws -> OpenAIReply {
+        guard Self.allowed(request) else {
+            throw OpenAIError.authorization
+        }
+        try Task.checkCancellation()
+
         let started = ContinuousClock.now
-        let (stream, response) = try await session.bytes(for: request)
-        guard let http = response as? HTTPURLResponse, http.url == request.url else { throw OpenAIError.unknown }
-        CloudDiagnosticContext.current?.updateCurrentAttempt(httpStatus: http.statusCode)
-        if (200...299).contains(http.statusCode), request.value(forHTTPHeaderField: "Accept") == "text/event-stream" {
-            guard http.mimeType?.lowercased() == "text/event-stream" else {
-                throw OpenAIResultUnknown(diagnostic: .init(category: .invalidResponse, stage: .generation))
+        let diagnostics = CloudDiagnosticContext.current
+        let isStreaming = request.value(forHTTPHeaderField: "Accept") == "text/event-stream"
+        let task = session.dataTask(with: request)
+        let taskDelegate = DataTaskDelegate(
+            expectedURL: request.url,
+            isStreamingRequest: isStreaming,
+            started: started
+        )
+        task.delegate = taskDelegate
+        defer {
+            taskDelegate.recordDiagnostics(to: diagnostics)
+        }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                taskDelegate.start(task: task, continuation: continuation)
             }
-            let body = try await AstraResponseStream.read(stream, started: started)
-            return OpenAIReply(http.statusCode, body)
+        } onCancel: {
+            taskDelegate.cancel(task: task)
         }
-        var bytes = Data()
-        for try await byte in stream {
-            guard bytes.count < 4_194_304 else { throw OpenAIError.invalid }
-            bytes.append(byte)
-        }
-        let retry = http.value(forHTTPHeaderField: "Retry-After").flatMap { value -> Double? in
-            if let seconds = Double(value), seconds.isFinite { return max(0, seconds) }
-            let date = DateFormatter()
-            date.locale = Locale(identifier: "en_US_POSIX")
-            date.dateFormat = "EEE',' dd MMM yyyy HH':'mm':'ss z"
-            return date.date(from: value).map { max(0, $0.timeIntervalSinceNow) }
-        }
-        return OpenAIReply(http.statusCode, bytes, retryAfter: retry)
     }
 }
 
@@ -176,10 +457,14 @@ public struct OpenAIClient: Sendable {
     let allowance: OpenAIAllowance
     let authorizePost: @Sendable () async throws -> Void
     let sleep: @Sendable (Double) async throws -> Void
-    public init(key: String, transport: any OpenAITransport = OfficialTransport(),
-                allowance: OpenAIAllowance = .init(nil),
-                authorizePost: @escaping @Sendable () async throws -> Void = {},
-                sleep: @escaping @Sendable (Double) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }) {
+
+    public init(
+        key: String,
+        transport: any OpenAITransport = OfficialTransport(),
+        allowance: OpenAIAllowance = .init(nil),
+        authorizePost: @escaping @Sendable () async throws -> Void = {},
+        sleep: @escaping @Sendable (Double) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }
+    ) {
         self.key = key.trimmingCharacters(in: .whitespacesAndNewlines)
         self.transport = transport
         self.allowance = allowance
@@ -188,20 +473,29 @@ public struct OpenAIClient: Sendable {
     }
 
     func request(_ path: String, method: String = "POST") throws -> URLRequest {
-        guard !key.isEmpty, key.utf8.allSatisfy({ (33...126).contains($0) }) else { throw OpenAIError.key }
-        var req = URLRequest(url: URL(string: "https://api.openai.com/v1/" + path)!)
+        guard !key.isEmpty, key.utf8.allSatisfy({ (33...126).contains($0) }) else {
+            throw OpenAIError.key
+        }
+        guard let url = URL(string: "https://api.openai.com/v1/" + path) else {
+            throw OpenAIError.authorization
+        }
+        var req = URLRequest(url: url)
         req.httpMethod = method
         req.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        guard OfficialTransport.allowed(req) else { throw OpenAIError.authorization }
+        guard OfficialTransport.allowed(req) else {
+            throw OpenAIError.authorization
+        }
         return req
     }
 
     public func check(_ model: OpenAIMode) async throws {
         let req = try request("models/" + model.rawValue, method: "GET")
         let data = try await send(req, amount: 0, budget: CloudSegmentBudget(limit: .seconds(30)), limit: 1)
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any], json["id"] as? String == model.rawValue
-        else { throw OpenAIError.invalid }
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              json["id"] as? String == model.rawValue else {
+            throw OpenAIError.invalid
+        }
     }
 
     func send(_ source: URLRequest, amount: Decimal, budget: CloudSegmentBudget, limit: Int) async throws -> Data {
@@ -222,44 +516,77 @@ public struct OpenAIClient: Sendable {
             let response: OpenAIReply
             do {
                 let fixed = req
-                response = try await budget.withDeadline(stage: stage.rawValue) { try await transport.send(fixed) }
+                response = try await budget.withDeadline(stage: stage.rawValue) {
+                    try await transport.send(fixed)
+                }
             } catch {
                 try Task.checkCancellation()
-                diagnostics?.updateCurrentAttempt(attemptID: attemptID, completedSeconds: began.duration(to: .now).secondsValue)
+                diagnostics?.updateCurrentAttempt(
+                    attemptID: attemptID,
+                    completedSeconds: began.duration(to: .now).secondsValue
+                )
                 if let known = error as? OpenAIError, known != .unknown { throw known }
                 if let uncertain = error as? OpenAIResultUnknown { throw uncertain }
                 guard stage == .generation else { throw OpenAIError.unknown }
                 throw OpenAIResultUnknown(diagnostic: .classify(error, stage: stage))
             }
             try Task.checkCancellation()
-            diagnostics?.updateCurrentAttempt(attemptID: attemptID, httpStatus: response.status,
+            diagnostics?.updateCurrentAttempt(
+                attemptID: attemptID,
+                httpStatus: response.status,
                 completedSeconds: began.duration(to: .now).secondsValue,
-                receivedByteCount: streaming && (200...299).contains(response.status) ? nil : response.body.count)
-            guard response.body.count <= 4_194_304 else { throw OpenAIError.invalid }
-            if (200...299).contains(response.status) { return response.body }
-            let json = try? JSONSerialization.jsonObject(with: response.body) as? [String: Any]
-            let detail = json?["error"] as? [String: Any]
-            let code = detail?["code"] as? String ?? ""
-            switch response.status {
-            case 413: throw OpenAIError.size
-            case 400,422:
-                if code == "audio_too_large" { throw OpenAIError.size }
-                if code == "content_policy_violation" { throw OpenAIError.refusal }
-                throw OpenAIError.parameters
-            case 401: throw OpenAIError.key
-            case 403: throw OpenAIError.access
-            case 404: throw OpenAIError.missing
-            case 429:
-                guard code == "rate_limit_exceeded" else { throw OpenAIError.quota }
-                let delay = response.retryAfter ?? (pow(2.0, Double(attempt+1)) + Double.random(in: 0...0.25))
-                guard attempt + 1 < limit, delay < budget.remaining().secondsValue else { throw OpenAIError.rate }
-                try await sleep(delay)
-            case 408, 500...599:
-                guard stage == .generation else { throw OpenAIError.unknown }
-                throw OpenAIResultUnknown(diagnostic: .http(response.status, stage: stage))
-            default: throw OpenAIError.invalid
+                receivedByteCount: streaming && (200...299).contains(response.status) ? nil : response.body.count
+            )
+            guard response.body.count <= 4_194_304 else {
+                throw OpenAIError.invalid
             }
+            if (200...299).contains(response.status) {
+                return response.body
+            }
+            try await handleNonSuccessResponse(
+                response,
+                attempt: attempt,
+                limit: limit,
+                stage: stage,
+                budget: budget
+            )
         }
         throw OpenAIError.rate
+    }
+
+    private func handleNonSuccessResponse(
+        _ response: OpenAIReply,
+        attempt: Int,
+        limit: Int,
+        stage: CloudDiagnosticStage,
+        budget: CloudSegmentBudget
+    ) async throws {
+        let json = try? JSONSerialization.jsonObject(with: response.body) as? [String: Any]
+        let detail = json?["error"] as? [String: Any]
+        let code = detail?["code"] as? String ?? ""
+        switch response.status {
+        case 413:
+            throw OpenAIError.size
+        case 400, 422:
+            if code == "audio_too_large" { throw OpenAIError.size }
+            if code == "content_policy_violation" { throw OpenAIError.refusal }
+            throw OpenAIError.parameters
+        case 401:
+            throw OpenAIError.key
+        case 403:
+            throw OpenAIError.access
+        case 404:
+            throw OpenAIError.missing
+        case 429:
+            guard code == "rate_limit_exceeded" else { throw OpenAIError.quota }
+            let delay = response.retryAfter ?? (pow(2.0, Double(attempt + 1)) + Double.random(in: 0...0.25))
+            guard attempt + 1 < limit, delay < budget.remaining().secondsValue else { throw OpenAIError.rate }
+            try await sleep(delay)
+        case 408, 500...599:
+            guard stage == .generation else { throw OpenAIError.unknown }
+            throw OpenAIResultUnknown(diagnostic: .http(response.status, stage: stage))
+        default:
+            throw OpenAIError.invalid
+        }
     }
 }

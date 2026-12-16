@@ -7,6 +7,7 @@ enum AstraTurns {
     身分不明用 null。按發言起點排序，允許插話。起訖以本段起點為零的毫秒計，無把握時兩者都用 null。
     聽不清處標示 uncertain，不猜測。無語音回傳 no_speech 和空陣列。只輸出指定結構。
     """
+
     static let format = #"""
     {"type":"json_schema","name":"transcript_turns_v1","strict":true,"schema":{
       "type":"object","additionalProperties":false,"required":["result","turns"],
@@ -34,121 +35,211 @@ enum AstraTurns {
 
     static let linkedFormat: String = {
         // Start with the exact v1 turn contract. The only extra field is REQUIRED.
-        var spec = try! JSONSerialization.jsonObject(with:Data(format.utf8)) as! [String:Any]
-        var schema = spec["schema"] as! [String:Any]
-        var fields = schema["properties"] as! [String:Any]
-        let properties = ["speaker":["type":"string"],"person_id":["type":"string"],
-                          "turn_index":["type":"integer"],"quote":["type":"string"]]
-        let item: [String:Any] = ["type":"object","properties":properties,"additionalProperties":false,
-                                  "required":properties.keys.sorted()]
-        fields["speaker_links"] = ["type":"array","items":item] as [String:Any]
+        guard var spec = (try? JSONSerialization.jsonObject(with: Data(format.utf8))) as? [String: Any],
+              var schema = spec["schema"] as? [String: Any],
+              var fields = schema["properties"] as? [String: Any] else {
+            return format
+        }
+        let properties: [String: [String: String]] = [
+            "speaker": ["type": "string"],
+            "person_id": ["type": "string"],
+            "turn_index": ["type": "integer"],
+            "quote": ["type": "string"]
+        ]
+        let item: [String: Any] = [
+            "type": "object",
+            "properties": properties,
+            "additionalProperties": false,
+            "required": properties.keys.sorted()
+        ]
+        fields["speaker_links"] = ["type": "array", "items": item] as [String: Any]
         schema["required"] = fields.keys.sorted()
         schema["properties"] = fields
         spec["schema"] = schema
         spec["name"] = "transcript_turns_v2"
-        return String(decoding:try! JSONSerialization.data(withJSONObject:spec,options:.sortedKeys),as:UTF8.self)
+        guard let encoded = try? JSONSerialization.data(withJSONObject: spec, options: .sortedKeys) else {
+            return format
+        }
+        return String(decoding: encoded, as: UTF8.self)
     }()
+
     struct Turn: Decodable, Sendable {
         let speaker: String?
-        let start_ms, end_ms: Int?
+        let start_ms: Int?
+        let end_ms: Int?
         let text: String
         let uncertain: Bool
     }
 
     static func render(_ response: Response, range: AudioRange, snapshot: JobSnapshot) throws -> TranscriptTimestampResult {
-        guard response.result != "no_speech", !response.turns.isEmpty else { throw OpenAIError.empty }
-        var previous = -1, issues = [TranscriptTimestampIssue]()
-        var stops = [String:Int]()
+        guard response.result != "no_speech", !response.turns.isEmpty else {
+            throw OpenAIError.empty
+        }
+        var previous = -1
+        var issues = [TranscriptTimestampIssue]()
+        var stops = [String: Int]()
         let termContext = try CloudRecordingContext.referenceBlock(snapshot.cloudRecordingContext)
-        var aliases = [String:String]()
-        var lines = [(Int?,String)]()
+        var aliases = [String: String]()
+        var lines = [(Int?, String)]()
         var intervals = [AudioRange]()
+
         func review(_ disposition: TranscriptTimestampReview.Disposition) -> TranscriptTimestampReview {
             var result = TranscriptTimestampReview(disposition: disposition, issues: issues)
-            if issues.isEmpty { result.astraIntervals = intervals }
+            if issues.isEmpty {
+                result.astraIntervals = intervals
+            }
             if let links = response.speaker_links, let refs = snapshot.openAI.references {
                 let terms = TermParser.merge([snapshot.terms])
                 let people = refs.people.compactMap { terms.indices.contains($0) ? terms[$0] : nil }
                 let candidates = response.result == "speech" && people.count == refs.people.count
-                    ? AstraReferences.candidates(links:links,turns:response.turns,people:people) : []
+                    ? AstraReferences.candidates(links: links, turns: response.turns, people: people)
+                    : []
                 result.astraCandidates = candidates
                 result.discardedCandidateCount = links.count - candidates.count
             }
             return result
         }
-        func flag(_ issue: TranscriptTimestampIssue) { if !issues.contains(issue) { issues.append(issue) } }
+
+        func flag(_ issue: TranscriptTimestampIssue) {
+            if !issues.contains(issue) {
+                issues.append(issue)
+            }
+        }
+
         for turn in response.turns {
             try Task.checkCancellation()
-            guard TranscriptBody.containsSpeech(turn.text) else { throw OpenAIError.empty }
-            _ = try OutputContractValidator.validate(text:turn.text, path:"Astra", canonicalPrompt:snapshot.openAI.profile.instructions,
-                terms:snapshot.terms, recordingContextBlock:termContext)
+            guard TranscriptBody.containsSpeech(turn.text) else {
+                throw OpenAIError.empty
+            }
+            _ = try OutputContractValidator.validate(
+                text: turn.text,
+                path: "Astra",
+                canonicalPrompt: snapshot.openAI.profile.instructions,
+                terms: snapshot.terms,
+                recordingContextBlock: termContext
+            )
             let speaker = turn.speaker?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             var label = "講者不明"
             if !speaker.isEmpty {
-                if aliases[speaker] == nil { aliases[speaker] = "S\(aliases.count + 1)" }
+                if aliases[speaker] == nil {
+                    aliases[speaker] = "S\(aliases.count + 1)"
+                }
                 label = "片段 \(AudioRange.clock(range.start)) · " + (aliases[speaker] ?? label)
             }
-            let relative = range.relative(turn.start_ms,turn.end_ms)
+            let relative = range.relative(turn.start_ms, turn.end_ms)
             if let relative {
                 intervals.append(relative)
-                if relative.start < previous || (!speaker.isEmpty && relative.start < (stops[speaker] ?? 0)) { flag(.invalidOrder) }
+                if relative.start < previous || (!speaker.isEmpty && relative.start < (stops[speaker] ?? 0)) {
+                    flag(.invalidOrder)
+                }
                 previous = relative.start
                 stops[speaker] = relative.end
             } else {
                 flag(turn.start_ms == nil && turn.end_ms == nil ? .missingIntervals : .outsideSegment)
             }
             let warning = turn.uncertain || response.result == "uncertain" ? "〔待確認〕" : ""
-            lines.append((relative?.start,label + "：" + warning + turn.text))
+            lines.append((relative?.start, label + "：" + warning + turn.text))
         }
+
         if !issues.isEmpty {
             let text = [range.heading, TranscriptTimestampValidator.reviewNotice] + lines.map(\.1)
-            return .init(text:text.joined(separator:"\n"),review:review(.segmentRangeOnly))
+            return .init(text: text.joined(separator: "\n"), review: review(.segmentRangeOnly))
         }
-        var paragraphs = [String](), lastBucket = -1
-        for (start,line) in lines {
-            guard let start else { throw OpenAIError.invalid }
-            let bucket = (start-range.start)/300000
+
+        var paragraphs = [String]()
+        var lastBucket = -1
+        for (start, line) in lines {
+            guard let start else {
+                throw OpenAIError.invalid
+            }
+            let bucket = (start - range.start) / 300_000
             if bucket != lastBucket {
-                let a = range.start + bucket*300000
-                guard let section = AudioRange(a,min(range.end,a+300000)) else { throw OpenAIError.invalid }
+                let bucketStart = range.start + bucket * 300_000
+                guard let section = AudioRange(bucketStart, min(range.end, bucketStart + 300_000)) else {
+                    throw OpenAIError.invalid
+                }
                 paragraphs.append(section.heading)
                 lastBucket = bucket
             }
             paragraphs.append("約 " + AudioRange.clock(start) + "　" + line)
         }
-        return .init(text:paragraphs.joined(separator:"\n"), review:review(.unchanged))
+        return .init(text: paragraphs.joined(separator: "\n"), review: review(.unchanged))
     }
 }
 
 extension AstraRequest {
-    static func transcription(snapshot: JobSnapshot, ms: Int, trial: Bool = false, recent: [Int] = []) throws -> Self {
+    static func transcription(
+        snapshot: JobSnapshot,
+        ms: Int,
+        trial: Bool = false,
+        recent: [Int] = []
+    ) throws -> Self {
         let terms = TermParser.merge([snapshot.terms])
-        var fields: [String:Any] = ["mode":"transcription", "clip_ms":ms,"keywords":terms]
-        if !snapshot.cloudRecordingContext.isEmpty { fields["background"] = try CloudRecordingContext.validated(snapshot.cloudRecordingContext) }
+        var fields: [String: Any] = [
+            "mode": "transcription",
+            "clip_ms": ms,
+            "keywords": terms
+        ]
+        if !snapshot.cloudRecordingContext.isEmpty {
+            fields["background"] = try CloudRecordingContext.validated(snapshot.cloudRecordingContext)
+        }
         let refs = snapshot.openAI.references
         if let refs {
-            guard snapshot.openAI.profile.promptVersion == 2 else { throw OpenAIError.parameters }
-            let selected = try refs.context(terms:terms,recent:trial ? [] : recent)
-            if !selected.isEmpty { fields["continuity"] = selected }
+            guard snapshot.openAI.profile.promptVersion == 2 else {
+                throw OpenAIError.parameters
+            }
+            let selected = try refs.context(terms: terms, recent: trial ? [] : recent)
+            if !selected.isEmpty {
+                fields["continuity"] = selected
+            }
         }
-        return try Self(trial ? .trial : .transcription, ms: ms, context: fields, profile: snapshot.openAI.profile,
-                        withPeople: refs?.people.isEmpty == false, carryTerms: !trial && refs?.carryTerms == true)
+        return try Self(
+            trial ? .trial : .transcription,
+            ms: ms,
+            context: fields,
+            profile: snapshot.openAI.profile,
+            withPeople: refs?.people.isEmpty == false,
+            carryTerms: !trial && refs?.carryTerms == true
+        )
     }
 }
 
 extension OpenAIClient {
-    func deep(_ audio: Data, snapshot: JobSnapshot, range: AudioRange, budget: CloudSegmentBudget, recent: [Int] = []) async throws -> CloudTranscriptionResult {
+    func deep(
+        _ audio: Data,
+        snapshot: JobSnapshot,
+        range: AudioRange,
+        budget: CloudSegmentBudget,
+        recent: [Int] = []
+    ) async throws -> CloudTranscriptionResult {
         let request = try AstraRequest.transcription(snapshot: snapshot, ms: range.duration, recent: recent)
         return try await transcribeTurns(audio, snapshot: snapshot, range: range, request: request, budget: budget)
     }
 
-    func transcribeTurns(_ audio: Data, snapshot: JobSnapshot, range: AudioRange, request: AstraRequest,
-                         budget: CloudSegmentBudget) async throws -> CloudTranscriptionResult {
-        let (response,usage) = try await respond(audio: audio, request: request, budget: budget, as: AstraTurns.Response.self)
-        let rendered = try AstraTurns.render(response,range:range,snapshot:snapshot)
+    func transcribeTurns(
+        _ audio: Data,
+        snapshot: JobSnapshot,
+        range: AudioRange,
+        request: AstraRequest,
+        budget: CloudSegmentBudget
+    ) async throws -> CloudTranscriptionResult {
+        let (response, usage) = try await respond(
+            audio: audio,
+            request: request,
+            budget: budget,
+            as: AstraTurns.Response.self
+        )
+        let rendered = try AstraTurns.render(response, range: range, snapshot: snapshot)
         let model = OpenAIMode.deep.rawValue
-        var result = CloudTranscriptionResult(text:rendered.text, metadata:.init(requestedModelID:model,
-            effectiveModelID:model,effectiveBackendType:.openAI,usage:usage))
+        var result = CloudTranscriptionResult(
+            text: rendered.text,
+            metadata: .init(
+                requestedModelID: model,
+                effectiveModelID: model,
+                effectiveBackendType: .openAI,
+                usage: usage
+            )
+        )
         result.timestampReview = rendered.review
         return result
     }

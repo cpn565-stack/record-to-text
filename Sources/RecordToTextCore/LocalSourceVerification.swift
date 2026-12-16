@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// What one run proved about the recording it is working from.
@@ -52,12 +53,24 @@ public enum LocalSourceVerification {
     /// source's extension would only turn the snapshot into an "unknown" entry.
     public static let snapshotFileName = "source-snapshot"
 
-    /// Size, timestamps, inode and mode, digested into one comparable string.
+    /// Size, nanosecond timestamps, inode, device, flags and mode digested into one comparable string.
     public static func attributeSignature(
         of url: URL,
         fileManager: FileManager = .default
     ) throws -> String {
         let attributes = try fileManager.attributesOfItem(atPath: url.path)
+        var st = stat()
+        let status = url.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else { return -1 }
+            return Darwin.lstat(path, &st)
+        }
+        guard status == 0 else {
+            throw NSError(
+                domain: NSPOSIXErrorDomain,
+                code: Int(errno),
+                userInfo: [NSFilePathErrorKey: url.path]
+            )
+        }
         func value(_ key: FileAttributeKey) -> String {
             (attributes[key] as? NSObject)?.description ?? "-"
         }
@@ -73,7 +86,17 @@ public enum LocalSourceVerification {
             // hole in them.
             value(.systemFileNumber),
             value(.referenceCount),
-            value(.type)
+            value(.type),
+            String(st.st_dev),
+            String(st.st_ino),
+            String(st.st_mode),
+            String(st.st_nlink),
+            String(st.st_size),
+            "\(st.st_mtimespec.tv_sec).\(st.st_mtimespec.tv_nsec)",
+            "\(st.st_ctimespec.tv_sec).\(st.st_ctimespec.tv_nsec)",
+            "\(st.st_birthtimespec.tv_sec).\(st.st_birthtimespec.tv_nsec)",
+            String(st.st_flags),
+            String(st.st_gen)
         ].joined(separator: "\u{0000}")
         return LocalDigest.sha256(payload)
     }
