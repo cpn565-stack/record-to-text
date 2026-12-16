@@ -7,7 +7,7 @@ final class HelperBytecodeTests: XCTestCase {
         let python = ["/opt/homebrew/bin/python3", "/usr/bin/python3"]
             .first { FileManager.default.isExecutableFile(atPath: $0) }
         guard let python else { throw XCTSkip("Python required for import regression") }
-        for name in ["qwen_asr_mlx_runner.py", "qwen_asr_transformers_runner.py"] {
+        for name in ["qwen_asr_mlx_runner.py", "record-to-text-mock-helper.py"] {
             let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: root) }

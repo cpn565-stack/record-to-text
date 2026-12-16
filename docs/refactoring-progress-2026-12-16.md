@@ -53,6 +53,7 @@
 
 ## Batch 3｜抽離 `EngineConfiguration` 與拆解雙上帝物件（規格第 03 節 / 2.2）
 
+- **Commit**：`cf6b8098a7830aca064739aef2d0e18e7e01892f`
 - **狀態**：✅ 已完成實作、獨立唯讀稽核（`Batch 3 Independent Auditor` PASS）與離線沙盒全套驗證（0 失敗）
 - **附加改善（外接 HDMI 音訊冷啟動預熱）**：於 `ReaderSession.loadAudio` 補上 `audioPlayer.prepareToPlay()`，並在 `DevelopmentAcceptanceTests.testLongReaderSwitchSearchAndSilentPlayback` 計時迴圈前以既有的靜音測試檔預熱一次 CoreAudio HAL IOProc，完全不更動或放寬 `<= 250ms` 業務斷言，將外接電視冷啟動延遲（446–651ms）穩定降至 `61.67ms`。
 - **關鍵實測數據**：
@@ -79,3 +80,28 @@
   - `record-to-text-self-test`：**72 passed, 0 failed**
   - `record-to-text-pipeline-self-test`：**10/10 情境 PASS**
   - `swift test`（XCTest）：**875 executed, 872 passed, 3 skipped, 0 failures**（既有 R01–R26、Q01–Q44、RD01–X05 業務斷言零刪減）
+
+---
+
+## Batch 4｜收斂持久化層級與退役雙軌歷史包袱（規格第 05 節 / 2.4）
+
+- **狀態**：✅ 已完成實作、獨立唯讀稽核修補與複驗（`Batch 4 Independent Auditor` PASS）、修補 `QueueSchedulerController` 暫停續跑競態與離線沙盒全套驗證（0 失敗）
+- **關鍵變更與已退役包袱**：
+  - **單一權威 `job-journal.json`**：`JobPersistenceStore.write(_:)` 停止四檔連寫（移除 `job-journal.previous.json`、`job-ledger.json`、`recent-jobs.json` 日常寫出），僅原子寫入 `job-journal.json`（`0600`）；保留一次性舊雙檔合併升遷與 `OutputPublicationStore` 發布收據；舊檔含明文 `googleAIStudioAPIKey` 時於 Keychain 失敗／逾時絕不寫出 `job-journal.json` 且保留原檔，遷移成功並落盤後立即刪除含明文舊檔（`persistence_fixture jobs=1000` 落盤延遲由 ~158ms 降至 ~76–85ms）。
+  - **`UpgradeGuard` 單一按需 `Schema-Backup/`**：移除 `Before-Reader-v1`／`Before-Astra-v2` 多世代每次啟動全樹複製（不刪除使用者既有舊備份），保留未知高版／未知後端／symlink 唯讀保護；僅在實際低版 `schemaVersion` 或舊雙檔升遷時建立 `Schema-Backup/`（`0700`/`0600`），同步更新 `scripts/restore-reader-backup.py`。
+  - **`CleanupDirectory` 輕量目錄屬性核驗**：移除遞迴 10 層全文 `FileIntegrity.sha256` 讀取（掃描讀檔 0 bytes），改以 `Darwin.lstat` 對目錄本身、頂層項目與單層 `segments/` 產生 metadata 指紋，完整保留受管路徑、非 symlink、無硬連結、非 Finder Alias、無 `PrivateJobLease.name`、`.txt` 部分稿偵測與 R19／R20 保護。
+  - **刪除三項死碼與雙軌包袱**：
+    1. 刪除 `Sources/RecordToTextApp/Resources/qwen_asr_transformers_runner.py`（562 行）與 `runtime/intel/{README.md,requirements.lock.txt}`，移除 `Package.swift`、`scripts/verify-release.sh` 與失效 Intel 分支（保留 Universal App 與 `ffmpeg` 工具鏈）。
+    2. 移除 `qwen_asr_mlx_runner.py` 與 Swift 端（`ASRBackend`、`LocalQwenPipeline`、`LocalSourceVerification`）Qwen V1 `.chunks.json` 推論／續跑分支（統一要求 `checkpointV2`，R08 遇舊 V1 拒絕續跑；`LocalChunkCheckpoint` 僅保留唯讀 `recoveredParts` 供 R19 取回文字）。
+    3. 將 2 個 crash fixtures 與 18 項獨有斷言完整移植至 `Tests/RecordToTextCoreTests/` 後，刪除 `Tools/SelfTest/main.swift`（2,184 行），自 `Package.swift` 與 `scripts/run-checks.sh` 移除 `RecordToTextSelfTest`（保留 `RecordToTextMockHelper`、`RecordToTextPipelineSelfTest` 10 情境與 `swift test`）。
+  - **額外修補**：修正 `QueueSchedulerController.runJob` 暫停續跑競態，於 `activeJobID = nil` 與 `flushJobPersistence()` 前同步完成 `reconcileRunScopeAfterJob` 並於 `drainQueue()` 同步歸零 `manualDrainRequested` 與 `queueTask`，徹底消除單檔加速後暴露的 `pausedRemainders` 覆寫視窗。
+- **關鍵實測數據**：
+  - `AppViewModel.swift`：**868 行**（`< 900`）；`TranscriptionEngine.swift`：**680 行**（`< 700`）；Gemini 三檔：**1,500 行**（`< 1,650`）；Batch 3 九檔全數 `< 600` 行（最長 `CloudSegmentCoordinator.swift` 594 行、`QueueSchedulerController.swift` 587 行）；`qwen_asr_mlx_runner.py`：**1,121 行**（`transcribe` 67 行、`_prepare_generation_arguments` 47 行）；`rg 'try!|as!' Sources/`：**0 命中**。
+  - 專案規模（五大目錄）：`Sources/RecordToTextApp` 53 檔 20,499 行、`Sources/RecordToTextCore` 90 檔 32,635 行、`Tests` 103 檔 39,766 行、`Tools` 2 檔 591 行、`scripts` 18 檔 2,047 行，合計 **266 檔 ／ 95,538 行**（+ `Package.swift` 64 行 = 267 檔 ／ 95,602 行；較 Batch 3 淨減 **-2,128 行**）。
+- **離線沙盒驗證實測**：
+  - `check-version.sh`：`Version contract OK: 0.2.2 (37)`（exit 0）
+  - `repo-hygiene.sh`：`Repository hygiene OK: 6591890 tracked bytes`（exit 0）
+  - `git --no-pager diff --check`：無違規（exit 0）
+  - Python 測試：`dmg_checksum_test.py` 6 情境 OK、`qwen_asr_chunking_test.py` 45 OK、`qwen_asr_local_checkpoint_test.py` 86 OK、`qwen_asr_mlx_runner_test.py` 13 OK
+  - `record-to-text-pipeline-self-test`：**10/10 情境 PASS**
+  - `swift test`（XCTest）：**898 executed, 895 passed, 3 skipped, 0 failures**（含移轉自 `Tools/SelfTest` 之 2 個 crash fixtures 與 18+ 項獨有斷言）

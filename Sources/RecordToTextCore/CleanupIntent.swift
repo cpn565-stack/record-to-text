@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Never persists transcript bytes, a scan report, or a fresh authorization.
@@ -24,41 +25,110 @@ public struct CleanupDirectory: Codable, Equatable, Sendable {
     public init?(_ item: RecoveryScanItem, paths: ApplicationPaths, temp: URL?) {
         let fm = FileManager.default
         guard item.retention == nil,
-              let dir = try? RecoveryScanner.validatedManagedJobDirectory(for: item, paths: paths,
-                fileManager: fm, systemTempRoot: temp),
+              let dir = try? RecoveryScanner.validatedManagedJobDirectory(
+                  for: item, paths: paths, fileManager: fm, systemTempRoot: temp
+              ),
               let id = UUID(uuidString: dir.lastPathComponent),
               id == item.jobID,
-              (try? URL(fileURLWithPath: item.directoryPath).resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false
+              let rawStat = try? Self.lstatRecord(at: URL(fileURLWithPath: item.directoryPath)),
+              (rawStat.st_mode & S_IFMT) == S_IFDIR
         else { return nil }
-        var fragments = [String]()
+
         var hasText = item.hasPartialTranscript
-        func visit(_ url: URL, depth: Int) throws {
-            let attrs = try fm.attributesOfItem(atPath: url.path)
-            guard depth < 10, let inode = attrs[.systemFileNumber], let device = attrs[.systemNumber],
-                  let type = attrs[.type] as? FileAttributeType else { throw CocoaError(.fileReadUnknown) }
-            guard !RecoveryScanner.isCheckpointEntry(url.lastPathComponent),
-                  url.lastPathComponent != PrivateJobLease.name else { throw CocoaError(.fileReadNoPermission) }
-            fragments.append("\(device):\(inode):\(try LocalSourceVerification.attributeSignature(of: url)):\(url.lastPathComponent)")
-            switch type {
-            case .typeDirectory:
-                for name in try fm.contentsOfDirectory(atPath: url.path).sorted() {
-                    try visit(url.appendingPathComponent(name), depth: depth + 1)
-                }
-            case .typeRegular:
-                guard (attrs[.referenceCount] as? NSNumber)?.intValue == 1 else { throw CocoaError(.fileReadNoPermission) }
-                if url.pathExtension.lowercased() == "txt" { hasText = true }
-                if ["json", "txt", "jsonl"].contains(url.pathExtension) {
-                    fragments.append(try FileIntegrity.sha256(of: url))
-                }
-            default: throw CocoaError(.fileReadUnknown)
-            }
-        }
-        do { try visit(dir, depth: 0) } catch { return nil }
+        guard let fragments = try? Self.collectDirectoryMetadata(
+            at: dir, fileManager: fm, hasText: &hasText
+        ) else { return nil }
+
         path = item.directoryPath
         jobID = id
         kind = item.kind
         digest = LocalDigest.sha256(fragments.joined(separator: "\u{0}"))
         partial = hasText
+    }
+
+    private static func lstatRecord(at url: URL) throws -> stat {
+        var st = stat()
+        let status = url.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else { return -1 }
+            return Darwin.lstat(path, &st)
+        }
+        guard status == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        return st
+    }
+
+    private static func metadataFragment(name: String, st: stat) -> String {
+        [
+            name,
+            String(st.st_dev),
+            String(st.st_ino),
+            String(st.st_size),
+            "\(st.st_mtimespec.tv_sec).\(st.st_mtimespec.tv_nsec)",
+            "\(st.st_ctimespec.tv_sec).\(st.st_ctimespec.tv_nsec)",
+            String(st.st_mode),
+            String(st.st_nlink),
+            String(st.st_flags)
+        ].joined(separator: ":")
+    }
+
+    private static func validateRegularEntry(
+        at url: URL,
+        stat st: stat,
+        hasText: inout Bool
+    ) throws {
+        guard st.st_nlink == 1,
+              try url.resourceValues(forKeys: [.isAliasFileKey]).isAliasFile == false
+        else {
+            throw CocoaError(.fileReadNoPermission)
+        }
+        if url.pathExtension.lowercased() == "txt" {
+            hasText = true
+        }
+    }
+
+    private static func collectDirectoryMetadata(
+        at dir: URL,
+        fileManager fm: FileManager,
+        hasText: inout Bool
+    ) throws -> [String] {
+        let rootStat = try lstatRecord(at: dir)
+        guard (rootStat.st_mode & S_IFMT) == S_IFDIR else {
+            throw CocoaError(.fileReadNoPermission)
+        }
+        var fragments = [metadataFragment(name: dir.lastPathComponent, st: rootStat)]
+        for name in try fm.contentsOfDirectory(atPath: dir.path).sorted() {
+            guard !RecoveryScanner.isCheckpointEntry(name), name != PrivateJobLease.name else {
+                throw CocoaError(.fileReadNoPermission)
+            }
+            let childURL = dir.appendingPathComponent(name)
+            let childStat = try lstatRecord(at: childURL)
+            switch childStat.st_mode & S_IFMT {
+            case S_IFREG:
+                try validateRegularEntry(at: childURL, stat: childStat, hasText: &hasText)
+                fragments.append(metadataFragment(name: name, st: childStat))
+            case S_IFDIR:
+                guard name == RecoveryScanner.segmentsDirectoryName else {
+                    throw CocoaError(.fileReadNoPermission)
+                }
+                fragments.append(metadataFragment(name: name, st: childStat))
+                for segName in try fm.contentsOfDirectory(atPath: childURL.path).sorted() {
+                    guard !RecoveryScanner.isCheckpointEntry(segName), segName != PrivateJobLease.name else {
+                        throw CocoaError(.fileReadNoPermission)
+                    }
+                    let segURL = childURL.appendingPathComponent(segName)
+                    let segStat = try lstatRecord(at: segURL)
+                    guard (segStat.st_mode & S_IFMT) == S_IFREG else {
+                        throw CocoaError(.fileReadNoPermission)
+                    }
+                    try validateRegularEntry(at: segURL, stat: segStat, hasText: &hasText)
+                    fragments.append(metadataFragment(name: "\(name)/\(segName)", st: segStat))
+                }
+            default:
+                throw CocoaError(.fileReadNoPermission)
+            }
+        }
+        return fragments
     }
 }
 

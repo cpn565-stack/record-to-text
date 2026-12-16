@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import XCTest
 @testable import RecordToTextCore
@@ -330,11 +331,8 @@ final class RuntimeEnvironmentTests: XCTestCase {
     func testDeveloperRuntimeDiscoveryFindsDedicatedPythonAndOpenCCOnPATH() throws {
         let root = try TestSupport.makeTemporaryDirectory()
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
-        let environmentName = CPUArchitecture.current == .x86_64
-            ? "record-to-text-intel-env"
-            : "mlx-audio-env"
         let python = root
-            .appendingPathComponent(environmentName, isDirectory: true)
+            .appendingPathComponent("mlx-audio-env", isDirectory: true)
             .appendingPathComponent("bin/python")
         let pathBin = root.appendingPathComponent("tools", isDirectory: true)
         let openCC = pathBin.appendingPathComponent("opencc")
@@ -351,6 +349,46 @@ final class RuntimeEnvironmentTests: XCTestCase {
         XCTAssertEqual(discovery.openCC.path, openCC.path)
         XCTAssertTrue(discovery.pythonWasDetected)
         XCTAssertTrue(discovery.openCCWasDetected)
+    }
+
+    func testLocalQwenOnIntelReportsAppleSiliconOnly() throws {
+        let root = try TestSupport.makeTemporaryDirectory()
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let paths = ApplicationPaths(root: root)
+        try createRuntimeFiles(at: paths)
+
+        XCTAssertThrowsError(
+            try RuntimeEnvironment.resolve(
+                paths: paths,
+                settings: localSettings(developerMode: false),
+                bundledHelperURL: nil,
+                includeSystemAudioTools: false,
+                releaseRuntimeVerifier: { _ in },
+                architecture: .x86_64
+            )
+        ) { error in
+            guard case RuntimeEnvironmentError.localQwenRequiresAppleSilicon = error else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+            XCTAssertTrue(error.localizedDescription.contains("本機 Qwen 僅支援 Apple Silicon（MLX）"))
+        }
+
+        let runtime = RuntimeEnvironment.candidate(
+            paths: paths,
+            settings: localSettings(developerMode: false),
+            bundledHelperURL: nil,
+            includeSystemAudioTools: false
+        )
+        let report = RuntimeEnvironment.inspect(
+            runtime,
+            backendType: .localQwen,
+            releaseRuntimeVerified: true,
+            architecture: .x86_64
+        )
+        XCTAssertFalse(report.isReady)
+        let helper = try XCTUnwrap(report.components.first(where: { $0.component == .helper }))
+        XCTAssertFalse(helper.isAvailable)
+        XCTAssertTrue(helper.detail.contains("Apple Silicon"))
     }
 
     func testTextFileValidatorRejectsBlankAndInvalidUTF8() throws {
@@ -371,6 +409,77 @@ final class RuntimeEnvironmentTests: XCTestCase {
                 return XCTFail("Unexpected error: \($0)")
             }
         }
+    }
+
+    func testTextFileValidatorAcceptsNonEmptyUTF8AndRejectsBlank() throws {
+        let root = try TestSupport.makeTemporaryDirectory()
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let valid = root.appendingPathComponent("valid.txt")
+        let empty = root.appendingPathComponent("empty.txt")
+        try AtomicFileWriter.writeText("逐字稿內容", to: valid)
+        try AtomicFileWriter.writeText(" \n\t", to: empty)
+
+        XCTAssertEqual(try TextFileValidator.readNonEmptyUTF8(at: valid), "逐字稿內容")
+        XCTAssertThrowsError(try TextFileValidator.readNonEmptyUTF8(at: empty)) { error in
+            guard case TextFileValidationError.empty = error else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+        }
+    }
+
+    func testProcessRunnerCancelCurrentIsSafeWhenIdle() {
+        let runner = ProcessRunner()
+        runner.cancelCurrent()
+        XCTAssertFalse(runner.isRunning)
+    }
+
+    func testProcessRunnerTerminatesProcessExceedingTimeout() async {
+        let runner = ProcessRunner()
+        do {
+            _ = try await runner.run(
+                executableURL: URL(fileURLWithPath: "/bin/sleep"),
+                arguments: ["5"],
+                timeout: 0.5
+            )
+            XCTFail("Expected ProcessRunnerError.timedOut")
+        } catch ProcessRunnerError.timedOut {
+            // expected
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+    }
+
+    func testProcessRunnerTimeoutKillsSpawnedGrandchildren() async throws {
+        let marker = FileManager.default.temporaryDirectory
+            .appendingPathComponent("record-to-text-tree-child-\(UUID().uuidString)")
+        addTeardownBlock { try? FileManager.default.removeItem(at: marker) }
+
+        let runner = ProcessRunner()
+        do {
+            _ = try await runner.run(
+                executableURL: URL(fileURLWithPath: "/bin/sh"),
+                arguments: ["-c", "sleep 60 & echo $! > '\(marker.path)'; wait"],
+                requireSuccess: false,
+                timeout: 0.5
+            )
+            XCTFail("Expected ProcessRunnerError.timedOut")
+        } catch ProcessRunnerError.timedOut {
+            // expected
+        }
+
+        let childPIDString = try String(contentsOf: marker, encoding: .utf8)
+        let childPID = try XCTUnwrap(
+            Int32(childPIDString.trimmingCharacters(in: .whitespacesAndNewlines))
+        )
+        var terminated = false
+        for _ in 0..<80 {
+            if Darwin.kill(childPID, 0) == -1 && errno == ESRCH {
+                terminated = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        XCTAssertTrue(terminated, "Grandchild pid \(childPID) must be terminated (ESRCH)")
     }
 
     private func makeCloudDiscovery(
@@ -437,9 +546,7 @@ final class RuntimeEnvironmentTests: XCTestCase {
     }
 
     private var helperName: String {
-        CPUArchitecture.current == .x86_64
-            ? "qwen_asr_transformers_runner.py"
-            : "qwen_asr_mlx_runner.py"
+        "qwen_asr_mlx_runner.py"
     }
 
     private func runtimeBin(_ paths: ApplicationPaths) -> URL {

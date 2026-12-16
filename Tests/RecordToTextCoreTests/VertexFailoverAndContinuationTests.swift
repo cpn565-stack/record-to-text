@@ -126,8 +126,8 @@ final class VertexFailoverAndContinuationTests: XCTestCase {
         XCTAssertTrue(outText.contains("AI Studio 接手成功"))
 
         try await model.flushJobPersistence()
-        let ledgerText = try String(contentsOf: fixture.paths.jobLedger, encoding: .utf8)
-        XCTAssertFalse(ledgerText.contains("keychain-ai-studio-key"), "API key must never be persisted to job ledger")
+        let journalText = try String(contentsOf: fixture.paths.jobJournal, encoding: .utf8)
+        XCTAssertFalse(journalText.contains("keychain-ai-studio-key"), "API key must never be persisted to job journal")
         await model.stopAllForTermination()
     }
 

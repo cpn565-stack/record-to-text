@@ -49,33 +49,13 @@ final class ModelsDefaultsTests: XCTestCase {
         )
     }
 
-    func testIntelModelDefaultIsExperimentalCPUModel() {
-        let model = ASRModelDescriptor.intelDefault
-
-        XCTAssertEqual(model.id, "Qwen/Qwen3-ASR-0.6B")
-        XCTAssertEqual(model.displayName, "Qwen3-ASR 0.6B CPU")
-        XCTAssertEqual(model.architecture, .x86_64)
-        XCTAssertTrue(model.isExperimental)
-    }
-
-    func testCurrentModelDefaultMatchesCompiledArchitecture() {
-        switch CPUArchitecture.current {
-        case .arm64:
-            XCTAssertEqual(
-                ASRModelDescriptor.currentDefault,
-                ASRModelDescriptor.appleSiliconDefault
-            )
-        case .x86_64:
-            XCTAssertEqual(
-                ASRModelDescriptor.currentDefault,
-                ASRModelDescriptor.intelDefault
-            )
-        case .unknown:
-            XCTAssertEqual(
-                ASRModelDescriptor.currentDefault,
-                ASRModelDescriptor.appleSiliconDefault
-            )
-        }
+    func testLocalQwenModelsOnlySupportAppleSilicon() {
+        XCTAssertTrue(ASRModelDescriptor.available(for: .x86_64).isEmpty)
+        XCTAssertEqual(
+            ASRModelDescriptor.currentDefault,
+            ASRModelDescriptor.appleSiliconDefault
+        )
+        XCTAssertNil(ASRModelDescriptor.descriptor(id: "Qwen/Qwen3-ASR-0.6B"))
     }
 
     func testAppSettingsInitializerUsesProductDefaults() {
@@ -95,10 +75,7 @@ final class ModelsDefaultsTests: XCTestCase {
             settings.selectedModels[CPUArchitecture.arm64.rawValue],
             ASRModelDescriptor.appleSiliconDefault.id
         )
-        XCTAssertEqual(
-            settings.selectedModels[CPUArchitecture.x86_64.rawValue],
-            ASRModelDescriptor.intelDefault.id
-        )
+        XCTAssertNil(settings.selectedModels[CPUArchitecture.x86_64.rawValue])
         XCTAssertFalse(settings.autoStartAfterSelection)
         XCTAssertTrue(settings.revealInFinderWhenCompleted)
         XCTAssertFalse(settings.openTextWhenCompleted)
@@ -165,5 +142,70 @@ final class ModelsDefaultsTests: XCTestCase {
             metadata.estimatedPCMBytes,
             Int64(60 * 16_000 * 2) + 16 * 1_024 * 1_024
         )
+    }
+
+    func testJobStateMachineRejectsInvalidShortcutTransition() {
+        XCTAssertTrue(JobStateMachine.canTransition(from: .queued, to: .validating))
+        XCTAssertFalse(JobStateMachine.canTransition(from: .queued, to: .completed))
+        XCTAssertFalse(JobStateMachine.canTransition(from: .completed, to: .queued))
+    }
+
+    func testAppSettingsVertexAIConfigurationRoundTrip() throws {
+        let settings = AppSettings(
+            defaultOutputDirectory: "/tmp/output",
+            backendType: .vertexAI,
+            vertexAIProjectID: "test-proj",
+            vertexAILocation: "asia-east1",
+            vertexAIModelID: "gemini-2.0-flash-001",
+            vertexAIGCSBucket: "my-custom-bucket",
+            vertexAIIncludeSummary: false
+        )
+        let data = try JSONEncoder().encode(settings)
+        let decoded = try JSONDecoder().decode(AppSettings.self, from: data)
+        XCTAssertEqual(decoded.backendType, .vertexAI)
+        XCTAssertEqual(decoded.vertexAIProjectID, "test-proj")
+        XCTAssertEqual(decoded.vertexAILocation, "asia-east1")
+        XCTAssertEqual(decoded.vertexAIModelID, "gemini-2.0-flash-001")
+        XCTAssertEqual(decoded.vertexAIGCSBucket, "my-custom-bucket")
+        XCTAssertFalse(decoded.vertexAIIncludeSummary)
+
+        let snapshot = JobSnapshot(
+            modelID: settings.vertexAIModelID,
+            glossaryID: nil,
+            glossaryName: nil,
+            terms: [],
+            prompt: "忠實轉錄",
+            outputLocationMode: settings.outputLocationMode,
+            outputDirectory: settings.defaultOutputDirectory,
+            keepRawTranscript: false,
+            backendType: settings.backendType,
+            googleAIStudioAPIKey: "ledger-secret",
+            vertexAIProjectID: settings.vertexAIProjectID,
+            vertexAILocation: settings.vertexAILocation,
+            vertexAIModelID: settings.vertexAIModelID,
+            vertexAIGCSBucket: settings.vertexAIGCSBucket,
+            vertexAIIncludeSummary: settings.vertexAIIncludeSummary
+        )
+        let snapData = try JSONEncoder().encode(snapshot)
+        let snapDecoded = try JSONDecoder().decode(JobSnapshot.self, from: snapData)
+        let snapJSON = String(decoding: snapData, as: UTF8.self)
+        XCTAssertEqual(snapDecoded.vertexAIGCSBucket, "my-custom-bucket")
+        XCTAssertNil(snapDecoded.googleAIStudioAPIKey)
+        XCTAssertFalse(snapJSON.contains("ledger-secret"))
+        XCTAssertFalse(snapJSON.contains("googleAIStudioAPIKey"))
+
+        var current = AppSettings(
+            defaultOutputDirectory: "/tmp/current",
+            backendType: .localQwen,
+            customGCloudPath: "/current/gcloud"
+        )
+        current.developerMode = true
+        current.customPythonPath = "/current/python"
+        let runtime = current.applyingRuntimeConfiguration(from: snapDecoded)
+        XCTAssertEqual(runtime.backendType, .vertexAI)
+        XCTAssertEqual(runtime.vertexAILocation, "asia-east1")
+        XCTAssertTrue(runtime.developerMode)
+        XCTAssertEqual(runtime.customPythonPath, "/current/python")
+        XCTAssertEqual(runtime.customGCloudPath, "/current/gcloud")
     }
 }

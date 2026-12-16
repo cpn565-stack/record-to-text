@@ -498,9 +498,8 @@ final class LocalModelController: ObservableObject {
     }
 
     private var bundledHelperURL: URL? {
-        let helperName = CPUArchitecture.current == .x86_64
-            ? "qwen_asr_transformers_runner"
-            : "qwen_asr_mlx_runner"
+        guard CPUArchitecture.current != .x86_64 else { return nil }
+        let helperName = "qwen_asr_mlx_runner"
         let resourceBundleName = "record-to-text_RecordToTextApp"
         let candidates = [
             Bundle.main.resourceURL?.appendingPathComponent("\(resourceBundleName).bundle"),

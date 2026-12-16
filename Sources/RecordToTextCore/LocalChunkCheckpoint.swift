@@ -1,11 +1,10 @@
 import Foundation
 
-/// Discovery and filesystem rules for resumable local-Qwen chunk checkpoints.
+/// Read-only salvage and legacy V1 detection for local-Qwen checkpoints.
 ///
-/// The Python helper remains responsible for checking the full fingerprint
-/// against the current audio/model/prompt before reusing any text. Swift only
-/// performs a conservative structural check to decide whether the resume UI
-/// should be offered.
+/// Inference and resume exclusively use V2 (`local-checkpoint-v2`). Legacy V1
+/// `chunk-checkpoints/*.chunks.json` directories remain readable only for
+/// R19 protection and manual partial-text salvage through `RecoveryScanner`.
 public enum LocalChunkCheckpoint {
     public static let directoryName = "chunk-checkpoints"
     public static let fileSuffix = ".chunks.json"
@@ -14,25 +13,6 @@ public enum LocalChunkCheckpoint {
         in recoveryDirectory: URL
     ) -> URL {
         recoveryDirectory.appendingPathComponent(directoryName, isDirectory: true)
-    }
-
-    public static func createSecureDirectory(
-        in recoveryDirectory: URL,
-        fileManager: FileManager = .default
-    ) throws -> URL {
-        let checkpointDirectory = directory(in: recoveryDirectory)
-        try fileManager.createDirectory(
-            at: checkpointDirectory,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700]
-        )
-        // createDirectory may reuse an existing directory, so always enforce
-        // the permissions after creation too.
-        try fileManager.setAttributes(
-            [.posixPermissions: 0o700],
-            ofItemAtPath: checkpointDirectory.path
-        )
-        return checkpointDirectory
     }
 
     public static func containsUsableV1Checkpoint(
@@ -51,19 +31,6 @@ public enum LocalChunkCheckpoint {
             url.lastPathComponent.hasSuffix(fileSuffix)
                 && readPayload(url, fileManager: fileManager) != nil
         }
-    }
-
-    public static func containsUsableCheckpoint(
-        in recoveryDirectory: URL,
-        fileManager: FileManager = .default
-    ) -> Bool {
-        containsUsableV1Checkpoint(
-            in: recoveryDirectory,
-            fileManager: fileManager
-        ) || LocalCheckpointValidator.containsUsableCheckpointV2(
-            in: recoveryDirectory,
-            fileManager: fileManager
-        )
     }
 
     private struct Payload: Decodable {

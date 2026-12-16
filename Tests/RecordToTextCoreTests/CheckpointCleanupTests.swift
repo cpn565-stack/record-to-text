@@ -11,7 +11,12 @@ private struct OfflineCleanupCredentials: GoogleAIStudioCredentialStoring {
 @MainActor
 final class CheckpointCleanupTests: XCTestCase {
     static func writeV1(in directory: URL) throws -> URL {
-        let folder = try LocalChunkCheckpoint.createSecureDirectory(in: directory)
+        let folder = LocalChunkCheckpoint.directory(in: directory)
+        try FileManager.default.createDirectory(
+            at: folder,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
         let file = folder.appendingPathComponent("segment-0001-of-0001.chunks.json")
         try Data("""
         {"schemaVersion":1,"fingerprint":"\(String(repeating: "a", count: 64))","totalChunks":2,
@@ -30,28 +35,25 @@ final class CheckpointCleanupTests: XCTestCase {
         return model
     }
 
-    // A build-33 journal may already contain an exact hash for usable JSON. Reconstruct
-    // the old format independently, without opening a new way to approve it in the app.
-    private static func legacyApproval(_ item: RecoveryScanItem) throws -> CleanupDirectory {
-        let directory = URL(fileURLWithPath: item.directoryPath, isDirectory: true)
-        let fm = FileManager.default
-        var fragments: [String] = []
-        func visit(_ url: URL) throws {
-            let attrs = try fm.attributesOfItem(atPath: url.path)
-            let device = try XCTUnwrap(attrs[.systemNumber])
-            let inode = try XCTUnwrap(attrs[.systemFileNumber])
-            fragments.append("\(device):\(inode):\(try LocalSourceVerification.attributeSignature(of: url)):\(url.lastPathComponent)")
-            if attrs[.type] as? FileAttributeType == .typeDirectory {
-                for name in try fm.contentsOfDirectory(atPath: url.path).sorted() {
-                    try visit(url.appendingPathComponent(name))
-                }
-            } else if url.pathExtension == "json" {
-                fragments.append(try FileIntegrity.sha256(of: url))
-            }
+    // Reconstruct a pending CleanupDirectory approval (including one for a protected
+    // checkpoint directory that CleanupDirectory.init? now refuses) to verify replay
+    // never deletes protected directories while still cleaning unreferenced orphans.
+    private static func legacyApproval(
+        _ item: RecoveryScanItem,
+        paths: ApplicationPaths,
+        temp: URL?
+    ) throws -> CleanupDirectory {
+        if let current = CleanupDirectory(item, paths: paths, temp: temp) {
+            return current
         }
-        try visit(directory)
-        let record: [String: Any] = ["path": item.directoryPath, "jobID": directory.lastPathComponent,
-            "kind": "orphaned", "partial": false, "digest": LocalDigest.sha256(fragments.joined(separator: "\u{0}"))]
+        let directory = URL(fileURLWithPath: item.directoryPath, isDirectory: true)
+        let record: [String: Any] = [
+            "path": item.directoryPath,
+            "jobID": directory.lastPathComponent,
+            "kind": "orphaned",
+            "partial": false,
+            "digest": LocalDigest.sha256(item.directoryPath)
+        ]
         return try JSONDecoder().decode(CleanupDirectory.self, from: JSONSerialization.data(withJSONObject: record))
     }
 
@@ -80,7 +82,10 @@ final class CheckpointCleanupTests: XCTestCase {
         try fm.createDirectory(at: orphan, withIntermediateDirectories: true)
         let current = try await model(paths, temp)
         for (directory, _) in checkpoints {
-            XCTAssertTrue(LocalChunkCheckpoint.containsUsableCheckpoint(in: directory))
+            XCTAssertTrue(
+                LocalChunkCheckpoint.containsUsableV1Checkpoint(in: directory)
+                    || LocalCheckpointValidator.containsUsableCheckpointV2(in: directory)
+            )
             for name in [RecoveryScanner.recoveryJSONFileName, RecoveryScanner.partialTranscriptFileName] {
                 XCTAssertFalse(fm.fileExists(atPath: directory.appendingPathComponent(name).path))
             }
@@ -105,7 +110,9 @@ final class CheckpointCleanupTests: XCTestCase {
         guard hashes() == before else { return }
         let leftover = paths.tempRecovery.appendingPathComponent(UUID().uuidString)
         try fm.createDirectory(at: leftover, withIntermediateDirectories: true)
-        let legacy = try RecoveryScanner.scan(paths: paths, systemTempRoot: temp).items.map(legacyApproval)
+        let legacy = try RecoveryScanner.scan(paths: paths, systemTempRoot: temp).items.map {
+            try legacyApproval($0, paths: paths, temp: temp)
+        }
         XCTAssertEqual(legacy.count, checkpoints.count + 1)
         var snapshot = PersistenceSnapshot(revision: 80, jobs: [], recentJobs: [], recentHistoryLimit: 10)
         snapshot.pendingCleanup = CleanupIntent(revision: 80, records: [], remaining: legacy)
@@ -121,7 +128,10 @@ final class CheckpointCleanupTests: XCTestCase {
         print("R19 replay count=\(checkpoints.count) after=\(hashes()) orphan=removed")
         XCTAssertEqual(hashes(), before)
         for (directory, _) in checkpoints {
-            XCTAssertTrue(LocalChunkCheckpoint.containsUsableCheckpoint(in: directory))
+            XCTAssertTrue(
+                LocalChunkCheckpoint.containsUsableV1Checkpoint(in: directory)
+                    || LocalCheckpointValidator.containsUsableCheckpointV2(in: directory)
+            )
             let row = try XCTUnwrap(RecoveryScanner.scan(paths: paths, systemTempRoot: temp).items.first {
                 $0.jobID?.uuidString == directory.lastPathComponent
             })
@@ -314,7 +324,9 @@ final class CheckpointCleanupTests: XCTestCase {
         let ids = (0..<4).map { _ in UUID() }
         let dirs = ids.map { paths.tempRecovery.appendingPathComponent($0.uuidString) }
         for dir in dirs { try fm.createDirectory(at: dir, withIntermediateDirectories: true) }
-        let legacy = try RecoveryScanner.scan(paths: paths, systemTempRoot: temp).items.map(Self.legacyApproval)
+        let legacy = try RecoveryScanner.scan(paths: paths, systemTempRoot: temp).items.map {
+            try Self.legacyApproval($0, paths: paths, temp: temp)
+        }
         let snapshot = JobSnapshot(modelID: "fixture", glossaryID: nil, glossaryName: nil, terms: [], prompt: "",
             outputLocationMode: .fixedDirectory, outputDirectory: root.path, keepRawTranscript: false)
         var child = TranscriptionJob(sourcePath: root.appendingPathComponent("s.wav").path, snapshot: snapshot, stage: .failed)
@@ -341,9 +353,13 @@ final class CheckpointCleanupTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let paths = ApplicationPaths(root: root.appendingPathComponent("support"))
         try paths.createDirectories()
-        try JSONRepository<AppSettings>(url: paths.settings).save(AppSettings(defaultOutputDirectory: root.path))
+        try JSONRepository<AppSettings>(url: paths.settings).save(
+            AppSettings(schemaVersion: 1, defaultOutputDirectory: root.path)
+        )
         let owner = UUID().uuidString
-        let folder = try LocalChunkCheckpoint.createSecureDirectory(in: paths.tempRecovery.appendingPathComponent(owner))
+        let folder = paths.tempRecovery.appendingPathComponent(owner)
+            .appendingPathComponent(LocalChunkCheckpoint.directoryName, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let name = "legacy.chunks.json"
         let bytes = Data(#"{"nested":[{"openAIAPIKey":"synthetic-value","safe":42}]}"#.utf8)
         try bytes.write(to: folder.appendingPathComponent(name))
@@ -354,6 +370,68 @@ final class CheckpointCleanupTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent(name)), bytes)
     }
 
+    func testUpgradeGuardSkipsSchemaBackupWhenAlreadyOnCurrentSchema() throws {
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = ApplicationPaths(root: root.appendingPathComponent("support"))
+        try paths.createDirectories()
+        try JSONRepository<AppSettings>(url: paths.settings).save(AppSettings(defaultOutputDirectory: root.path))
+        try JobPersistenceStore(journalURL: paths.jobJournal).write(
+            .init(revision: 1, jobs: [], recentJobs: [], recentHistoryLimit: 10)
+        )
+        try UpgradeGuard.prepare(paths)
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: paths.root.appendingPathComponent(UpgradeGuard.folder).path)
+        )
+    }
+
+    func testCleanupDirectoryUsesLightweightLstatWithoutReadingFileContents() throws {
+        let fm = FileManager.default
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { try? fm.removeItem(at: root) }
+        let paths = ApplicationPaths(root: root.appendingPathComponent("support"))
+        try paths.createDirectories()
+        let temp = root.appendingPathComponent("temp")
+
+        let jobID = UUID()
+        let dir = paths.tempRecovery.appendingPathComponent(jobID.uuidString)
+        let segments = dir.appendingPathComponent(RecoveryScanner.segmentsDirectoryName, isDirectory: true)
+        try fm.createDirectory(at: segments, withIntermediateDirectories: true)
+        let unreadableText = segments.appendingPathComponent("segment-0001.txt")
+        try Data("cannot-be-read".utf8).write(to: unreadableText)
+        try fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: unreadableText.path)
+        defer { try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: unreadableText.path) }
+
+        let item = RecoveryScanItem(
+            jobID: jobID,
+            location: .tempRecovery,
+            kind: .orphaned,
+            directoryPath: dir.path,
+            summary: "fixture",
+            detail: "fixture",
+            hasNormalizedWAV: false,
+            hasRecoveryJSON: false,
+            hasSegmentManifest: false,
+            recognizedFileNames: [RecoveryScanner.segmentsDirectoryName],
+            unknownEntryNames: []
+        )
+        let approved = try XCTUnwrap(CleanupDirectory(item, paths: paths, temp: temp))
+        XCTAssertTrue(approved.partial, "Unreadable .txt inside segments/ must still mark partial without reading file bytes")
+
+        // Nested directory outside segments/ must be rejected.
+        let unexpectedDir = dir.appendingPathComponent("unexpected-nested", isDirectory: true)
+        try fm.createDirectory(at: unexpectedDir, withIntermediateDirectories: true)
+        XCTAssertNil(CleanupDirectory(item, paths: paths, temp: temp))
+        try fm.removeItem(at: unexpectedDir)
+
+        // Nested directory inside segments/ must be rejected.
+        let nestedInSegments = segments.appendingPathComponent("deep", isDirectory: true)
+        try fm.createDirectory(at: nestedInSegments, withIntermediateDirectories: true)
+        XCTAssertNil(CleanupDirectory(item, paths: paths, temp: temp))
+        try fm.removeItem(at: nestedInSegments)
+        XCTAssertEqual(CleanupDirectory(item, paths: paths, temp: temp)?.partial, true)
+    }
+
     private static func checkBackupRoundTrip(_ paths: ApplicationPaths, checkpoints: [(URL, URL)]) async throws {
         let fm = FileManager.default
         let rollback = ApplicationPaths(root: paths.root.deletingLastPathComponent().appendingPathComponent("rollback"))
@@ -361,8 +439,10 @@ final class CheckpointCleanupTests: XCTestCase {
         for (directory, _) in checkpoints {
             try fm.copyItem(at: directory, to: rollback.tempRecovery.appendingPathComponent(directory.lastPathComponent))
         }
-        try JSONRepository<AppSettings>(url: rollback.settings).save(AppSettings(defaultOutputDirectory: rollback.root.path))
-        let store = JobPersistenceStore(ledgerURL: rollback.jobLedger, recentURL: rollback.recentJobs)
+        try JSONRepository<AppSettings>(url: rollback.settings).save(
+            AppSettings(schemaVersion: 1, defaultOutputDirectory: rollback.root.path)
+        )
+        let store = JobPersistenceStore(journalURL: rollback.jobJournal)
         try store.write(.init(revision: 31, jobs: [], recentJobs: [], recentHistoryLimit: 5))
         try UpgradeGuard.prepare(rollback)
         let index = rollback.root.appendingPathComponent(UpgradeGuard.folder).appendingPathComponent("backup-index.json")
@@ -375,10 +455,13 @@ final class CheckpointCleanupTests: XCTestCase {
         let result = try await ProcessRunner().run(executableURL: URL(fileURLWithPath: "/usr/bin/python3"),
             arguments: [script.path, "--root", rollback.root.path, "--restore"], timeout: 20)
         XCTAssertEqual(result.terminationStatus, 0)
-        XCTAssertEqual(try store.recover(repairOutputs: false)?.revision, 31)
+        XCTAssertEqual(try store.recover()?.revision, 31)
         for (directory, file) in checkpoints {
             let copy = rollback.tempRecovery.appendingPathComponent(directory.lastPathComponent)
-            XCTAssertTrue(LocalChunkCheckpoint.containsUsableCheckpoint(in: copy))
+            XCTAssertTrue(
+                LocalChunkCheckpoint.containsUsableV1Checkpoint(in: copy)
+                    || LocalCheckpointValidator.containsUsableCheckpointV2(in: copy)
+            )
             let relative = file.path.dropFirst(directory.path.count + 1)
             XCTAssertEqual(try FileIntegrity.sha256(of: file), try FileIntegrity.sha256(of: copy.appendingPathComponent(String(relative))))
         }

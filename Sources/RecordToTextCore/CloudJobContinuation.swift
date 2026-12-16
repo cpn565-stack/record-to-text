@@ -163,7 +163,7 @@ public enum CloudJobContinuation {
               parent.failure?.recoveryDirectory == job.resumeFromRecoveryDirectory,
               let directory = paths.managedTempRecoveryDirectory(at: job.resumeFromRecoveryDirectory)
         else { return false }
-        return LocalChunkCheckpoint.containsUsableCheckpoint(in: directory, fileManager: fileManager)
+        return LocalCheckpointValidator.containsUsableCheckpointV2(in: directory, fileManager: fileManager)
     }
 
     public static func cloudResendStatus(
@@ -286,7 +286,7 @@ public enum CloudJobContinuation {
               job.stage == .failed || job.stage == .cancelled || job.stage == .interrupted,
               let recoveryDirectory = job.failure?.recoveryDirectory
         else { return false }
-        return LocalChunkCheckpoint.containsUsableCheckpoint(
+        return LocalCheckpointValidator.containsUsableCheckpointV2(
             in: URL(fileURLWithPath: recoveryDirectory, isDirectory: true),
             fileManager: fileManager
         )

@@ -215,6 +215,29 @@ final class AudioSegmentationTests: XCTestCase {
         )
     }
 
+    func testTranscriptionSourceSliceSplitsRecordingIntoOrderedHalves() {
+        let slices = TranscriptionSourceSlice.splitInHalf(durationSeconds: 7_200)
+        XCTAssertEqual(slices.count, 2)
+        XCTAssertEqual(slices[0].startSeconds, 0)
+        XCTAssertEqual(slices[0].durationSeconds, 3_600)
+        XCTAssertEqual(slices[1].startSeconds, 3_600)
+        XCTAssertEqual(slices[1].durationSeconds, 3_600)
+        XCTAssertEqual(slices[0].endSeconds, slices[1].startSeconds)
+    }
+
+    func testTranscriptionSourceSliceJSONRoundTripAndDisplayName() throws {
+        let slice = TranscriptionSourceSlice(
+            startSeconds: 3_600,
+            durationSeconds: 3_600,
+            partIndex: 2,
+            partCount: 2
+        )
+        let data = try JSONEncoder().encode(slice)
+        let decoded = try JSONDecoder().decode(TranscriptionSourceSlice.self, from: data)
+        XCTAssertEqual(decoded, slice)
+        XCTAssertEqual(slice.displayName, "第 2／2 段")
+    }
+
     private func makeManifest(
         plan: AudioSegmentationPlan
     ) -> AudioSegmentManifest {

@@ -27,11 +27,8 @@ SWIFT_ARGS=(
 
 swift build "${SWIFT_ARGS[@]}" --target RecordToTextCore
 swift build "${SWIFT_ARGS[@]}" --product record-to-text
-swift build "${SWIFT_ARGS[@]}" --product record-to-text-self-test
 swift build "${SWIFT_ARGS[@]}" --product record-to-text-mock-helper
 swift build "${SWIFT_ARGS[@]}" --product record-to-text-pipeline-self-test
-
-swift run "${SWIFT_ARGS[@]}" record-to-text-self-test
 
 PIPELINE_SELF_TEST="${BUILD_DIR}/debug/record-to-text-pipeline-self-test"
 PIPELINE_SCENARIOS=(

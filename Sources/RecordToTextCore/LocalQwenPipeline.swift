@@ -18,7 +18,6 @@ struct LocalQwenPipeline {
         let initialSegmentPlan: AudioSegmentationPlan
         let currentStage: PipelineStageTracker
 
-        var localChunkCheckpointDirectory: URL { LocalChunkCheckpoint.directory(in: localRecoveryDirectory) }
         var normalizedAudioURL: URL { workingDirectory.appendingPathComponent("normalized.wav") }
         var rawTranscriptURL: URL { workingDirectory.appendingPathComponent("raw.txt") }
         var convertedTranscriptURL: URL { workingDirectory.appendingPathComponent("traditional.txt") }
@@ -76,7 +75,6 @@ struct LocalQwenPipeline {
             context: context, segmentPlan: segmentPlan, localPreparation: localPreparation,
             normalizedMeasurement: normalizedMeasurement, update: update
         )
-        _ = try LocalChunkCheckpoint.createSecureDirectory(in: context.localRecoveryDirectory, fileManager: fileManager)
         let v2Plan = try freezePlanIfPrepared(
             context: context, localPreparation: localPreparation, normalizedMeasurement: normalizedMeasurement,
             rootSources: rootSources, rootMeasurementSeconds: rootMeasurementSeconds,
@@ -304,7 +302,6 @@ struct LocalQwenPipeline {
             terms: context.job.snapshot.terms, modelCacheDirectory: paths.models.path,
             offline: context.offline, allowMissingPrompt: context.allowMissingPrompt,
             segmentIndex: segment.index, segmentCount: segmentCount,
-            chunkCheckpointDirectory: context.localChunkCheckpointDirectory.path,
             timeOffsetSeconds: (context.job.sourceSlice?.startSeconds ?? 0) + segment.startSeconds,
             checkpointV2: v2Plan.map { LocalTranscriptMerger.checkpointV2Block(plan: $0, rootOrder: segment.index - 1) }
         )

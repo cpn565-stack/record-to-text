@@ -743,8 +743,9 @@ class RequestValidationTests(unittest.TestCase):
     def test_accepts_a_complete_block(self):
         mlx_runner.validate_checkpoint_v2(self.block())
 
-    def test_absent_block_is_allowed_for_v1_requests(self):
-        mlx_runner.validate_checkpoint_v2(None)
+    def test_absent_block_is_rejected_without_v1_fallback(self):
+        with self.assertRaisesRegex(ValueError, "checkpointV2 is required"):
+            mlx_runner.validate_checkpoint_v2(None)
 
     def test_every_missing_field_is_rejected(self):
         base = self.block()

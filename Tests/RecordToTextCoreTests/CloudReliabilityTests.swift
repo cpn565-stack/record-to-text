@@ -842,6 +842,102 @@ final class GeminiCloudResponseValidationTests: XCTestCase {
         XCTAssertEqual(deleteCount.value, 1)
     }
 
+    func testGoogleAIStudioRejectsInlineAudioPayloadExceeding25MB() async {
+        let config = GoogleAIStudioBackend.Configuration(
+            apiKey: "AIzaTestKey",
+            modelID: "gemini-4-neon",
+            useFilesAPI: false
+        )
+        let backend = GoogleAIStudioBackend(configuration: config)
+        let largeData = Data(count: 25 * 1024 * 1024)
+        do {
+            _ = try await backend.transcribe(audioData: largeData)
+            XCTFail("Expected GoogleAIStudioError.audioPayloadTooLarge")
+        } catch let error as GoogleAIStudioError {
+            guard case .audioPayloadTooLarge = error else {
+                return XCTFail("Unexpected GoogleAIStudioError: \(error)")
+            }
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+    }
+
+    func testPromptFeedbackIntegerBlockReason2MapsToOther() throws {
+        let json: [String: Any] = [
+            "promptFeedback": [
+                "blockReason": 2
+            ],
+            "responseId": "resp-int-other"
+        ]
+        let diagnostics = try XCTUnwrap(
+            GeminiPromptFeedbackParser.diagnosticsIfBlocked(
+                from: json,
+                httpStatusCode: 200
+            )
+        )
+        XCTAssertEqual(diagnostics.blockReason, "OTHER")
+        XCTAssertEqual(diagnostics.responseID, "resp-int-other")
+    }
+
+    func testGeminiTranscriptFinishReasonLowercaseFailClosed() {
+        XCTAssertFalse(GeminiTranscriptFinishReason.allowsUsableText("MAX_TOKENS"))
+        XCTAssertTrue(GeminiTranscriptFinishReason.allowsUsableText("stop"))
+        XCTAssertTrue(GeminiTranscriptFinishReason.isTruncated("max_tokens"))
+        XCTAssertFalse(GeminiTranscriptFinishReason.allowsUsableText("OTHER"))
+        XCTAssertTrue(GeminiTranscriptFinishReason.isSafetyBlock("SAFETY"))
+    }
+
+    func testFallbackFlashOnlyEmptyCandidatesSurfacesEmptyResponse() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AIStudioMockURLProtocol.self]
+        let session = URLSession(configuration: config)
+        let calls = LockedCounter()
+        AIStudioMockURLProtocol.handler = { request in
+            calls.increment()
+            if calls.value <= 4 {
+                let busy = #"{"error":{"code":503,"message":"high demand"}}"#
+                return (
+                    HTTPURLResponse(
+                        url: request.url!,
+                        statusCode: 503,
+                        httpVersion: nil,
+                        headerFields: ["Content-Type": "application/json"]
+                    )!,
+                    Data(busy.utf8)
+                )
+            }
+            return (
+                HTTPURLResponse(
+                    url: request.url!,
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: ["Content-Type": "application/json"]
+                )!,
+                Data(#"{"candidates": []}"#.utf8)
+            )
+        }
+        defer { AIStudioMockURLProtocol.handler = nil; session.invalidateAndCancel() }
+
+        let backend = GoogleAIStudioBackend(
+            networkEnvironment: RecoveryClock().environment(),
+            urlSession: session,
+            configuration: GoogleAIStudioBackend.Configuration(
+                apiKey: "AIzaTestKey",
+                modelID: "gemini-3.7-flash",
+                useFilesAPI: false,
+                fallbackPolicy: .flashOnly
+            )
+        )
+        do {
+            _ = try await backend.transcribe(audioData: Data("small audio".utf8))
+            XCTFail("Expected GoogleAIStudioError.emptyResponse")
+        } catch GoogleAIStudioError.emptyResponse {
+            XCTAssertGreaterThanOrEqual(calls.value, 5)
+        } catch {
+            XCTFail("Expected emptyResponse from fallback model, got: \(error)")
+        }
+    }
+
     private func responseData(
         finishReason: String? = "STOP",
         text: String = "忠實逐字稿"

@@ -266,4 +266,22 @@ final class CloudTranscriptionModelsTests: XCTestCase {
             "完成 9/2"
         )
     }
+
+    func testRecentJobSummaryMarksMissingCompletedOutput() {
+        let summary = RecentJobSummary(
+            id: UUID(),
+            sourcePath: "/tmp/source.m4a",
+            outputPath: "/tmp/output.txt",
+            stage: .completed,
+            startedAt: nil,
+            completedAt: nil,
+            modelID: "mock/model",
+            glossaryName: nil
+        )
+        let existing: Set<String> = ["/tmp/source.m4a"]
+        XCTAssertEqual(
+            summary.fileStatus(fileExists: { existing.contains($0) }),
+            .outputMissing
+        )
+    }
 }

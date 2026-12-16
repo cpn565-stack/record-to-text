@@ -214,7 +214,7 @@ public enum StartupInventory {
 
         var upgradeBlocked = false
         var jobsFailure: String?
-        do { try UpgradeGuard.prepare(paths, backupFor: .astra) } catch {
+        do { try UpgradeGuard.prepare(paths) } catch {
             upgradeBlocked = true
             jobsFailure = error.localizedDescription
             messages.append("保留資料，已停用轉錄及寫入。" + error.localizedDescription)
@@ -271,7 +271,7 @@ public enum StartupInventory {
             settingsBlocked: settingsOutcome.blocked, glossariesBlocked: glossaryOutcome.blocked,
             jobsBlocked: jobLoad.blocked, jobsFailure: jobLoad.failure, jobError: jobLoad.error,
             legacySettingsAPIKey: legacySettingsKey, legacyLedgerAPIKey: legacyLedgerKey,
-            messages: messages, needsPersist: repaired.didInterruptJobs || didRecoverPub
+            messages: messages, needsPersist: !jobLoad.blocked && (repaired.didInterruptJobs || didRecoverPub || jobLoad.migratedFromLegacy)
         )
     }
 
@@ -288,7 +288,8 @@ public enum StartupInventory {
         blocked: Bool,
         failure: String?,
         error: String?,
-        messages: [String]
+        messages: [String],
+        migratedFromLegacy: Bool
     ) {
         var blocked = upgradeBlocked
         var failure = initialFailure
@@ -300,8 +301,7 @@ public enum StartupInventory {
 
         do {
             if blocked { throw CocoaError(.fileReadNoPermission) }
-            recoveredJournal = try JobPersistenceStore(ledgerURL: paths.jobLedger, recentURL: paths.recentJobs)
-                .recover(repairOutputs: false)
+            recoveredJournal = try JobPersistenceStore(journalURL: paths.jobJournal).recover()
             pendingCleanup = recoveredJournal?.pendingCleanup
             revision = recoveredJournal?.revision ?? 0
         } catch {
@@ -313,16 +313,21 @@ public enum StartupInventory {
         }
 
         if let recoveredJournal {
-            return (recoveredJournal.jobs, recoveredJournal.recentJobs, pendingCleanup, revision, blocked, failure, jobError, messages)
+            return (recoveredJournal.jobs, recoveredJournal.recentJobs, pendingCleanup, revision, blocked, failure, jobError, messages, false)
         }
         guard !blocked else {
-            return ([], [], pendingCleanup, revision, blocked, failure, jobError, messages)
+            return ([], [], pendingCleanup, revision, blocked, failure, jobError, messages, false)
+        }
+        let hasLegacyFiles = fileManager.fileExists(atPath: paths.jobLedger.path)
+            || fileManager.fileExists(atPath: paths.recentJobs.path)
+        guard hasLegacyFiles else {
+            return ([], [], pendingCleanup, revision, blocked, failure, jobError, messages, false)
         }
         let recentOutcome = LenientCollectionLoader.loadRecentJobs(at: paths.recentJobs, fileManager: fileManager)
         if let msg = recentOutcome.diagnosticMessage { messages.append(msg) }
         let ledgerOutcome = LenientCollectionLoader.loadJobLedger(at: paths.jobLedger, fileManager: fileManager)
         if let msg = ledgerOutcome.diagnosticMessage { messages.append(msg) }
-        return (ledgerOutcome.value.jobs, recentOutcome.value.jobs, pendingCleanup, revision, blocked, failure, jobError, messages)
+        return (ledgerOutcome.value.jobs, recentOutcome.value.jobs, pendingCleanup, revision, blocked, failure, jobError, messages, true)
     }
 
     private static func normalizedAPIKey(_ value: String?) -> String? {

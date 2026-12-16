@@ -53,7 +53,7 @@ final class AppPersistenceDriver {
         initialRevision: persistenceRevision,
         writer: { [paths, jobLedgerSaveOverride] snapshot in
             try jobLedgerSaveOverride?(JobLedgerCollection(jobs: snapshot.canonical().jobs))
-            try JobPersistenceStore(ledgerURL: paths.jobLedger, recentURL: paths.recentJobs).write(snapshot)
+            try JobPersistenceStore(journalURL: paths.jobJournal).write(snapshot)
             OutputPublicationStore(paths: paths).prune(after: snapshot)
             AstraTurnIndexStore(paths: paths).prune(after: snapshot)
         },
@@ -182,6 +182,7 @@ final class AppPersistenceDriver {
                     if let host = self.host, host.credentialProbe.legacyLedgerCredentialMigrationPending {
                         do {
                             try await coordinator.flush(throughRevision: next.revision)
+                            try self.removeLegacyPlaintextLedgerIfPresent()
                             host.credentialProbe.legacyLedgerCredentialMigrationPending = false
                             host.credentialProbe.clearLegacyCredentialSynchronizationIfFinished()
                         } catch {
@@ -195,6 +196,12 @@ final class AppPersistenceDriver {
         }
         host.refreshQueueSleep()
         return !migrating
+    }
+
+    private func removeLegacyPlaintextLedgerIfPresent() throws {
+        let fileManager = FileManager.default
+        guard fileManager.fileExists(atPath: paths.jobLedger.path) else { return }
+        try fileManager.removeItem(at: paths.jobLedger)
     }
 
     func finishLegacyLedgerMigration() async -> Bool {

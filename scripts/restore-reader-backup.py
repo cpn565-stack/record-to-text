@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify a pre-reader or pre-Astra-v2 backup and optionally restore while stopped."""
+"""Verify a Schema-Backup (or legacy Before-Reader-v1 / Before-Astra-v2) backup and optionally restore while stopped."""
 import argparse
 import ctypes
 import hashlib
@@ -14,11 +14,12 @@ import tempfile
 TOP = {"job-journal.json", "job-journal.previous.json", "settings.json",
        "glossaries.json", "job-ledger.json", "recent-jobs.json"}
 SUBTREES = {"Publication-Receipts", "Temp-Recovery"}
+SUPPORTED_GENERATIONS = {"Schema-Backup", "Before-Astra-v2", "Before-Reader-v1"}
 
 
-def check_fields(value, before_astra=False):
+def check_fields(value, generation="Schema-Backup"):
     services = {"googleAIStudio", "vertexAI", "localQwen"}
-    if before_astra:
+    if generation in {"Schema-Backup", "Before-Astra-v2"}:
         services.add("openAI")
     if isinstance(value, dict):
         for k, v in value.items():
@@ -26,15 +27,15 @@ def check_fields(value, before_astra=False):
                 raise ValueError("Credential in backup")
             if k == "backendType" and v not in services:
                 raise ValueError("Incompatible service in backup")
-            if before_astra and k in {"astraProfile", "astraRequestDigest", "astraPrior", "astraCandidates", "astraIntervals", "termSources"}:
+            if generation == "Before-Astra-v2" and k in {"astraProfile", "astraRequestDigest", "astraPrior", "astraCandidates", "astraIntervals", "termSources"}:
                 raise ValueError("Backup already contains newer transcription state")
-            if before_astra and k == "openAI" and isinstance(v, dict):
+            if generation == "Before-Astra-v2" and k == "openAI" and isinstance(v, dict):
                 if v.get("mode") not in {"gpt-transcribe", "gpt-6.3-astra"} or "references" in v:
                     raise ValueError("Incompatible OpenAI mode in backup")
-            check_fields(v, before_astra)
+            check_fields(v, generation)
     elif isinstance(value, list):
         for item in value:
-            check_fields(item, before_astra)
+            check_fields(item, generation)
 
 
 def load_regular(path):
@@ -43,12 +44,14 @@ def load_regular(path):
     return path.read_bytes()
 
 
-def verify(backup, target=None, *, before_astra=False):
+def verify(backup, target=None, *, expected_generation=None):
     if backup.is_symlink() or not backup.is_dir():
         raise ValueError("Missing or unsafe backup directory")
     info = json.loads(load_regular(backup / "backup-index.json"))
-    generation = "Before-Astra-v2" if before_astra else "Before-Reader-v1"
-    if info.get("generation", "Before-Reader-v1") != generation:
+    generation = info.get("generation", "Before-Reader-v1")
+    if generation not in SUPPORTED_GENERATIONS:
+        raise ValueError("Unsupported backup generation")
+    if expected_generation is not None and generation != expected_generation:
         raise ValueError("Backup belongs to a different upgrade")
     files = info["files"]
     if (info["version"] != 1 or info["incomplete"] is not False
@@ -66,7 +69,7 @@ def verify(backup, target=None, *, before_astra=False):
         if hashlib.sha256(data).hexdigest() != digest:
             raise ValueError("Checksum mismatch")
         if part.suffix == ".json":
-            check_fields(json.loads(data), before_astra)
+            check_fields(json.loads(data), generation)
         if target is not None:
             dest = target / part
             dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -77,10 +80,28 @@ def verify(backup, target=None, *, before_astra=False):
     return len(files)
 
 
+def resolve_backup_directory(root: Path, args: argparse.Namespace) -> tuple[Path, str]:
+    if args.backup:
+        name = args.backup
+        if name not in SUPPORTED_GENERATIONS:
+            raise ValueError("Unsupported backup directory name")
+        return root / name, name
+    if args.before_astra:
+        return root / "Before-Astra-v2", "Before-Astra-v2"
+    schema_backup = root / "Schema-Backup"
+    if schema_backup.exists():
+        return schema_backup, "Schema-Backup"
+    legacy_reader = root / "Before-Reader-v1"
+    if legacy_reader.exists():
+        return legacy_reader, "Before-Reader-v1"
+    return schema_backup, "Schema-Backup"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True, help="Explicit absolute Application Support root")
-    parser.add_argument("--before-astra", action="store_true", help="Use the separate backup for reverting to build 34/35")
+    parser.add_argument("--backup", type=str, default=None, help="Explicit backup folder name (Schema-Backup, Before-Astra-v2, Before-Reader-v1)")
+    parser.add_argument("--before-astra", action="store_true", help="Use the legacy Before-Astra-v2 backup directory")
     parser.add_argument("--restore", action="store_true", help="Swap after verifying, only with the app closed")
     args = parser.parse_args()
     if not args.root.is_absolute() or args.root.is_symlink():
@@ -89,8 +110,8 @@ def main():
     if root == Path("/") or root == Path.home() or not root.is_dir() or root.stat().st_uid != os.getuid():
         raise ValueError("Invalid support directory")
     os.umask(0o077)
-    backup = root / ("Before-Astra-v2" if args.before_astra else "Before-Reader-v1")
-    print("Verified files:", verify(backup, before_astra=args.before_astra))
+    backup, expected_generation = resolve_backup_directory(root, args)
+    print("Verified files:", verify(backup, expected_generation=expected_generation))
     if not args.restore:
         print("Dry run. No files changed.")
         return
@@ -99,7 +120,7 @@ def main():
         raise ValueError("Quit the app on macOS before restoring")
     stage = Path(tempfile.mkdtemp(prefix=root.name + ".after-reader-", dir=root.parent))
     try:
-        verify(backup, stage, before_astra=args.before_astra)
+        verify(backup, stage, expected_generation=expected_generation)
         # Preserve the complete newer directory tree under the unique sibling name.
         swap = ctypes.CDLL(None, use_errno=True).renamex_np
         swap.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)

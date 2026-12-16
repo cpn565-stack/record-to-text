@@ -560,4 +560,55 @@ extension VertexAIGeminiBackendTests {
         }
         XCTAssertEqual(networkRequests, 0)
     }
+
+    func testStreamingHTTP503RetriesAndSucceedsWithSSE() async throws {
+        var generateCalls = 0
+        MockURLProtocol.requestHandler = { request in
+            let urlString = request.url?.absoluteString ?? ""
+            if urlString.contains(":streamGenerateContent?alt=sse") {
+                generateCalls += 1
+                if generateCalls == 1 {
+                    let busy = #"{"error":{"code":503,"message":"overloaded"}}"#
+                    return (
+                        HTTPURLResponse(
+                            url: request.url!,
+                            statusCode: 503,
+                            httpVersion: nil,
+                            headerFields: ["Content-Type": "application/json"]
+                        )!,
+                        Data(busy.utf8)
+                    )
+                }
+                let responseSSE = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Vertex 重試後成功的逐字稿\"}],\"role\":\"model\"},\"finishReason\":\"STOP\"}]}\n\n"
+                return (
+                    HTTPURLResponse(
+                        url: request.url!,
+                        statusCode: 200,
+                        httpVersion: nil,
+                        headerFields: ["Content-Type": "text/event-stream"]
+                    )!,
+                    Data(responseSSE.utf8)
+                )
+            }
+            return (
+                HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: [:])!,
+                Data("{}".utf8)
+            )
+        }
+
+        let backend = VertexAIGeminiBackend(
+            networkEnvironment: RecoveryClock().environment(),
+            authService: GCloudAuthService(customGCloudPath: fakeGCloudURL.path),
+            urlSession: mockSession,
+            configuration: VertexAIGeminiBackend.Configuration(
+                projectID: "retry-proj",
+                location: "global",
+                modelID: "gemini-3.7-flash",
+                gcsBucket: nil
+            )
+        )
+        let transcript = try await backend.transcribe(audioData: Data("small audio".utf8))
+        XCTAssertTrue(transcript.contains("Vertex 重試後成功的逐字稿"))
+        XCTAssertEqual(generateCalls, 2)
+    }
 }

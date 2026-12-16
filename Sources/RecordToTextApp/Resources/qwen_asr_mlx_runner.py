@@ -10,7 +10,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import gc
-import hashlib
 import importlib.metadata
 import inspect
 import json
@@ -173,14 +172,13 @@ def validate_request(request: dict[str, Any]) -> None:
 
 
 def validate_checkpoint_v2(block: Any) -> None:
-    """Reject a partially populated v2 coordinate block.
+    """Require a complete v2 coordinate block for every MLX transcription request.
 
-    Swift sends every coordinate or none. Accepting a half-present block would
-    let the helper mix v2 evidence with index-derived guesses, which is exactly
-    the ambiguity the contract exists to remove.
+    Swift sends every coordinate in checkpointV2. Legacy v1 chunk checkpoints
+    are retired and must never be used as a fallback.
     """
     if block is None:
-        return
+        raise ValueError("checkpointV2 is required")
     if not isinstance(block, dict):
         raise ValueError("checkpointV2 must be an object")
 
@@ -308,168 +306,6 @@ def atomic_write_text(text: str, destination: Path) -> None:
         except FileNotFoundError:
             pass
         raise
-
-
-def chunk_checkpoint_path(output: Path, request: dict[str, Any]) -> Path:
-    directory_value = request.get("chunkCheckpointDirectory")
-    if isinstance(directory_value, str) and directory_value.strip():
-        directory = Path(directory_value)
-        filename = (
-            f"segment-{int(request.get('segmentIndex', 1)):04d}-"
-            f"of-{int(request.get('segmentCount', 1)):04d}.chunks.json"
-        )
-        return directory / filename
-    return output.with_name(f"{output.name}.chunks.json")
-
-
-def chunk_checkpoint_fingerprint(
-    request: dict[str, Any],
-    *,
-    audio_length: int,
-    sample_rate: int,
-    total_chunks: int,
-    chunk_duration: float,
-) -> str:
-    payload = {
-        "audioLength": audio_length,
-        "sampleRate": sample_rate,
-        "totalChunks": total_chunks,
-        "chunkDurationSeconds": chunk_duration,
-        "modelID": request.get("modelID"),
-        "modelRevision": request.get("modelRevision"),
-        "maximumTokens": request.get("maximumTokens"),
-        "prompt": request.get("prompt"),
-        "terms": request.get("terms"),
-    }
-    encoded = json.dumps(
-        payload,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
-
-
-def render_timed_transcript(
-    completed_chunks: list[dict[str, Any]],
-    *,
-    samples_per_chunk: int,
-    sample_rate: int,
-    audio_length: int,
-    time_offset: float,
-) -> str:
-    """Group the existing 120-second chunks into ten-minute TXT sections.
-
-    Checkpoints keep their original plain text; timing is reconstructed from
-    sample positions on both fresh runs and resumes. These are audio-window
-    boundaries, not sentence alignment. A partial draft ends at its last
-    completed chunk, and a short final section ends at the actual audio end.
-    """
-    def timestamp(seconds: float) -> str:
-        whole_seconds = int(seconds)
-        hours, remainder = divmod(whole_seconds, 3600)
-        minutes, seconds = divmod(remainder, 60)
-        return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
-
-    sections: list[str] = []
-    parts: list[str] = []
-    section_bucket: int | None = None
-    section_start = section_end = 0
-
-    def flush() -> None:
-        text = join_transcript_parts(parts)
-        # A heading must never turn an empty ASR result into a valid transcript.
-        if text:
-            start = timestamp(time_offset + section_start / sample_rate)
-            end = timestamp(time_offset + section_end / sample_rate)
-            sections.append(f"[{start} - {end}]\n\n{text}")
-
-    for chunk in completed_chunks:
-        start = chunk["index"] * samples_per_chunk
-        end = min(start + samples_per_chunk, audio_length)
-        bucket = start // (600 * sample_rate)
-        if bucket != section_bucket:
-            flush()
-            parts = []
-            section_start = start
-            section_bucket = bucket
-        section_end = end
-        parts.append(chunk["text"])
-    flush()
-    return "\n\n".join(sections)
-
-
-def write_chunk_checkpoint(
-    destination: Path,
-    *,
-    fingerprint: str,
-    total_chunks: int,
-    completed_chunks: list[dict[str, Any]],
-) -> None:
-    atomic_write_text(
-        json.dumps(
-            {
-                "schemaVersion": 1,
-                "fingerprint": fingerprint,
-                "totalChunks": total_chunks,
-                "completedChunks": completed_chunks,
-            },
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        ),
-        destination,
-    )
-
-
-def load_chunk_checkpoint(
-    source: Path,
-    *,
-    fingerprint: str,
-    total_chunks: int,
-) -> list[dict[str, Any]]:
-    if not source.is_file():
-        return []
-    try:
-        payload = json.loads(source.read_text(encoding="utf-8"))
-    except Exception as error:
-        emit(
-            "warning",
-            code="chunk_checkpoint_invalid",
-            message=f"內部 chunk checkpoint 無法讀取，將從頭處理本段：{exception_details(error)}",
-        )
-        return []
-    if (
-        not isinstance(payload, dict)
-        or payload.get("schemaVersion") != 1
-        or payload.get("fingerprint") != fingerprint
-        or payload.get("totalChunks") != total_chunks
-    ):
-        emit(
-            "warning",
-            code="chunk_checkpoint_incompatible",
-            message="內部 chunk checkpoint 與目前音訊／模型／Prompt 不相容，將從頭處理本段。",
-        )
-        return []
-    completed = payload.get("completedChunks")
-    if not isinstance(completed, list) or len(completed) > total_chunks:
-        return []
-    validated: list[dict[str, Any]] = []
-    for expected_index, item in enumerate(completed):
-        if (
-            not isinstance(item, dict)
-            or item.get("index") != expected_index
-            or not isinstance(item.get("text"), str)
-            or not isinstance(item.get("containsSkippedAudio"), bool)
-        ):
-            emit(
-                "warning",
-                code="chunk_checkpoint_invalid",
-                message="內部 chunk checkpoint 順序或內容無效，將從頭處理本段。",
-            )
-            return []
-        validated.append(item)
-    return validated
 
 
 def configure_environment(request: dict[str, Any]) -> None:
@@ -999,6 +835,55 @@ def transcribe_v2(
     )
 
 
+def _prepare_generation_arguments(
+    request: dict[str, Any],
+    supports_system_prompt: bool,
+    supports_context: bool,
+) -> tuple[dict[str, Any], str, list[Any]]:
+    terms = request.get("terms") or []
+    allow_missing = bool(request.get("allowMissingPrompt", False))
+    prompt = request.get("prompt") or ""
+    if terms and not (supports_system_prompt or supports_context) and not allow_missing:
+        emit(
+            "error",
+            code="glossary_not_supported",
+            message="目前 MLX-Audio 後端不支援專有名詞提示。",
+            recoverable=True,
+        )
+        raise SystemExit(2)
+
+    generation_arguments: dict[str, Any] = {
+        "language": request.get("language") or "Chinese",
+        "max_tokens": int(request.get("maximumTokens", 16_384)),
+        "verbose": False,
+    }
+    if prompt and supports_system_prompt:
+        generation_arguments["system_prompt"] = prompt
+    elif prompt and supports_context:
+        generation_arguments["context"] = prompt
+    elif terms:
+        emit(
+            "warning",
+            code="glossary_ignored_by_user",
+            message="使用者已明確允許不套用專有名詞提示。",
+        )
+
+    effective_channel = resolve_prompt_channel(
+        prompt,
+        supports_system_prompt,
+        supports_context,
+    )
+    declared_block = request.get("checkpointV2") or {}
+    declared_channel = declared_block.get("promptChannel")
+    if declared_channel is not None and declared_channel != effective_channel:
+        raise CheckpointContractError(
+            "local_identity_mismatch",
+            f"checkpoint 宣告的 prompt channel 為 {declared_channel}，"
+            f"但本次實際可用的是 {effective_channel}；拒絕以不同條件沿用既有結果。",
+        )
+    return generation_arguments, prompt, terms
+
+
 def transcribe(request: dict[str, Any]) -> None:
     validate_request(request)
     configure_environment(request)
@@ -1030,260 +915,41 @@ def transcribe(request: dict[str, Any]) -> None:
         supportsContext=supports_context,
     )
 
-    prompt = request.get("prompt") or ""
-    if terms and not (supports_system_prompt or supports_context) and not allow_missing:
-        emit(
-            "error",
-            code="glossary_not_supported",
-            message="目前 MLX-Audio 後端不支援專有名詞提示。",
-            recoverable=True,
-        )
-        raise SystemExit(2)
-
-    generation_arguments: dict[str, Any] = {
-        "language": request.get("language") or "Chinese",
-        "max_tokens": int(request.get("maximumTokens", 16_384)),
-        "verbose": False,
-    }
-    if prompt and supports_system_prompt:
-        generation_arguments["system_prompt"] = prompt
-    elif prompt and supports_context:
-        generation_arguments["context"] = prompt
-    elif terms:
-        emit(
-            "warning",
-            code="glossary_ignored_by_user",
-            message="使用者已明確允許不套用專有名詞提示。",
-        )
-
-    # A v2 checkpoint froze the prompt channel along with every other inference
-    # input. If the loaded model routes the prompt somewhere else, the persisted
-    # leaves were produced under different conditions and must not be reused.
-    effective_channel = resolve_prompt_channel(
-        prompt,
+    generation_arguments, prompt, terms = _prepare_generation_arguments(
+        request,
         supports_system_prompt,
         supports_context,
     )
-    declared_block = request.get("checkpointV2") or {}
-    declared_channel = declared_block.get("promptChannel")
-    if declared_channel is not None and declared_channel != effective_channel:
-        raise CheckpointContractError(
-            "local_identity_mismatch",
-            f"checkpoint 宣告的 prompt channel 為 {declared_channel}，"
-            f"但本次實際可用的是 {effective_channel}；拒絕以不同條件沿用既有結果。",
-        )
 
     emit("stage", value="transcribing")
     started = time.monotonic()
-    # Default 120s: dense Chinese meetings can fill 16k tokens even in 5 minutes.
-    chunk_duration = float(request.get("chunkDurationSeconds", 120))
     sample_rate = int(getattr(model, "sample_rate", 16000))
     maximum_tokens = int(generation_arguments["max_tokens"])
-    # Do not split below this when retrying after token-limit hits.
     min_split_seconds = 30.0
 
     with contextlib.redirect_stdout(sys.stderr):
         audio = load_audio(request["audioPath"])
 
-    v2_block = request.get("checkpointV2")
-    if v2_block:
-        if sample_rate != int(v2_block["sampleRate"]):
-            raise CheckpointContractError(
-                "local_pcm_mismatch",
-                f"模型 sample rate {sample_rate} 與 checkpoint 記錄的 "
-                f"{int(v2_block['sampleRate'])} 不符；座標換算會錯位。",
-            )
-        transcribe_v2(
-            request=request,
-            block=v2_block,
-            model=model,
-            generation_arguments=generation_arguments,
-            sample_rate=sample_rate,
-            maximum_tokens=maximum_tokens,
-            min_split_seconds=min_split_seconds,
-            audio=audio,
-            prompt=prompt,
-            terms=terms,
-            output=Path(request["outputPath"]),
-            started=started,
+    v2_block = request["checkpointV2"]
+    if sample_rate != int(v2_block["sampleRate"]):
+        raise CheckpointContractError(
+            "local_pcm_mismatch",
+            f"模型 sample rate {sample_rate} 與 checkpoint 記錄的 "
+            f"{int(v2_block['sampleRate'])} 不符；座標換算會錯位。",
         )
-        return
-
-    samples_per_chunk = max(int(chunk_duration * sample_rate), sample_rate)
-    audio_length = len(audio)
-    total_chunks = max(1, (audio_length + samples_per_chunk - 1) // samples_per_chunk)
-    output = Path(request["outputPath"])
-    transcript = TranscriptAccumulator(
+    transcribe_v2(
+        request=request,
+        block=v2_block,
+        model=model,
+        generation_arguments=generation_arguments,
+        sample_rate=sample_rate,
+        maximum_tokens=maximum_tokens,
+        min_split_seconds=min_split_seconds,
+        audio=audio,
         prompt=prompt,
         terms=terms,
-        emit=emit,
-    )
-    checkpoint = chunk_checkpoint_path(output, request)
-    checkpoint_fingerprint = chunk_checkpoint_fingerprint(
-        request,
-        audio_length=audio_length,
-        sample_rate=sample_rate,
-        total_chunks=total_chunks,
-        chunk_duration=chunk_duration,
-    )
-    completed_chunks = load_chunk_checkpoint(
-        checkpoint,
-        fingerprint=checkpoint_fingerprint,
-        total_chunks=total_chunks,
-    )
-    for item in completed_chunks:
-        transcript.record_checkpoint_text(
-            item["text"],
-            contains_skipped_audio=item["containsSkippedAudio"],
-        )
-    starting_chunk = len(completed_chunks)
-    if starting_chunk > 0:
-        emit(
-            "log",
-            level="info",
-            message=(
-                f"已驗證內部 chunk checkpoint，沿用前 {starting_chunk}/{total_chunks} 塊；"
-                "不重新推論已完成音訊。"
-            ),
-        )
-
-    def rendered_text() -> str:
-        return render_timed_transcript(
-            completed_chunks,
-            samples_per_chunk=samples_per_chunk,
-            sample_rate=sample_rate,
-            audio_length=audio_length,
-            time_offset=float(request.get("timeOffsetSeconds", 0)),
-        )
-
-    def preserve_partial_output() -> None:
-        partial_text = rendered_text()
-        if not partial_text:
-            return
-        partial_output = output.with_name(f"{output.name}.partial.txt")
-        try:
-            atomic_write_text(partial_text, partial_output)
-        except Exception as error:
-            emit(
-                "warning",
-                code="partial_output_write_failed",
-                message=f"無法保存未完成草稿：{exception_details(error)}",
-            )
-            return
-        emit(
-            "log",
-            level="warning",
-            message=f"已保留本段未完成草稿：{partial_output}",
-        )
-
-    emit(
-        "log",
-        level="info",
-        message=(
-            f"本段音訊約 {audio_length / sample_rate:.0f} 秒，"
-            f"內部以 {chunk_duration:.0f} 秒切成 {total_chunks} 塊，"
-            f"每塊 max_tokens={maximum_tokens}；"
-            f"若頂滿 token 會自動對半再切（最短約 {min_split_seconds:.0f} 秒）；"
-            "最短片段仍頂滿時會標記缺口並繼續。"
-        ),
-    )
-
-    def generate_with_redirect(span: Any) -> Any:
-        # Keep MLX/native stdout away from the JSONL event stream.
-        with contextlib.redirect_stdout(sys.stderr):
-            return model.generate(span, **generation_arguments)
-
-    try:
-        for index in range(starting_chunk, total_chunks):
-            start = index * samples_per_chunk
-            end = min((index + 1) * samples_per_chunk, audio_length)
-            chunk = audio[start:end]
-            emit(
-                "progress",
-                current=index,
-                total=total_chunks,
-                unit="chunks",
-            )
-            chunk_transcript = TranscriptAccumulator(
-                prompt=prompt,
-                terms=terms,
-                emit=emit,
-            )
-            generate_span_with_token_guard(
-                model,
-                chunk,
-                generation_arguments=generation_arguments,
-                sample_rate=sample_rate,
-                maximum_tokens=maximum_tokens,
-                label=f"第 {index + 1}/{total_chunks} 內部塊",
-                emit=emit,
-                heartbeat_factory=heartbeat,
-                generate=generate_with_redirect,
-                on_leaf_complete=chunk_transcript.record_completed_text,
-                on_leaf_skipped=chunk_transcript.record_skipped_span,
-                min_split_seconds=min_split_seconds,
-                max_depth=6,
-            )
-            if chunk_transcript.has_prompt_echo_only_chunk:
-                transcript.mark_prompt_echo_only()
-                preserve_partial_output()
-                emit(
-                    "error",
-                    code="prompt_echo_only",
-                    message="模型只回吐了送入的 Prompt／詞庫，沒有產生可用逐字稿。",
-                    recoverable=True,
-                )
-                raise SystemExit(2)
-            transcript.record_checkpoint_text(
-                chunk_transcript.text,
-                contains_skipped_audio=chunk_transcript.contains_skipped_audio,
-            )
-            completed_chunks.append(
-                {
-                    "index": index,
-                    "text": chunk_transcript.text,
-                    "containsSkippedAudio":
-                        chunk_transcript.contains_skipped_audio,
-                }
-            )
-            write_chunk_checkpoint(
-                checkpoint,
-                fingerprint=checkpoint_fingerprint,
-                total_chunks=total_chunks,
-                completed_chunks=completed_chunks,
-            )
-            emit(
-                "progress",
-                current=index + 1,
-                total=total_chunks,
-                unit="chunks",
-            )
-    except Exception:
-        preserve_partial_output()
-        raise
-
-    if transcript.has_prompt_echo_only_chunk:
-        preserve_partial_output()
-        emit(
-            "error",
-            code="prompt_echo_only",
-            message="模型只回吐了送入的 Prompt／詞庫，沒有產生可用逐字稿。",
-            recoverable=True,
-        )
-        raise SystemExit(2)
-
-    text = rendered_text()
-
-    atomic_write_text(text, output)
-    try:
-        output.with_name(f"{output.name}.partial.txt").unlink()
-    except FileNotFoundError:
-        pass
-    emit(
-        "completed",
-        outputPath=str(output),
-        durationSeconds=time.monotonic() - started,
-        containsSkippedAudio=transcript.contains_skipped_audio,
+        output=Path(request["outputPath"]),
+        started=started,
     )
 
 

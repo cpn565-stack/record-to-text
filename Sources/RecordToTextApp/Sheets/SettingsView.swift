@@ -1033,7 +1033,7 @@ private struct SettingsContentView: View {
 
             if CPUArchitecture.current == .x86_64 {
                 Label(
-                    "Intel CPU backend 尚未完成實機驗證，目前為 Experimental。",
+                    "本機 Qwen 僅支援 Apple Silicon（MLX）。",
                     systemImage: "exclamationmark.triangle.fill"
                 )
                 .font(.caption)

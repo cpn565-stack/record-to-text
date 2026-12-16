@@ -69,7 +69,6 @@ final class OptimizationSpec20261208Batch2Tests: XCTestCase {
 
         // Before any leaf completes: not usable yet.
         XCTAssertFalse(LocalCheckpointValidator.containsUsableCheckpointV2(in: recoveryDir))
-        XCTAssertFalse(LocalChunkCheckpoint.containsUsableCheckpoint(in: recoveryDir))
 
         // Commit 1 completed leaf + 1 pending leaf in root state.
         let completedText = "第一葉完成內容"
@@ -116,7 +115,6 @@ final class OptimizationSpec20261208Batch2Tests: XCTestCase {
         try AtomicFileWriter.write(try JSONEncoder().encode(rootState), to: layout.stateURL(rootID: rootPlan.rootID))
 
         XCTAssertTrue(LocalCheckpointValidator.containsUsableCheckpointV2(in: recoveryDir))
-        XCTAssertTrue(LocalChunkCheckpoint.containsUsableCheckpoint(in: recoveryDir))
         XCTAssertFalse(LocalChunkCheckpoint.containsUsableV1Checkpoint(in: recoveryDir))
         XCTAssertNil(LocalCheckpointValidator.detectLegacyV1(in: recoveryDir))
 
@@ -283,7 +281,7 @@ final class OptimizationSpec20261208Batch2Tests: XCTestCase {
         let recoveryDir = paths.tempRecovery.appendingPathComponent(job1.id.uuidString, isDirectory: true)
         XCTAssertTrue(FileManager.default.fileExists(atPath: recoveryDir.appendingPathComponent("local-checkpoint-v2").path),
                       "Cancelling mid-v2 must preserve local-checkpoint-v2")
-        XCTAssertTrue(LocalChunkCheckpoint.containsUsableCheckpoint(in: recoveryDir))
+        XCTAssertTrue(LocalCheckpointValidator.containsUsableCheckpointV2(in: recoveryDir))
 
         // Verify mismatched inference identity still throws frozenIdentityChanged.
         let layout = LocalCheckpointLayout(recoveryDirectory: recoveryDir)

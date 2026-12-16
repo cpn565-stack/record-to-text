@@ -1,25 +1,32 @@
+import Darwin
 import Foundation
 
-/// Runs before startup repair or the first writer. The old application never
-/// opens the upgraded tree during rollback.
+/// Runs before startup repair or the first writer.
+///
+/// Validates persisted files against unknown future schemas/backends and creates
+/// a single on-demand `Schema-Backup/` only when an actual schema upgrade or
+/// legacy dual-file ledger migration is about to occur. Existing legacy backup
+/// folders (`Before-Reader-v1`, `Before-Astra-v2`) are never removed.
 public enum UpgradeGuard {
-    public enum Backup: String, Sendable {
-        case reader = "Before-Reader-v1"
-        case astra = "Before-Astra-v2"
+    public static let folder = "Schema-Backup"
+
+    private static var targetSchemaVersions: [String: Int] {
+        [
+            "settings": AppSettings.currentSchemaVersion,
+            "jobJournal": PersistenceSnapshot.currentSchemaVersion
+        ]
     }
 
-    public static let folder = Backup.reader.rawValue
-
-    public static func prepare(_ paths: ApplicationPaths, backupFor generation: Backup = .reader) throws {
+    public static func prepare(_ paths: ApplicationPaths) throws {
         let fm = FileManager.default
-        let backup = paths.root.appendingPathComponent(generation.rawValue)
-        let journal = paths.root.appendingPathComponent("job-journal.json")
-        let previous = paths.root.appendingPathComponent("job-journal.previous.json")
-        let main = [paths.settings, paths.jobLedger, paths.recentJobs, paths.glossaries, journal]
+        let backup = paths.root.appendingPathComponent(folder)
+        let main = [paths.settings, paths.jobLedger, paths.recentJobs, paths.glossaries, paths.jobJournal]
 
         try validateExistingStateFiles(main, paths: paths, fileManager: fm)
-        guard !fm.fileExists(atPath: backup.path),
-              main.contains(where: { fm.fileExists(atPath: $0.path) }) else {
+        guard needsSchemaMigration(paths: paths, fileManager: fm) else {
+            return
+        }
+        guard !hasCompletedBackup(at: backup, fileManager: fm) else {
             return
         }
 
@@ -27,7 +34,65 @@ public enum UpgradeGuard {
         try fm.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? fm.removeItem(at: staging) }
 
-        var entries = main + [previous]
+        let entries = try collectBackupEntries(main: main, paths: paths, fileManager: fm)
+        try writeBackupEntries(entries, paths: paths, staging: staging, fileManager: fm)
+        try replaceBackupDirectory(from: staging, to: backup, fileManager: fm)
+    }
+
+    private static func needsSchemaMigration(
+        paths: ApplicationPaths,
+        fileManager fm: FileManager
+    ) -> Bool {
+        let hasLegacyLedger = fm.fileExists(atPath: paths.jobLedger.path)
+            || fm.fileExists(atPath: paths.recentJobs.path)
+        if !fm.fileExists(atPath: paths.jobJournal.path), hasLegacyLedger {
+            return true
+        }
+
+        let versionedFiles: [(url: URL, currentVersion: Int)] = [
+            (paths.settings, AppSettings.currentSchemaVersion),
+            (paths.jobJournal, PersistenceSnapshot.currentSchemaVersion)
+        ]
+        for (url, currentVersion) in versionedFiles where fm.fileExists(atPath: url.path) {
+            guard let bytes = try? Data(contentsOf: url),
+                  let object = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any]
+            else {
+                continue
+            }
+            let storedVersion = (object["schemaVersion"] as? Int) ?? 1
+            if storedVersion < currentVersion {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func hasCompletedBackup(at backup: URL, fileManager fm: FileManager) -> Bool {
+        let indexURL = backup.appendingPathComponent("backup-index.json")
+        guard fm.fileExists(atPath: indexURL.path),
+              let data = try? Data(contentsOf: indexURL),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              (object["version"] as? Int) == 1,
+              (object["incomplete"] as? Bool) == false,
+              (object["generation"] as? String) == folder,
+              let storedTargets = object["targetSchemaVersions"] as? [String: Int],
+              storedTargets == targetSchemaVersions
+        else {
+            return false
+        }
+        return true
+    }
+
+    private static func collectBackupEntries(
+        main: [URL],
+        paths: ApplicationPaths,
+        fileManager fm: FileManager
+    ) throws -> [URL] {
+        var entries = main
+        let previousJournal = paths.root.appendingPathComponent("job-journal.previous.json")
+        if fm.fileExists(atPath: previousJournal.path) {
+            entries.append(previousJournal)
+        }
         for root in [paths.tempRecovery, paths.root.appendingPathComponent("Publication-Receipts")]
         where fm.fileExists(atPath: root.path) {
             guard try root.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == false else {
@@ -49,9 +114,27 @@ public enum UpgradeGuard {
             }
             if let failure { throw failure }
         }
+        return entries
+    }
 
-        try writeBackupEntries(entries, paths: paths, staging: staging, generation: generation, fileManager: fm)
-        try fm.moveItem(at: staging, to: backup)
+    private static func replaceBackupDirectory(
+        from staging: URL,
+        to backup: URL,
+        fileManager fm: FileManager
+    ) throws {
+        if !fm.fileExists(atPath: backup.path) {
+            try fm.moveItem(at: staging, to: backup)
+            return
+        }
+        let swapResult: Int32 = staging.withUnsafeFileSystemRepresentation { src in
+            backup.withUnsafeFileSystemRepresentation { dst in
+                guard let src, let dst else { return -1 }
+                return Darwin.renamex_np(src, dst, UInt32(RENAME_SWAP))
+            }
+        }
+        guard swapResult == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
     }
 
     private static func validateExistingStateFiles(
@@ -65,10 +148,16 @@ public enum UpgradeGuard {
             }
             let bytes = try Data(contentsOf: url)
             guard let object = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any] else { continue }
-            // Compatibility views are v2 even when the canonical journal is v1.
-            let maximum = url == paths.settings
-                ? AppSettings.currentSchemaVersion
-                : [paths.jobLedger, paths.recentJobs].contains(url) ? 2 : 1
+            let maximum: Int
+            if url == paths.settings {
+                maximum = AppSettings.currentSchemaVersion
+            } else if url == paths.jobJournal {
+                maximum = PersistenceSnapshot.currentSchemaVersion
+            } else if [paths.jobLedger, paths.recentJobs].contains(url) {
+                maximum = 2
+            } else {
+                maximum = 1
+            }
             if let raw = object["schemaVersion"] {
                 guard let version = raw as? Int, (1...maximum).contains(version) else {
                     throw CloudResumeCheckpointError.incompatibleRecovery(
@@ -104,7 +193,6 @@ public enum UpgradeGuard {
         _ entries: [URL],
         paths: ApplicationPaths,
         staging: URL,
-        generation: Backup,
         fileManager fm: FileManager
     ) throws {
         var removedCredential = false
@@ -137,6 +225,7 @@ public enum UpgradeGuard {
             }
             let relative = source.dropFirst(base.count)
             let destination = relative.reduce(staging) { $0.appendingPathComponent($1) }
+            try ensurePrivateParentDirectories(of: destination, inside: staging, fileManager: fm)
             let data = try Data(contentsOf: url)
             if url.pathExtension == "json" {
                 guard let json = try? JSONSerialization.jsonObject(with: data) else {
@@ -165,10 +254,30 @@ public enum UpgradeGuard {
                 "version": 1,
                 "files": checksums,
                 "incomplete": incomplete,
-                "generation": generation.rawValue
+                "generation": folder,
+                "targetSchemaVersions": targetSchemaVersions
             ],
             options: [.sortedKeys]
         )
         try AtomicFileWriter.writeNew(manifest, to: staging.appendingPathComponent("backup-index.json"))
+    }
+
+    private static func ensurePrivateParentDirectories(
+        of destination: URL,
+        inside staging: URL,
+        fileManager fm: FileManager
+    ) throws {
+        let parent = destination.deletingLastPathComponent()
+        guard parent.path != staging.path else { return }
+        try fm.createDirectory(
+            at: parent,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        var current = parent
+        while current.path.hasPrefix(staging.path), current.path != staging.path {
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: current.path)
+            current = current.deletingLastPathComponent()
+        }
     }
 }

@@ -303,11 +303,11 @@ final class RecoveryCleanupController: ObservableObject {
         pendingCleanup = intent
         host.mutateJobs { $0.removeAll { remove.contains($0.id) } }
         host.mutateRecentJobs { $0.removeAll { remove.contains($0.id) } }
-        let store = JobPersistenceStore(ledgerURL: paths.jobLedger, recentURL: paths.recentJobs)
+        let store = JobPersistenceStore(journalURL: paths.jobJournal)
         do {
             guard host.persistJobs() else { throw CocoaError(.fileWriteUnknown) }
             try await host.flushJobPersistence()
-            let saved = try await Task.detached { try store.recover(repairOutputs: false) }.value
+            let saved = try await Task.detached { try store.recover() }.value
             guard saved?.pendingCleanup?.id == intent.id, !host.isTerminating, !Task.isCancelled else { throw CancellationError() }
             return true
         } catch {

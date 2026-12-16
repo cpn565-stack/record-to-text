@@ -17,7 +17,7 @@ final class AppTerminationTests: XCTestCase {
         XCTAssertTrue(model.isGoogleAIStudioCredentialLoading)
         do {
             try await model.saveLatestJobsForTermination()
-            let saved = try XCTUnwrap(JobPersistenceStore(ledgerURL: paths.jobLedger, recentURL: paths.recentJobs).recover())
+            let saved = try XCTUnwrap(JobPersistenceStore(journalURL: paths.jobJournal).recover())
             XCTAssertEqual(saved.jobs.first?.id, jobID)
             XCTAssertEqual(saved.jobs.first?.stage, .cancelled)
         } catch {
@@ -43,7 +43,9 @@ final class AppTerminationTests: XCTestCase {
         do {
             try await model.saveLatestJobsForTermination()
             XCTAssertFalse(model.isGoogleAIStudioCredentialLoading)
-            XCTAssertFalse(String(decoding: try Data(contentsOf: paths.jobLedger), as: UTF8.self).contains("fixture-legacy-secret"))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: paths.jobJournal.path))
+            XCTAssertFalse(String(decoding: try Data(contentsOf: paths.jobJournal), as: UTF8.self).contains("fixture-legacy-secret"))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: paths.jobLedger.path))
             XCTAssertEqual(credentials.storedKey, "fixture-legacy-secret")
         } catch {
             XCTFail("Quit should wait for the pending credential migration: \(error.localizedDescription)")
@@ -73,6 +75,9 @@ final class AppTerminationTests: XCTestCase {
         await model.waitForCredentialLoading()
         try await model.saveLatestJobsForTermination()
         XCTAssertNil(model.jobPersistenceError)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: paths.jobJournal.path))
+        XCTAssertFalse(String(decoding: try Data(contentsOf: paths.jobJournal), as: UTF8.self).contains("fixture-legacy-secret"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: paths.jobLedger.path))
     }
 
     func testCancellingQuitAllowsManualStartWithoutAutomaticRestart() async throws {
@@ -164,7 +169,7 @@ final class AppTerminationTests: XCTestCase {
         }
         try await model.saveLatestJobsForTermination()
         XCTAssertNil(model.jobPersistenceError)
-        let saved = try XCTUnwrap(JobPersistenceStore(ledgerURL: paths.jobLedger, recentURL: paths.recentJobs).recover())
+        let saved = try XCTUnwrap(JobPersistenceStore(journalURL: paths.jobJournal).recover())
         XCTAssertEqual(saved.jobs.first?.id, jobID)
         credentials.release()
         await model.waitForCredentialLoading()

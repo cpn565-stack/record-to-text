@@ -24,33 +24,52 @@ private final class FakeServiceStore: GoogleAIStudioCredentialStoring, @unchecke
 }
 
 final class OpenAIServiceTests: XCTestCase {
-    func testAstraUpgradePreservesEarlierSnapshotAndCanRestoreBuild34() async throws {
+    func testSchemaBackupPreservesExistingLegacyBackupsAndCanRestore() async throws {
         let root = try TestSupport.makeTemporaryDirectory()
-        defer { try? FileManager.default.removeItem(at:root) }
-        let paths = ApplicationPaths(root:root.appendingPathComponent("Support"))
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = ApplicationPaths(root: root.appendingPathComponent("Support"))
         try paths.createDirectories()
-        let initial = Data(#"{"backendType":"vertexAI"}"#.utf8)
-        try initial.write(to:paths.settings)
-        try UpgradeGuard.prepare(paths)
-        let previous = paths.root.appendingPathComponent(UpgradeGuard.folder).appendingPathComponent("settings.json")
-        let before = try Data(contentsOf:previous)
+
+        // Existing legacy backup folder must never be deleted or modified.
+        let legacyBackupDir = paths.root.appendingPathComponent("Before-Reader-v1")
+        try FileManager.default.createDirectory(at: legacyBackupDir, withIntermediateDirectories: true)
+        let legacyMarker = legacyBackupDir.appendingPathComponent("settings.json")
+        let legacyBytes = Data(#"{"backendType":"vertexAI"}"#.utf8)
+        try legacyBytes.write(to: legacyMarker)
+
+        // Schema v1 settings (missing schemaVersion defaults to 1 < currentSchemaVersion 2) triggers Schema-Backup.
         let old = Data(#"{"backendType":"openAI","openAI":{"mode":"gpt-6.3-astra","languages":[],"enableDeep":true},"openAIAPIKey":"fixture"}"#.utf8)
-        try old.write(to:paths.settings)
-        try UpgradeGuard.prepare(paths,backupFor:.astra)
-        XCTAssertEqual(try Data(contentsOf:previous),before)
-        let saved = paths.root.appendingPathComponent(UpgradeGuard.Backup.astra.rawValue).appendingPathComponent("settings.json")
-        XCTAssertFalse(try String(contentsOf:saved).contains("fixture"))
-        try initial.write(to:paths.settings)
-        try UpgradeGuard.prepare(paths,backupFor:.astra)
-        let script = URL(fileURLWithPath:#filePath).deletingLastPathComponent().deletingLastPathComponent()
+        try old.write(to: paths.settings)
+        try UpgradeGuard.prepare(paths)
+        XCTAssertEqual(try Data(contentsOf: legacyMarker), legacyBytes)
+
+        let backupDir = paths.root.appendingPathComponent(UpgradeGuard.folder)
+        let saved = backupDir.appendingPathComponent("settings.json")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: saved.path))
+        XCTAssertFalse(try String(contentsOf: saved).contains("fixture"))
+        let dirPerms = try FileManager.default.attributesOfItem(atPath: backupDir.path)[.posixPermissions] as? NSNumber
+        let filePerms = try FileManager.default.attributesOfItem(atPath: saved.path)[.posixPermissions] as? NSNumber
+        XCTAssertEqual(dirPerms?.intValue, 0o700)
+        XCTAssertEqual(filePerms?.intValue, 0o600)
+
+        let newer = Data(#"{"schemaVersion":2,"backendType":"vertexAI"}"#.utf8)
+        try newer.write(to: paths.settings)
+        let indexPath = backupDir.appendingPathComponent("backup-index.json")
+        let indexDigest = try FileIntegrity.sha256(of: indexPath)
+        try UpgradeGuard.prepare(paths)
+        XCTAssertEqual(try FileIntegrity.sha256(of: indexPath), indexDigest)
+
+        let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().appendingPathComponent("scripts/restore-reader-backup.py")
-        for args in [[],["--restore"]] {
-            let result = try await ProcessRunner().run(executableURL:URL(fileURLWithPath:"/usr/bin/python3"),
-                arguments:[script.path,"--root",paths.root.path,"--before-astra"] + args)
-            XCTAssertEqual(result.terminationStatus,0)
-            if args.isEmpty { XCTAssertEqual(try Data(contentsOf:paths.settings),initial) }
+        for args in [[], ["--restore"]] {
+            let result = try await ProcessRunner().run(
+                executableURL: URL(fileURLWithPath: "/usr/bin/python3"),
+                arguments: [script.path, "--root", paths.root.path] + args
+            )
+            XCTAssertEqual(result.terminationStatus, 0)
+            if args.isEmpty { XCTAssertEqual(try Data(contentsOf: paths.settings), newer) }
         }
-        let restored = try String(contentsOf:paths.settings)
+        let restored = try String(contentsOf: paths.settings)
         XCTAssertTrue(restored.contains("gpt-6.3-astra"))
         XCTAssertFalse(restored.contains("fixture"))
     }
@@ -164,14 +183,38 @@ final class OpenAIServiceTests: XCTestCase {
         await model.stopAllForTermination()
     }
 
-    func testUpgradeAcceptsVersionTwoViewsAndRejectsFutureJournal() throws {
+    func testUpgradeSkipsBackupForCurrentSchemaAndRejectsFutureJournal() throws {
         let root = try TestSupport.makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
         let paths = ApplicationPaths(root: root)
-        let store = JobPersistenceStore(ledgerURL: paths.jobLedger, recentURL: paths.recentJobs)
+        try paths.createDirectories()
+        try JSONRepository<AppSettings>(url: paths.settings).save(
+            AppSettings(defaultOutputDirectory: root.path)
+        )
+        let store = JobPersistenceStore(journalURL: paths.jobJournal)
         try store.write(.init(revision: 3, jobs: [], recentJobs: [], recentHistoryLimit: 100))
         try UpgradeGuard.prepare(paths)
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: paths.root.appendingPathComponent(UpgradeGuard.folder).path),
+            "Current schema without legacy files must perform zero backup copy I/O"
+        )
         XCTAssertEqual(try store.recover()?.revision, 3)
+
+        // Legacy job-ledger without job-journal triggers on-demand Schema-Backup.
+        let legacyRoot = root.appendingPathComponent("legacy-migration")
+        let legacyPaths = ApplicationPaths(root: legacyRoot)
+        try legacyPaths.createDirectories()
+        try JSONRepository<AppSettings>(url: legacyPaths.settings).save(
+            AppSettings(defaultOutputDirectory: legacyRoot.path)
+        )
+        try JSONRepository<JobLedgerCollection>(url: legacyPaths.jobLedger).save(.init(jobs: []))
+        try UpgradeGuard.prepare(legacyPaths)
+        XCTAssertTrue(
+            FileManager.default.fileExists(
+                atPath: legacyPaths.root.appendingPathComponent(UpgradeGuard.folder).appendingPathComponent("backup-index.json").path
+            )
+        )
+
         let unknown = Data(#"{"schemaVersion":2,"jobs":[]}"#.utf8)
         try unknown.write(to: store.journalURL)
         XCTAssertThrowsError(try UpgradeGuard.prepare(paths))
@@ -184,7 +227,7 @@ final class OpenAIServiceTests: XCTestCase {
         defer { try? fm.removeItem(at: sandbox) }
         let paths = ApplicationPaths(root: sandbox.appendingPathComponent("Support"))
         try paths.createDirectories()
-        let store = JobPersistenceStore(ledgerURL: paths.jobLedger, recentURL: paths.recentJobs)
+        let store = JobPersistenceStore(journalURL: paths.jobJournal)
         let snapshot = JobSnapshot(modelID: "legacy", glossaryID: nil, glossaryName: nil,
             terms: [], prompt: "fixture", outputLocationMode: .fixedDirectory,
             outputDirectory: sandbox.path, keepRawTranscript: false, backendType: .vertexAI)
@@ -194,7 +237,7 @@ final class OpenAIServiceTests: XCTestCase {
         done.outputPath = sandbox.appendingPathComponent("done.txt").path
         done.outputCompleteness = .complete
         try store.write(.init(revision: 52, jobs: [queued, done], recentJobs: [.init(job: done)], recentHistoryLimit: 10))
-        let legacy = try XCTUnwrap(store.recover(repairOutputs: false))
+        let legacy = try XCTUnwrap(store.recover())
         XCTAssertEqual(legacy.recentJobs.map(\.id), [done.id])
         try AtomicFileWriter.writeText(#"{"backendType":"vertexAI","googleAIStudioAPIKey":"fixture"}"#, to: paths.settings)
         try AtomicFileWriter.writeText("old", to: paths.tempRecovery.appendingPathComponent("part.txt"))
@@ -222,10 +265,10 @@ final class OpenAIServiceTests: XCTestCase {
         let manifestURL = paths.root.appendingPathComponent(UpgradeGuard.folder).appendingPathComponent("backup-index.json")
         let index = try JSONSerialization.jsonObject(with: Data(contentsOf: manifestURL)) as? [String: Any]
         let files = try XCTUnwrap(index?["files"] as? [String: String])
-        XCTAssertEqual(Set(files.keys), ["Temp-Recovery/part.txt", "settings.json", "job-ledger.json", "recent-jobs.json", "job-journal.json"])
+        XCTAssertEqual(Set(files.keys), ["Temp-Recovery/part.txt", "settings.json", "job-journal.json"])
         let dry = try await run(false)
         XCTAssertEqual(dry, 0)
-        XCTAssertEqual(try store.recover(repairOutputs: false)?.revision, 53)
+        XCTAssertEqual(try store.recover()?.revision, 53)
         let backup = paths.root.appendingPathComponent(UpgradeGuard.folder)
         let piece = backup.appendingPathComponent("Temp-Recovery/part.txt")
         try AtomicFileWriter.writeText("altered", to: piece)
@@ -234,7 +277,7 @@ final class OpenAIServiceTests: XCTestCase {
         try AtomicFileWriter.writeText("old", to: piece)
         let restored = try await run(true)
         XCTAssertEqual(restored, 0)
-        let restoredState = try XCTUnwrap(store.recover(repairOutputs: false))
+        let restoredState = try XCTUnwrap(store.recover())
         XCTAssertEqual(restoredState.revision, 52)
         XCTAssertEqual(restoredState.jobs.map(\.id), legacy.jobs.map(\.id))
         XCTAssertEqual(restoredState.jobs.map(\.stage), legacy.jobs.map(\.stage))

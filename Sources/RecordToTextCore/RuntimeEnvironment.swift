@@ -129,6 +129,7 @@ public enum RuntimeEnvironmentError: LocalizedError {
     case missingComponents([EnvironmentComponentReport])
     case releaseRuntimeNotVerified
     case releaseRuntimeVerificationFailed(String)
+    case localQwenRequiresAppleSilicon
 
     public var errorDescription: String? {
         switch self {
@@ -139,6 +140,8 @@ public enum RuntimeEnvironmentError: LocalizedError {
             return "受管理 Runtime 尚未通過完整性與簽章驗證，因此拒絕執行。請安裝受信任 Runtime，或在設定中明確開啟「開發 Runtime」。"
         case let .releaseRuntimeVerificationFailed(reason):
             return "受管理 Runtime 完整性驗證失敗，因此拒絕執行：\(reason)"
+        case .localQwenRequiresAppleSilicon:
+            return "本機 Qwen 僅支援 Apple Silicon（MLX）。"
         }
     }
 }
@@ -160,11 +163,8 @@ public enum RuntimeEnvironment {
         fileManager: FileManager = .default
     ) -> DeveloperRuntimeDiscovery {
         let home = homeDirectory ?? fileManager.homeDirectoryForCurrentUser
-        let environmentName = architecture == .x86_64
-            ? "record-to-text-intel-env"
-            : "mlx-audio-env"
         let fallbackPython = home
-            .appendingPathComponent(environmentName, isDirectory: true)
+            .appendingPathComponent("mlx-audio-env", isDirectory: true)
             .appendingPathComponent("bin/python", isDirectory: false)
 
         var pythonCandidates = [fallbackPython]
@@ -225,9 +225,7 @@ public enum RuntimeEnvironment {
         let releaseBin = paths.runtimes
             .appendingPathComponent("current", isDirectory: true)
             .appendingPathComponent("bin", isDirectory: true)
-        let releaseHelperName = CPUArchitecture.current == .x86_64
-            ? "qwen_asr_transformers_runner.py"
-            : "qwen_asr_mlx_runner.py"
+        let releaseHelperName = "qwen_asr_mlx_runner.py"
         let prefix = homebrewPrefix()
 
         let python: URL
@@ -270,33 +268,18 @@ public enum RuntimeEnvironment {
             }
         }
 
-        var ffmpegCandidates: [(url: URL?, managed: Bool)] = [
-            (bundledFFmpegURL, false)
-        ]
-        var ffprobeCandidates: [(url: URL?, managed: Bool)] = [
-            (bundledFFprobeURL, false)
-        ]
-        if includeSystemAudioTools {
-            ffmpegCandidates.append((URL(fileURLWithPath: "\(prefix)/ffmpeg"), false))
-            ffprobeCandidates.append((URL(fileURLWithPath: "\(prefix)/ffprobe"), false))
-        }
-        ffmpegCandidates.append((releaseBin.appendingPathComponent("ffmpeg"), true))
-        ffprobeCandidates.append((releaseBin.appendingPathComponent("ffprobe"), true))
-
-        let selectedFFmpeg = firstExecutable(
-            ffmpegCandidates,
+        let selectedFFmpeg = selectAudioTool(
+            named: "ffmpeg", bundledURL: bundledFFmpegURL, homebrewPrefix: prefix,
+            releaseBin: releaseBin, includeSystemAudioTools: includeSystemAudioTools,
             fileManager: fileManager
         )
-        let selectedFFprobe = firstExecutable(
-            ffprobeCandidates,
+        let selectedFFprobe = selectAudioTool(
+            named: "ffprobe", bundledURL: bundledFFprobeURL, homebrewPrefix: prefix,
+            releaseBin: releaseBin, includeSystemAudioTools: includeSystemAudioTools,
             fileManager: fileManager
         )
-        if selectedFFmpeg.managed {
-            managedComponents.insert(.ffmpeg)
-        }
-        if selectedFFprobe.managed {
-            managedComponents.insert(.ffprobe)
-        }
+        if selectedFFmpeg.managed { managedComponents.insert(.ffmpeg) }
+        if selectedFFprobe.managed { managedComponents.insert(.ffprobe) }
 
         let gcloud = settings.backendType == .vertexAI
             ? GCloudAuthService(customGCloudPath: settings.customGCloudPath)
@@ -324,8 +307,12 @@ public enum RuntimeEnvironment {
         includeSystemAudioTools: Bool = true,
         developerRuntimeDiscovery: DeveloperRuntimeDiscovery? = nil,
         releaseRuntimeVerifier: ((ResolvedRuntime) throws -> Void)? = nil,
+        architecture: CPUArchitecture = .current,
         fileManager: FileManager = .default
     ) throws -> ResolvedRuntime {
+        if settings.backendType == .localQwen && architecture == .x86_64 {
+            throw RuntimeEnvironmentError.localQwenRequiresAppleSilicon
+        }
         let runtime = candidate(
             paths: paths,
             settings: settings,
@@ -350,6 +337,7 @@ public enum RuntimeEnvironment {
             backendType: settings.backendType,
             customGCloudPath: settings.customGCloudPath,
             releaseRuntimeVerified: requiresManagedRuntimeVerification,
+            architecture: architecture,
             fileManager: fileManager
         )
         let missing = report.components.filter { !$0.isAvailable }
@@ -457,6 +445,7 @@ public enum RuntimeEnvironment {
         backendType: ASRBackendType = .googleAIStudio,
         customGCloudPath: String? = nil,
         releaseRuntimeVerified: Bool = false,
+        architecture: CPUArchitecture = .current,
         fileManager: FileManager = .default
     ) -> EnvironmentReport {
         var pairs: [(RuntimeComponent, URL?)] = [
@@ -489,6 +478,14 @@ public enum RuntimeEnvironment {
                     detail: "找不到或無法執行"
                 )
             }
+            if backendType == .localQwen && component == .helper && architecture == .x86_64 {
+                return EnvironmentComponentReport(
+                    component: component,
+                    path: url.path,
+                    isAvailable: false,
+                    detail: "本機 Qwen 僅支援 Apple Silicon（MLX）"
+                )
+            }
             let exists = fileManager.fileExists(atPath: url.path)
             let executable = component == .helper
                 ? exists
@@ -513,11 +510,27 @@ public enum RuntimeEnvironment {
         }
 
         return EnvironmentReport(
-            architecture: .current,
+            architecture: architecture,
             components: components,
             isDeveloperRuntime: runtime.isDeveloperRuntime,
             backendType: backendType
         )
+    }
+
+    private static func selectAudioTool(
+        named name: String,
+        bundledURL: URL?,
+        homebrewPrefix: String,
+        releaseBin: URL,
+        includeSystemAudioTools: Bool,
+        fileManager: FileManager
+    ) -> (url: URL, managed: Bool) {
+        var candidates: [(url: URL?, managed: Bool)] = [(bundledURL, false)]
+        if includeSystemAudioTools {
+            candidates.append((URL(fileURLWithPath: "\(homebrewPrefix)/\(name)"), false))
+        }
+        candidates.append((releaseBin.appendingPathComponent(name), true))
+        return firstExecutable(candidates, fileManager: fileManager)
     }
 
     private static func firstExecutable(

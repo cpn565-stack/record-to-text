@@ -30,17 +30,20 @@ final class CloudJobDiagnosticsTests: XCTestCase {
         let recovered = try XCTUnwrap(publication.recover(job: job))
         XCTAssertEqual(recovered.cloudDiagnostics, diagnostics)
         XCTAssertEqual(recovered.outputCompleteness, .complete)
-        let store = JobPersistenceStore(ledgerURL: paths.jobLedger, recentURL: paths.recentJobs)
+        let store = JobPersistenceStore(journalURL: paths.jobJournal)
         try store.write(.init(revision: 1, jobs: [recovered], recentJobs: [], recentHistoryLimit: 10))
         let persisted = try XCTUnwrap(store.recover())
         XCTAssertTrue(persisted.jobs.isEmpty)
         XCTAssertEqual(persisted.recentJobs.first?.cloudDiagnostics, diagnostics)
         XCTAssertNotNil(persisted.recentJobs.first?.cloudDiagnostics?.timestampNotice)
-        let recentJSON = try String(contentsOf: paths.recentJobs, encoding: .utf8)
+        let journalJSON = try String(contentsOf: paths.jobJournal, encoding: .utf8)
         for secret in ["PRIVATE-TERM", "PRIVATE-PROMPT", "PRIVATE-LOG", "secret-key", "PRIVATE-TRANSCRIPT"] {
-            XCTAssertFalse(recentJSON.contains(secret))
+            XCTAssertFalse(journalJSON.contains(secret))
             XCTAssertFalse(diagnostics.debugSummary.contains(secret))
         }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: paths.jobLedger.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: paths.recentJobs.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("job-journal.previous.json").path))
         try store.write(.init(revision: 2, jobs: [], recentJobs: persisted.recentJobs, recentHistoryLimit: 0))
         XCTAssertEqual(try store.recover()?.recentJobs.count, 0)
     }

@@ -1,8 +1,10 @@
 import Foundation
 
 public struct PersistenceSnapshot: Codable, Sendable {
+    public static let currentSchemaVersion = 1
+
     public var pendingCleanup: CleanupIntent?
-    public var schemaVersion = 1
+    public var schemaVersion = PersistenceSnapshot.currentSchemaVersion
     public let revision: UInt64
     public var jobs: [TranscriptionJob]
     public var recentJobs: [RecentJobSummary]
@@ -24,49 +26,59 @@ public struct PersistenceSnapshot: Codable, Sendable {
 }
 
 /// Called only on the coordinator's serial I/O queue (or once during startup).
-/// The journal is authoritative; the two original files are repairable views.
+/// `job-journal.json` is the single authoritative persisted job store.
 public final class JobPersistenceStore: @unchecked Sendable {
     public let journalURL: URL
-    private let previousURL: URL
-    private let ledgerURL: URL
-    private let recentURL: URL
     private let checkpoint: ((String) throws -> Void)?
-    public init(ledgerURL: URL, recentURL: URL, checkpoint: ((String) throws -> Void)? = nil) {
-        self.ledgerURL = ledgerURL; self.recentURL = recentURL
-        journalURL = ledgerURL.deletingLastPathComponent().appendingPathComponent("job-journal.json")
-        previousURL = ledgerURL.deletingLastPathComponent().appendingPathComponent("job-journal.previous.json")
+
+    public init(journalURL: URL, checkpoint: ((String) throws -> Void)? = nil) {
+        self.journalURL = journalURL
         self.checkpoint = checkpoint
     }
+
+    public convenience init(paths: ApplicationPaths, checkpoint: ((String) throws -> Void)? = nil) {
+        self.init(journalURL: paths.jobJournal, checkpoint: checkpoint)
+    }
+
+    public convenience init(ledgerURL: URL, recentURL: URL, checkpoint: ((String) throws -> Void)? = nil) {
+        _ = recentURL
+        self.init(
+            journalURL: ledgerURL.deletingLastPathComponent().appendingPathComponent("job-journal.json"),
+            checkpoint: checkpoint
+        )
+    }
+
     public func write(_ input: PersistenceSnapshot) throws {
         let snapshot = input.canonical()
         try checkpoint?("beforeJournal")
-        if let data = try? Data(contentsOf: journalURL) {
-            try AtomicFileWriter.write(data, to: previousURL)
-        }
         try JSONRepository<PersistenceSnapshot>(url: journalURL).save(snapshot) { stage in
             try self.checkpoint?("journal-\(stage)")
         }
         try checkpoint?("afterJournal")
-        try materialize(snapshot)
     }
-    private func materialize(_ snapshot: PersistenceSnapshot) throws {
-        var ledger = JobLedgerCollection(schemaVersion: 2, jobs: snapshot.jobs)
-        ledger.revision = snapshot.revision
-        var recent = RecentJobCollection(schemaVersion: 2, jobs: snapshot.recentJobs)
-        recent.revision = snapshot.revision
-        try JSONRepository<JobLedgerCollection>(url: ledgerURL).save(ledger)
-        try checkpoint?("afterLedger")
-        try JSONRepository<RecentJobCollection>(url: recentURL).save(recent)
-        try checkpoint?("afterRecent")
-    }
-    public func recover(repairOutputs: Bool = true) throws -> PersistenceSnapshot? {
+
+    public func recover() throws -> PersistenceSnapshot? {
         guard FileManager.default.fileExists(atPath: journalURL.path) else { return nil }
-        // Never silently accept mixed legacy outputs when a journal exists.
+        let rawData = try Data(contentsOf: journalURL)
+        if let object = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any],
+           let rawVersion = object["schemaVersion"]
+        {
+            guard let version = rawVersion as? Int,
+                  (1...PersistenceSnapshot.currentSchemaVersion).contains(version)
+            else {
+                throw CloudResumeCheckpointError.incompatibleRecovery(
+                    "不支援 \(journalURL.lastPathComponent) 資料版本，已停止寫入。"
+                )
+            }
+        }
         let snapshot = try JSONRepository<PersistenceSnapshot>(url: journalURL).load(
-            default: PersistenceSnapshot(revision: 0, jobs: [], recentJobs: [], recentHistoryLimit: 0))
-        // Even if compatibility output repair fails (e.g. disk full), callers
-        // must load the complete journal, never a mixture of the old views.
-        if repairOutputs { try? materialize(snapshot) }
+            default: PersistenceSnapshot(revision: 0, jobs: [], recentJobs: [], recentHistoryLimit: 0)
+        )
+        guard (1...PersistenceSnapshot.currentSchemaVersion).contains(snapshot.schemaVersion) else {
+            throw CloudResumeCheckpointError.incompatibleRecovery(
+                "不支援 \(journalURL.lastPathComponent) 資料版本，已停止寫入。"
+            )
+        }
         return snapshot
     }
 }
@@ -306,7 +318,7 @@ public enum JobRecoveryHelper {
                 paths.tempRecovery.appendingPathComponent(interruptedJob.id.uuidString, isDirectory: true)
             ].compactMap { $0 }
             if let directory = candidateDirectories.first(where: {
-                LocalChunkCheckpoint.containsUsableCheckpoint(in: $0, fileManager: fileManager)
+                LocalCheckpointValidator.containsUsableCheckpointV2(in: $0, fileManager: fileManager)
             }) {
                 job.failure = JobFailure(
                     stage: .interrupted,
@@ -392,7 +404,7 @@ public enum JobRecoveryHelper {
             paths.tempRecovery.appendingPathComponent(jobID.uuidString, isDirectory: true)
         ].compactMap { $0 }
         guard let directory = candidateDirectories.first(where: {
-            LocalChunkCheckpoint.containsUsableCheckpoint(in: $0, fileManager: fileManager)
+            LocalCheckpointValidator.containsUsableCheckpointV2(in: $0, fileManager: fileManager)
         }) else {
             return nil
         }

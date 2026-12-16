@@ -70,20 +70,12 @@ public struct ASRModelDescriptor: Codable, Equatable, Identifiable, Sendable {
         detail: "較小較快，長會議品質通常不如 1.7B。"
     )
 
-    public static let intelDefault = ASRModelDescriptor(
-        id: "Qwen/Qwen3-ASR-0.6B",
-        revision: "5eb144179a02acc5e5ba31e748d22b0cf3e303b0",
-        displayName: "Qwen3-ASR 0.6B CPU",
-        architecture: .x86_64,
-        isExperimental: true,
-        detail: "Experimental。尚未通過 Intel 真機驗證。"
-    )
-
     public static var currentDefault: ASRModelDescriptor {
-        CPUArchitecture.current == .x86_64 ? .intelDefault : .appleSiliconDefault
+        .appleSiliconDefault
     }
 
     /// Built-in selectable models for the given architecture.
+    /// Local Qwen ASR only supports Apple Silicon (MLX).
     public static func available(for architecture: CPUArchitecture) -> [ASRModelDescriptor] {
         switch architecture {
         case .arm64, .unknown:
@@ -93,7 +85,7 @@ public struct ASRModelDescriptor: Codable, Equatable, Identifiable, Sendable {
                 .appleSilicon0_6B8bit
             ]
         case .x86_64:
-            return [.intelDefault]
+            return []
         }
     }
 
@@ -102,8 +94,7 @@ public struct ASRModelDescriptor: Codable, Equatable, Identifiable, Sendable {
     }
 
     public static func descriptor(id: String) -> ASRModelDescriptor? {
-        let all = available(for: .arm64) + available(for: .x86_64)
-        return all.first { $0.id == id }
+        available(for: .arm64).first { $0.id == id }
     }
 
     public static func revision(forModelID modelID: String) -> String? {
@@ -364,8 +355,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         lastSelectedGlossaryID: String? = nil,
         lastTemporaryTerms: String = "",
         selectedModels: [String: String] = [
-            CPUArchitecture.arm64.rawValue: ASRModelDescriptor.appleSiliconDefault.id,
-            CPUArchitecture.x86_64.rawValue: ASRModelDescriptor.intelDefault.id
+            CPUArchitecture.arm64.rawValue: ASRModelDescriptor.appleSiliconDefault.id
         ],
         autoStartAfterSelection: Bool = false,
         revealInFinderWhenCompleted: Bool = true,
@@ -455,8 +445,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         lastSelectedGlossaryID = try container.decodeIfPresent(String.self, forKey: .lastSelectedGlossaryID)
         lastTemporaryTerms = try container.decodeIfPresent(String.self, forKey: .lastTemporaryTerms) ?? ""
         let decodedSelectedModels = try container.decodeIfPresent([String: String].self, forKey: .selectedModels) ?? [
-            CPUArchitecture.arm64.rawValue: ASRModelDescriptor.appleSiliconDefault.id,
-            CPUArchitecture.x86_64.rawValue: ASRModelDescriptor.intelDefault.id
+            CPUArchitecture.arm64.rawValue: ASRModelDescriptor.appleSiliconDefault.id
         ]
         selectedModels = decodedSelectedModels
         autoStartAfterSelection = try container.decodeIfPresent(Bool.self, forKey: .autoStartAfterSelection) ?? false

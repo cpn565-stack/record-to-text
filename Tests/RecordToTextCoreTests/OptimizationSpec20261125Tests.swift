@@ -360,8 +360,7 @@ final class OptimizationSpec20261125Tests: XCTestCase {
         for helper in [
             "qwen_asr_chunking.py",
             "qwen_asr_local_checkpoint.py",
-            "qwen_asr_mlx_runner.py",
-            "qwen_asr_transformers_runner.py"
+            "qwen_asr_mlx_runner.py"
         ] {
             try Data("# stub\n".utf8).write(to: resourceBundle.appendingPathComponent(helper))
         }

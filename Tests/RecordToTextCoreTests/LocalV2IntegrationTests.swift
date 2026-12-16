@@ -401,9 +401,8 @@ final class LocalV2IntegrationTests: XCTestCase {
         )
     }
 
-    /// §4: a model with no verifiable content manifest must not produce a v2
-    /// checkpoint at all. Degrading to v1 here is refusing cross-run reuse, not
-    /// skipping verification.
+    /// §4 + Batch 4 (V1 retirement): a model with no verifiable content manifest
+    /// must fail fast before decoding or invoking `qwen_asr_mlx_runner.py`.
     func testAnUnpinnedModelProducesNoV2Checkpoint() async throws {
         let modelID = "mlx-community/Qwen3-ASR-0.6B-8bit"
         let engine = try await makeEngine(modelID: modelID, revision: "rev-integration")
@@ -417,16 +416,20 @@ final class LocalV2IntegrationTests: XCTestCase {
         let job = makeJob(modelID: modelID, revision: nil, source: source)
 
         var logs: [String] = []
-        let preparation = try await engine.prepareLocalCheckpointV2(
-            job: job,
-            offline: true,
-            sourceURL: source,
-            workingDirectory: working,
-            update: { update in
-                if case let .log(_, message) = update { logs.append(message) }
-            }
-        )
-        XCTAssertNil(preparation)
+        do {
+            _ = try await engine.prepareLocalCheckpointV2(
+                job: job,
+                offline: true,
+                sourceURL: source,
+                workingDirectory: working,
+                update: { update in
+                    if case let .log(_, message) = update { logs.append(message) }
+                }
+            )
+            XCTFail("Expected LocalModelManifestError.revisionRequired for unpinned MLX model")
+        } catch let error as LocalModelManifestError {
+            XCTAssertEqual(error, .revisionRequired(modelID: modelID))
+        }
         XCTAssertTrue(
             logs.contains { $0.contains("manifest") },
             "the reason must be told to the user, not silently dropped: \(logs)"
@@ -443,11 +446,11 @@ final class LocalV2IntegrationTests: XCTestCase {
 
     /// A helper that is not the MLX runner cannot honour the v2 contract, so no
     /// checkpoint is written. This is what keeps the mock-based pipeline
-    /// self-test on the v1 path.
-    func testANonMLXHelperStaysOnTheV1Path() async throws {
+    /// self-test running without v2 checkpoints.
+    func testANonMLXHelperSkipsCheckpointV2Preparation() async throws {
         let python = try resolve("python3")
         let ffmpeg = try resolve("ffmpeg")
-        let helper = root.appendingPathComponent("qwen_asr_transformers_runner.py")
+        let helper = root.appendingPathComponent("record-to-text-mock-helper")
         try "raise SystemExit(0)\n".write(to: helper, atomically: true, encoding: .utf8)
         let engine = TranscriptionEngine(
             runtime: ResolvedRuntime(

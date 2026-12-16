@@ -159,6 +159,50 @@ final class PersistenceTests: XCTestCase {
         }
         XCTAssertEqual(paths.settings.lastPathComponent, "settings.json")
         XCTAssertEqual(paths.glossaries.lastPathComponent, "glossaries.json")
+        XCTAssertEqual(paths.jobJournal.lastPathComponent, "job-journal.json")
         XCTAssertEqual(paths.recentJobs.lastPathComponent, "recent-jobs.json")
+        XCTAssertEqual(paths.jobLedger.lastPathComponent, "job-ledger.json")
+    }
+
+    func testStartupOneTimeLegacyDualFileMigrationMergesIntoJobJournal() throws {
+        let root = try TestSupport.makeTemporaryDirectory()
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let paths = ApplicationPaths(root: root)
+        try paths.createDirectories()
+
+        let snapshot = JobSnapshot(
+            modelID: "fixture",
+            glossaryID: nil,
+            glossaryName: nil,
+            terms: [],
+            prompt: "fixture",
+            outputLocationMode: .fixedDirectory,
+            outputDirectory: root.path,
+            keepRawTranscript: false
+        )
+        let activeJob = TranscriptionJob(sourcePath: "/active.wav", snapshot: snapshot, stage: .queued)
+        let completedSummary = RecentJobSummary(
+            id: UUID(),
+            sourcePath: "/done.wav",
+            outputPath: "/done.txt",
+            stage: .completed,
+            startedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            completedAt: Date(timeIntervalSince1970: 1_700_000_010),
+            modelID: "fixture",
+            glossaryName: nil
+        )
+        try JSONRepository<JobLedgerCollection>(url: paths.jobLedger).save(.init(jobs: [activeJob]))
+        try JSONRepository<RecentJobCollection>(url: paths.recentJobs).save(.init(jobs: [completedSummary]))
+
+        let startup = StartupInventory.loadPersistedState(
+            paths: paths,
+            systemTempRoot: root.appendingPathComponent("temp"),
+            settingsRepository: JSONRepository<AppSettings>(url: paths.settings),
+            glossaryRepository: JSONRepository<GlossaryCollection>(url: paths.glossaries)
+        )
+        XCTAssertFalse(startup.jobsBlocked)
+        XCTAssertTrue(startup.needsPersist)
+        XCTAssertEqual(startup.jobs.map(\.id), [activeJob.id])
+        XCTAssertEqual(startup.recentJobs.map(\.id), [completedSummary.id])
     }
 }

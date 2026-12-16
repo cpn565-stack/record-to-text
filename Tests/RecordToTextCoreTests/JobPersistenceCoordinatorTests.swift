@@ -1,3 +1,4 @@
+import Darwin
 import XCTest
 @testable import RecordToTextCore
 
@@ -38,32 +39,53 @@ final class JobPersistenceCoordinatorTests: XCTestCase {
     }
 
     func testCrashMatrixNeverResurrectsDeletedJob() throws {
-        for crashPoint in ["beforeJournal", "journal-temporaryCreated", "journal-beforeRename", "afterJournal", "afterLedger", "afterRecent"] {
+        let env = ProcessInfo.processInfo.environment
+        if let dirPath = env["RTT_PERSISTENCE_CRASH_DIR"],
+           let crashPoint = env["RTT_PERSISTENCE_CRASH_POINT"]
+        {
+            let directory = URL(fileURLWithPath: dirPath, isDirectory: true)
+            let store = JobPersistenceStore(
+                journalURL: directory.appendingPathComponent("job-journal.json"),
+                checkpoint: { if $0 == crashPoint { Darwin._exit(73) } }
+            )
+            do {
+                try store.write(.init(revision: 2, jobs: [], recentJobs: [], recentHistoryLimit: 10))
+                Darwin.exit(0)
+            } catch {
+                Darwin.exit(74)
+            }
+        }
+
+        let bundlePath = Bundle(for: JobPersistenceCoordinatorTests.self).bundleURL.path
+        for crashPoint in ["beforeJournal", "journal-temporaryCreated", "journal-beforeRename", "afterJournal"] {
             let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             defer { try? FileManager.default.removeItem(at: directory) }
-            let ledger = directory.appendingPathComponent("job-ledger.json")
-            let recent = directory.appendingPathComponent("recent-jobs.json")
+            let paths = ApplicationPaths(root: directory)
             let snapshot = JobSnapshot(modelID: "fixture", glossaryID: nil, glossaryName: nil, terms: [], prompt: "fixture", outputLocationMode: .fixedDirectory, outputDirectory: directory.path, keepRawTranscript: false)
             let job = TranscriptionJob(sourcePath: "/fixture.wav", snapshot: snapshot)
-            let store = JobPersistenceStore(ledgerURL: ledger, recentURL: recent)
+            let store = JobPersistenceStore(journalURL: paths.jobJournal)
             try store.write(.init(revision: 1, jobs: [job], recentJobs: [], recentHistoryLimit: 10))
-            let executable = URL(fileURLWithPath: #filePath)
-                .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-                .appendingPathComponent(".build/debug/record-to-text-self-test")
             let process = Process()
-            process.executableURL = executable
-            process.arguments = ["--persistence-crash-fixture", directory.path, crashPoint]
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+            process.arguments = [
+                "xctest", "-XCTest",
+                "RecordToTextCoreTests.JobPersistenceCoordinatorTests/testCrashMatrixNeverResurrectsDeletedJob",
+                bundlePath
+            ]
+            var childEnv = env.filter { ["PATH", "HOME", "LANG", "DEVELOPER_DIR", "CFFIXED_USER_HOME", "TMPDIR", "DIRHELPER_USER_DIR_SUFFIX"].contains($0.key) }
+            childEnv["RTT_PERSISTENCE_CRASH_DIR"] = directory.path
+            childEnv["RTT_PERSISTENCE_CRASH_POINT"] = crashPoint
+            process.environment = childEnv
             try process.run()
             process.waitUntilExit()
-            XCTAssertEqual(process.terminationStatus, 73)
+            XCTAssertEqual(process.terminationStatus, 73, crashPoint)
             let recovered = try XCTUnwrap(store.recover())
             let expected: UInt64 = ["beforeJournal", "journal-temporaryCreated", "journal-beforeRename"].contains(crashPoint) ? 1 : 2
-            XCTAssertEqual(recovered.revision, expected)
-            XCTAssertEqual(recovered.jobs.count, expected == 1 ? 1 : 0)
-            let ledgerValue = try JSONRepository<JobLedgerCollection>(url: ledger).load(default: .init())
-            let recentValue = try JSONRepository<RecentJobCollection>(url: recent).load(default: .init())
-            XCTAssertEqual(ledgerValue.revision, recentValue.revision)
-            XCTAssertEqual(ledgerValue.revision, expected)
+            XCTAssertEqual(recovered.revision, expected, crashPoint)
+            XCTAssertEqual(recovered.jobs.count, expected == 1 ? 1 : 0, crashPoint)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: paths.jobLedger.path))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: paths.recentJobs.path))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent("job-journal.previous.json").path))
         }
     }
 
@@ -146,19 +168,49 @@ final class JobPersistenceCoordinatorTests: XCTestCase {
         }
     }
 
-    func testJournalRepairsBothOutputsAfterCrash() throws {
+    func testSingleJournalWriteProducesOnlyJournalWith0600PermissionsAndIgnoresCorruptLegacyViews() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let ledger = directory.appendingPathComponent("job-ledger.json")
-        let recent = directory.appendingPathComponent("recent-jobs.json")
-        let store = JobPersistenceStore(ledgerURL: ledger, recentURL: recent)
+        let paths = ApplicationPaths(root: directory)
+        let store = JobPersistenceStore(journalURL: paths.jobJournal)
         try store.write(PersistenceSnapshot(revision: 1, jobs: [], recentJobs: [], recentHistoryLimit: 10))
-        try Data("broken".utf8).write(to: ledger)
-        try Data("broken".utf8).write(to: recent)
+        let siblings = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        XCTAssertEqual(siblings, ["job-journal.json"])
+        let attrs = try FileManager.default.attributesOfItem(atPath: paths.jobJournal.path)
+        XCTAssertEqual((attrs[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+
+        let broken = Data("broken".utf8)
+        try broken.write(to: paths.jobLedger)
+        try broken.write(to: paths.recentJobs)
         let recovered = try store.recover()
         XCTAssertEqual(recovered?.revision, 1)
-        XCTAssertEqual(try JSONRepository<JobLedgerCollection>(url: ledger).load(default: .init()).revision, 1)
-        XCTAssertEqual(try JSONRepository<RecentJobCollection>(url: recent).load(default: .init()).revision, 1)
+        XCTAssertEqual(try Data(contentsOf: paths.jobLedger), broken)
+        XCTAssertEqual(try Data(contentsOf: paths.recentJobs), broken)
+    }
+
+    func testCorruptOrFutureJournalNeverFallsBackToLegacyFiles() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let paths = ApplicationPaths(root: directory)
+        try paths.createDirectories()
+        let snapshot = JobSnapshot(modelID: "fixture", glossaryID: nil, glossaryName: nil, terms: [], prompt: "fixture", outputLocationMode: .fixedDirectory, outputDirectory: directory.path, keepRawTranscript: false)
+        let legacyJob = TranscriptionJob(sourcePath: "/legacy.wav", snapshot: snapshot)
+        try JSONRepository<JobLedgerCollection>(url: paths.jobLedger).save(.init(jobs: [legacyJob]))
+
+        let future = Data(#"{"schemaVersion":99,"revision":1,"jobs":[],"recentJobs":[],"recentHistoryLimit":10,"timestamp":"2026-12-16T00:00:00Z"}"#.utf8)
+        try future.write(to: paths.jobJournal)
+        let store = JobPersistenceStore(journalURL: paths.jobJournal)
+        XCTAssertThrowsError(try store.recover())
+
+        let startup = StartupInventory.loadPersistedState(
+            paths: paths,
+            systemTempRoot: directory.appendingPathComponent("temp"),
+            settingsRepository: JSONRepository<AppSettings>(url: paths.settings),
+            glossaryRepository: JSONRepository<GlossaryCollection>(url: paths.glossaries)
+        )
+        XCTAssertTrue(startup.jobsBlocked)
+        XCTAssertTrue(startup.jobs.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: paths.jobJournal), future)
     }
 }
 

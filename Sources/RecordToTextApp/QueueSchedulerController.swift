@@ -410,12 +410,8 @@ final class QueueSchedulerController: ObservableObject {
                 }
             }
             let parent = runScope.removeValue(forKey: nextJobID)?.continuationParentJobID
-            await runJob(nextJobID, openAI: grant)
-            if parent != nil { queuedAlongsideContinuation.formUnion(host.jobs.filter { $0.stage == .queued }.map(\.id)) }
+            await runJob(nextJobID, parentID: parent, openAI: grant)
             guard !host.isTerminating, !Task.isCancelled else { break }
-            JobStateMachine.reconcileRunScopeAfterJob(
-                finishedID: nextJobID, parentID: parent, jobs: host.jobs, runScope: &runScope, pausedRemainders: &pausedRemainders
-            )
         }
         host?.openAIBatch.clearGrants()
         if host?.openAIBatch.confirmingAudio != true && !queuePausedForPromptConsent { runScope.removeAll() }
@@ -427,7 +423,7 @@ final class QueueSchedulerController: ObservableObject {
         }
     }
 
-    private func runJob(_ id: UUID, openAI: OpenAIExecution?) async {
+    private func runJob(_ id: UUID, parentID: UUID?, openAI: OpenAIExecution?) async {
         guard let host, let initialIndex = host.jobs.firstIndex(where: { $0.id == id }) else { return }
         host.localModel.cancelIdleEngineRelease()
         authorizedContinuations.remove(id)
@@ -463,14 +459,21 @@ final class QueueSchedulerController: ObservableObject {
         allowMissingPrompt.remove(id)
         activeExecutionTask = nil
         activeEngine = nil
-        activeJobID = nil
+        if parentID != nil {
+            queuedAlongsideContinuation.formUnion(host.jobs.filter { $0.stage == .queued }.map(\.id))
+        }
+        if !host.isTerminating, !Task.isCancelled {
+            JobStateMachine.reconcileRunScopeAfterJob(
+                finishedID: id, parentID: parentID, jobs: host.jobs, runScope: &runScope, pausedRemainders: &pausedRemainders
+            )
+        }
         host.pruneHistoryIfNeeded()
         host.persistJobs()
         if queuePausedForRecovery && nextRunnableJobID == nil {
-            manualDrainRequested = false
             do { try await host.flushJobPersistence() }
             catch { host.setJobPersistenceError(error.localizedDescription) }
         }
+        activeJobID = nil
     }
 
     private func handleRunJobError(_ error: Error, id: UUID, openAI: OpenAIExecution?) {

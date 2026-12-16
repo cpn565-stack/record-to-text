@@ -211,6 +211,29 @@ final class CloudResponseReasonDiagnosticsTests: XCTestCase {
         XCTAssertFalse(message.contains(privateName))
         XCTAssertFalse(vertex.localizedDescription.contains(privateName))
     }
+
+    func testGeminiResponseInventorySummaryCapturesTokensWithoutLeakingResponseID() {
+        let json: [String: Any] = [
+            "usageMetadata": [
+                "promptTokenCount": 12,
+                "thoughtsTokenCount": 34,
+                "candidatesTokenCount": 0
+            ],
+            "modelVersion": "gemini-3.7-flash-exp",
+            "responseId": "resp-empty-1"
+        ]
+        let summary = GeminiResponseInventory.summary(
+            from: json,
+            reason: "no_candidates",
+            rawByteCount: 88
+        )
+        XCTAssertTrue(summary.contains("no_candidates"))
+        XCTAssertTrue(summary.contains("candidateCount=0"))
+        XCTAssertTrue(summary.contains("responseIdPresent=true"))
+        XCTAssertFalse(summary.contains("resp-empty-1"))
+        XCTAssertTrue(summary.contains("thoughtsTokenCount=34"))
+        XCTAssertTrue(summary.contains("rawBytes=88"))
+    }
 }
 
 private final class ReasonPrivacyURLProtocol: URLProtocol {

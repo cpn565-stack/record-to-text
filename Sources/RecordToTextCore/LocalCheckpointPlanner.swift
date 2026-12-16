@@ -504,6 +504,12 @@ public enum LocalCheckpointPlanner {
         let hasIdentity = fileManager.fileExists(atPath: layout.identityURL.path)
         let hasManifest = fileManager.fileExists(atPath: layout.manifestURL.path)
         guard hasIdentity || hasManifest else {
+            if let legacyV1 = LocalCheckpointValidator.detectLegacyV1(
+                in: layout.root.deletingLastPathComponent(),
+                fileManager: fileManager
+            ) {
+                throw LocalCheckpointError.legacyV1Detected(path: legacyV1.path)
+            }
             let manifest = try freeze(
                 layout: layout,
                 identity: identity,

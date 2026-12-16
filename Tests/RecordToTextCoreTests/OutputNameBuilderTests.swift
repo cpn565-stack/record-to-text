@@ -108,4 +108,22 @@ final class OutputNameBuilderTests: XCTestCase {
         XCTAssertEqual(snapshot.outputFilenameSuffix, "_逐字稿")
         XCTAssertEqual(snapshot.rawFilenameSuffix, "_Qwen原始")
     }
+
+    func testTranscriptMergerSortsSplitFilesAndNeverOverwritesOutput() throws {
+        let root = try TestSupport.makeTemporaryDirectory()
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let first = root.appendingPathComponent("會議_逐字稿_第1-2段.txt")
+        let second = root.appendingPathComponent("會議_逐字稿_第2-2段.txt")
+        try AtomicFileWriter.writeText("第一段內容。", to: first)
+        try AtomicFileWriter.writeText("第二段內容。", to: second)
+
+        let result = try TranscriptMerger.merge([second, first], directory: root)
+        let merged = try String(contentsOf: result.outputURL, encoding: .utf8)
+        let secondResult = try TranscriptMerger.merge([first, second], directory: root)
+
+        XCTAssertEqual(result.inputURLs, [first, second])
+        XCTAssertEqual(result.outputURL.lastPathComponent, "會議_逐字稿_合併.txt")
+        XCTAssertEqual(merged, "第一段內容。\n\n第二段內容。")
+        XCTAssertEqual(secondResult.outputURL.lastPathComponent, "會議_逐字稿_合併_2.txt")
+    }
 }

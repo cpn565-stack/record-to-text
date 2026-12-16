@@ -9,6 +9,8 @@ public struct ApplicationPaths: Equatable, Sendable {
     public let turnIndexes: URL
     public let settings: URL
     public let glossaries: URL
+    public let jobJournal: URL
+    /// Legacy dual-file paths retained only for one-time startup migration and test fixtures.
     public let recentJobs: URL
     public let jobLedger: URL
 
@@ -21,6 +23,7 @@ public struct ApplicationPaths: Equatable, Sendable {
         self.turnIndexes = root.appendingPathComponent("Turn-Indexes", isDirectory: true)
         self.settings = root.appendingPathComponent("settings.json")
         self.glossaries = root.appendingPathComponent("glossaries.json")
+        self.jobJournal = root.appendingPathComponent("job-journal.json")
         self.recentJobs = root.appendingPathComponent("recent-jobs.json")
         self.jobLedger = root.appendingPathComponent("job-ledger.json")
     }

@@ -287,8 +287,8 @@ final class WorkspacePresentationTests: XCTestCase {
         release.signal()
         if delayed {
             try await model.flushJobPersistence()
-            let store = JobPersistenceStore(ledgerURL: paths.jobLedger, recentURL: paths.recentJobs)
-            let saved = try XCTUnwrap(store.recover(repairOutputs: false))
+            let store = JobPersistenceStore(journalURL: paths.jobJournal)
+            let saved = try XCTUnwrap(store.recover())
             XCTAssertEqual(saved.jobs.map(\.id), [failed.id])
             XCTAssertNil(saved.pendingCleanup)
             XCTAssertTrue(FileManager.default.fileExists(atPath: first.path))

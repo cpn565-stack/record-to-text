@@ -491,19 +491,11 @@ final class OptimizationSpec20261208Batch3Tests: XCTestCase {
         )
         var parent = TranscriptionJob(sourcePath: sourceURL.path, snapshot: snapshot, stage: .failed)
         let parentRecoveryDir = paths.tempRecovery.appendingPathComponent(parent.id.uuidString, isDirectory: true)
-        let v1Dir = try LocalChunkCheckpoint.createSecureDirectory(in: parentRecoveryDir)
-        try Data(
-            """
-            {
-              "schemaVersion": 1,
-              "fingerprint": "\(String(repeating: "a", count: 64))",
-              "totalChunks": 2,
-              "completedChunks": [
-                {"index": 0, "text": "已完成一段。", "containsSkippedAudio": false}
-              ]
-            }
-            """.utf8
-        ).write(to: v1Dir.appendingPathComponent("segment-0001-of-0001.chunks.json"))
+        try TestSupport.writeUsableLocalV2Checkpoint(
+            in: parentRecoveryDir,
+            jobID: parent.id,
+            completedText: "已完成一段。"
+        )
         parent.failure = JobFailure(
             stage: .transcribing,
             userMessage: "已保留檢查點",

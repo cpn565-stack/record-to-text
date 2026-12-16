@@ -1120,7 +1120,7 @@ struct JobRowView: View {
                    stage == .failed || stage == .cancelled || stage == .interrupted,
                    let recoveryDirectory
                 {
-                    localResume = LocalChunkCheckpoint.containsUsableCheckpoint(
+                    localResume = LocalCheckpointValidator.containsUsableCheckpointV2(
                         in: URL(fileURLWithPath: recoveryDirectory, isDirectory: true),
                         fileManager: fm
                     )

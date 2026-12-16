@@ -513,7 +513,8 @@ public final class TranscriptionEngine {
             runner.cancelCurrent()
             if job.snapshot.backendType == .localQwen,
                fileManager.fileExists(atPath: localRecoveryDirectory.path),
-               !LocalChunkCheckpoint.containsUsableCheckpoint(in: localRecoveryDirectory, fileManager: fileManager) {
+               !LocalCheckpointValidator.containsUsableCheckpointV2(in: localRecoveryDirectory, fileManager: fileManager),
+               !LocalChunkCheckpoint.containsUsableV1Checkpoint(in: localRecoveryDirectory, fileManager: fileManager) {
                 try? fileManager.removeItem(at: localRecoveryDirectory)
             }
             if job.snapshot.backendType != .localQwen, fileManager.fileExists(atPath: segmentManifestURL.path) {

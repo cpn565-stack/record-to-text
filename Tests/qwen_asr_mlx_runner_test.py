@@ -140,141 +140,24 @@ class MLXRunnerTests(unittest.TestCase):
         ):
             return mlx_runner.transcribe(request)
 
-    def test_prompt_echo_in_later_chunk_fails_and_preserves_partial(self) -> None:
+    def test_missing_checkpoint_v2_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             request = self.make_request(directory)
+            with self.assertRaisesRegex(ValueError, "checkpointV2 is required"):
+                mlx_runner.validate_request(request)
             events: list[tuple[str, dict]] = []
-            model = FakeModel([
-                FakeResult("前一個 chunk 的正常內容。"),
-                FakeResult(self.prompt),
-            ])
-
-            with self.assertRaises(SystemExit) as context:
+            model = FakeModel([FakeResult("應被拒絕")])
+            with self.assertRaisesRegex(ValueError, "checkpointV2 is required"):
                 self.run_with_fake_runtime(request, model, events)
-
-            self.assertEqual(context.exception.code, 2)
-            output = Path(request["outputPath"])
-            partial = output.with_name(f"{output.name}.partial.txt")
-            self.assertFalse(output.exists())
-            self.assertEqual(partial.read_text(encoding="utf-8"), "[00:00:00 - 00:00:02]\n\n前一個 chunk 的正常內容。")
-            self.assertNotIn("completed", [event_type for event_type, _ in events])
-            self.assertIn(
-                ("error", {"code": "prompt_echo_only", "message": "模型只回吐了送入的 Prompt／詞庫，沒有產生可用逐字稿。", "recoverable": True}),
-                events,
-            )
-
-    def test_general_chunk_failure_preserves_completed_partial(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            request = self.make_request(directory)
-            events: list[tuple[str, dict]] = []
-            model = FakeModel([
-                FakeResult("前一個 chunk 的正常內容。"),
-                RuntimeError("fake native failure"),
-            ])
-
-            with self.assertRaisesRegex(RuntimeError, "fake native failure"):
-                self.run_with_fake_runtime(request, model, events)
-
-            output = Path(request["outputPath"])
-            partial = output.with_name(f"{output.name}.partial.txt")
-            self.assertFalse(output.exists())
-            self.assertEqual(partial.read_text(encoding="utf-8"), "[00:00:00 - 00:00:02]\n\n前一個 chunk 的正常內容。")
-            self.assertNotIn("completed", [event_type for event_type, _ in events])
-
-    def test_retry_resumes_from_completed_chunk_checkpoint(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            request = self.make_request(directory)
-            first_events: list[tuple[str, dict]] = []
-            first_model = FakeModel([
-                FakeResult("第一塊內容。"),
-                RuntimeError("fake timeout"),
-            ])
-
-            with self.assertRaisesRegex(RuntimeError, "fake timeout"):
-                self.run_with_fake_runtime(request, first_model, first_events)
-
-            output = Path(request["outputPath"])
-            checkpoint = output.with_name(f"{output.name}.chunks.json")
-            self.assertTrue(checkpoint.exists())
-
-            second_events: list[tuple[str, dict]] = []
-            second_model = FakeModel([FakeResult("第二塊內容。")])
-            self.run_with_fake_runtime(request, second_model, second_events)
-
-            self.assertEqual(
-                output.read_text(encoding="utf-8"),
-                "[00:00:00 - 00:00:04]\n\n第一塊內容。第二塊內容。",
-            )
-            self.assertTrue(checkpoint.exists())
-            checkpoint_payload = json.loads(checkpoint.read_text(encoding="utf-8"))
-            self.assertEqual(len(checkpoint_payload["completedChunks"]), 2)
-            self.assertEqual(checkpoint_payload["completedChunks"][0]["text"], "第一塊內容。")
-            self.assertFalse(
-                output.with_name(f"{output.name}.partial.txt").exists()
-            )
-            self.assertTrue(
-                any(
-                    event_type == "log"
-                    and "沿用前 1/2 塊" in payload.get("message", "")
-                    for event_type, payload in second_events
-                )
-            )
-
-    def test_ten_minute_sections_preserve_two_minute_inference_and_short_tail(self):
-        with tempfile.TemporaryDirectory() as directory:
-            request = self.make_request(directory)
-            request["chunkDurationSeconds"] = 120
-            request["timeOffsetSeconds"] = 3600
-            model = FakeModel([FakeResult(f"第{i}塊。") for i in range(1, 12)])
-            self.run_with_fake_runtime(request, model, [], audio_length=1250)
-            text = Path(request["outputPath"]).read_text()
-            self.assertEqual(model.chunk_lengths, [120] * 10 + [50])
-            self.assertEqual(text, (
-                "[01:00:00 - 01:10:00]\n\n第1塊。第2塊。第3塊。第4塊。第5塊。\n\n"
-                "[01:10:00 - 01:20:00]\n\n第6塊。第7塊。第8塊。第9塊。第10塊。\n\n"
-                "[01:20:00 - 01:20:50]\n\n第11塊。"
-            ))
-
-    def test_resume_rebuilds_time_sections_without_repeating_completed_audio(self):
-        with tempfile.TemporaryDirectory() as directory:
-            request = self.make_request(directory)
-            request["chunkDurationSeconds"] = 120
-            # A manually sliced job plus an outer segment offset, not a round hour.
-            request["timeOffsetSeconds"] = 2477
-            first = FakeModel([FakeResult(f"第{i}塊。") for i in range(1, 7)] + [RuntimeError("interrupted")])
-            with self.assertRaisesRegex(RuntimeError, "interrupted"):
-                self.run_with_fake_runtime(request, first, [], audio_length=780)
-            output = Path(request["outputPath"])
-            partial = output.with_name(f"{output.name}.partial.txt").read_text()
-            self.assertIn("[00:51:17 - 00:53:17]", partial)
-            resumed = FakeModel([FakeResult("第7塊。")])
-            self.run_with_fake_runtime(request, resumed, [], audio_length=780)
-            self.assertEqual(resumed.chunk_lengths, [60])
-            self.assertEqual(output.read_text(), (
-                "[00:41:17 - 00:51:17]\n\n第1塊。第2塊。第3塊。第4塊。第5塊。\n\n"
-                "[00:51:17 - 00:54:17]\n\n第6塊。第7塊。"
-            ))
-
-    def test_empty_audio_result_does_not_become_heading_only_output(self):
-        with tempfile.TemporaryDirectory() as directory:
-            request = self.make_request(directory)
-            self.run_with_fake_runtime(request, FakeModel([FakeResult(""), FakeResult(" ")]), [])
-            self.assertEqual(Path(request["outputPath"]).read_text(), "")
-
-    def test_gap_marker_remains_under_its_actual_audio_section(self):
-        with tempfile.TemporaryDirectory() as directory:
-            request = self.make_request(directory)
-            request["timeOffsetSeconds"] = 1200
-            events = []
-            self.run_with_fake_runtime(request, FakeModel([FakeResult("前段。"), FakeResult("capped", 10)]), events)
-            text = Path(request["outputPath"]).read_text()
-            self.assertTrue(text.startswith("[00:20:00 - 00:20:04]\n\n前段。"))
-            self.assertIn("此處約缺少 2 秒", text)
-            self.assertTrue(next(payload for event, payload in events if event == "completed")["containsSkippedAudio"])
+            self.assertEqual(model.chunk_lengths, [])
+            self.assertFalse(Path(request["outputPath"]).exists())
 
     def test_invalid_time_offset_is_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
             request = self.make_request(directory)
+            request["checkpointV2"] = self.checkpoint_v2_block(
+                directory, prompt_channel=mlx_runner.PROMPT_CHANNEL_SYSTEM
+            )
             for offset in [-1, float("nan"), float("inf"), True, "120"]:
                 with self.subTest(offset=offset):
                     request["timeOffsetSeconds"] = offset
@@ -334,21 +217,6 @@ class MLXRunnerTests(unittest.TestCase):
                 )
             self.assertEqual(caught.exception.code, "local_identity_mismatch")
             self.assertEqual(model.chunk_lengths, [])
-
-    def test_a_request_without_a_block_is_unaffected(self):
-        """v1 jobs carry no declared channel, so nothing is asserted."""
-        with tempfile.TemporaryDirectory() as directory:
-            request = self.make_request(directory)
-            self.run_with_fake_runtime(
-                request,
-                FakeModel([FakeResult("這是 mock 逐字稿。")]),
-                [],
-                audio_length=2,
-                runtime_capability=(False, False),
-            )
-            self.assertIn(
-                "這是 mock 逐字稿。", Path(request["outputPath"]).read_text()
-            )
 
     def test_configure_environment_clears_offline_flags_when_switching_online(self) -> None:
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {}, clear=False):

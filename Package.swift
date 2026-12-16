@@ -18,10 +18,6 @@ let package = Package(
             targets: ["RecordToTextApp"]
         ),
         .executable(
-            name: "record-to-text-self-test",
-            targets: ["RecordToTextSelfTest"]
-        ),
-        .executable(
             name: "record-to-text-mock-helper",
             targets: ["RecordToTextMockHelper"]
         ),
@@ -42,14 +38,8 @@ let package = Package(
             resources: [
                 .copy("Resources/qwen_asr_chunking.py"),
                 .copy("Resources/qwen_asr_local_checkpoint.py"),
-                .copy("Resources/qwen_asr_mlx_runner.py"),
-                .copy("Resources/qwen_asr_transformers_runner.py")
+                .copy("Resources/qwen_asr_mlx_runner.py")
             ]
-        ),
-        .executableTarget(
-            name: "RecordToTextSelfTest",
-            dependencies: ["RecordToTextCore"],
-            path: "Tools/SelfTest"
         ),
         .executableTarget(
             name: "RecordToTextMockHelper",

@@ -203,9 +203,10 @@ public enum LocalSourceVerification {
     /// §2.1 steps 1–2 and §4: snapshot the source, then collect every fact the
     /// frozen identity needs.
     ///
-    /// An unstable source or an unverifiable snapshot is a hard stop, not a
-    /// downgrade — §7 forbids a silent fallback that skips identity checks. Only
-    /// "this model has no verifiable content manifest" degrades to v1.
+    /// An unstable source, unverifiable snapshot, or missing/unpinned model
+    /// manifest is a hard stop — §7 forbids a silent fallback that skips
+    /// identity checks, and `qwen_asr_mlx_runner.py` requires v2 checkpoints.
+    /// Only non-MLX test helpers return `nil`.
     static func prepareLocalCheckpointV2(
         job: TranscriptionJob,
         offline: Bool,
@@ -239,11 +240,11 @@ public enum LocalSourceVerification {
         } catch {
             update(
                 .log(
-                    level: "info",
-                    message: "模型內容 manifest 不可驗證（\(error.localizedDescription)）；本次不建立 local-checkpoint-v2，跨次續跑不可用。"
+                    level: "error",
+                    message: "模型內容 manifest 不可驗證（\(error.localizedDescription)）；無法建立 local-checkpoint-v2，已中止轉錄。"
                 )
             )
-            return nil
+            throw error
         }
         update(
             .log(
@@ -471,8 +472,8 @@ public enum LocalSourceVerification {
 
 /// Identity facts gathered before any audio is decoded.
 ///
-/// A `nil` return from `prepareLocalCheckpointV2` means the run stays on the v1
-/// path: no v2 checkpoint is written, so nothing can mistakenly resume from it.
+/// A `nil` return from `prepareLocalCheckpointV2` occurs only for non-MLX test
+/// helpers that do not implement the v2 checkpoint contract.
 struct LocalV2Preparation {
     let sourceFacts: LocalSourceFacts
     let snapshotURL: URL

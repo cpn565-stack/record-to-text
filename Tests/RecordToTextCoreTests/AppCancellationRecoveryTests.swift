@@ -128,24 +128,10 @@ final class AppCancellationRecoveryTests: XCTestCase {
             jobID.uuidString,
             isDirectory: true
         )
-        let checkpointDirectory = try LocalChunkCheckpoint.createSecureDirectory(
-            in: recovery
-        )
-        try Data(
-            """
-            {
-              "schemaVersion": 1,
-              "fingerprint": "\(String(repeating: "c", count: 64))",
-              "totalChunks": 3,
-              "completedChunks": [
-                {"index": 0, "text": "第一塊。", "containsSkippedAudio": false}
-              ]
-            }
-            """.utf8
-        ).write(
-            to: checkpointDirectory.appendingPathComponent(
-                "segment-0001-of-0001.chunks.json"
-            )
+        try TestSupport.writeUsableLocalV2Checkpoint(
+            in: recovery,
+            jobID: jobID,
+            completedText: "第一塊。"
         )
 
         let failure = AppViewModel.localChunkRecoveryFailure(
@@ -157,6 +143,26 @@ final class AppCancellationRecoveryTests: XCTestCase {
         XCTAssertEqual(failure?.stage, .cancelled)
         XCTAssertEqual(failure?.recoveryDirectory, recovery.path)
         XCTAssertNil(failure?.partialTranscriptPath)
+
+        // Legacy V1 only directory must not advertise resumable localChunkRecoveryFailure.
+        let legacyID = UUID()
+        let legacyRecovery = paths.tempRecovery.appendingPathComponent(legacyID.uuidString, isDirectory: true)
+        let legacyDir = LocalChunkCheckpoint.directory(in: legacyRecovery)
+        try FileManager.default.createDirectory(at: legacyDir, withIntermediateDirectories: true)
+        try Data(
+            """
+            {"schemaVersion":1,"fingerprint":"\(String(repeating: "c", count: 64))","totalChunks":3,
+             "completedChunks":[{"index":0,"text":"舊版一段。","containsSkippedAudio":false}]}
+            """.utf8
+        ).write(to: legacyDir.appendingPathComponent("segment-0001-of-0001.chunks.json"))
+        XCTAssertNil(
+            AppViewModel.localChunkRecoveryFailure(
+                jobID: legacyID,
+                stage: .cancelled,
+                paths: paths,
+                technicalDetails: "cancelled"
+            )
+        )
     }
 
     func testRecoveryReportHidesOnlyActiveTempRecoveryDirectory() {

@@ -512,22 +512,14 @@ final class OptimizationSpec20261208Build28Tests: XCTestCase {
             manifestURL: cloudParentCP.directory.appendingPathComponent(RecoveryScanner.segmentManifestFileName)
         )
 
-        // 2) Local Qwen continuation child with valid chunk checkpoint in parent directory fails before engine.
+        // 2) Local Qwen continuation child with valid v2 checkpoint in parent directory fails before engine.
         let localParentID = UUID()
         let localParentDir = paths.tempRecovery.appendingPathComponent(localParentID.uuidString, isDirectory: true)
-        let localChunksDir = try LocalChunkCheckpoint.createSecureDirectory(in: localParentDir)
-        try Data(
-            """
-            {
-              "schemaVersion": 1,
-              "fingerprint": "\(String(repeating: "a", count: 64))",
-              "totalChunks": 3,
-              "completedChunks": [
-                {"index": 0, "text": "第一塊已完成。", "containsSkippedAudio": false}
-              ]
-            }
-            """.utf8
-        ).write(to: localChunksDir.appendingPathComponent("segment-0001-of-0001.chunks.json"))
+        try TestSupport.writeUsableLocalV2Checkpoint(
+            in: localParentDir,
+            jobID: localParentID,
+            completedText: "第一塊已完成。"
+        )
 
         let localSnapshot = JobSnapshot(
             modelID: "mlx-community/Qwen3-ASR-1.7B-8bit",

@@ -35,8 +35,12 @@ final class AppCredentialMigrationTests: XCTestCase {
         XCTAssertEqual(model.jobs.first?.snapshot.requestedModelID, "custom-vertex")
         XCTAssertEqual(model.jobs.first?.snapshot.backendType, .vertexAI)
         try await model.flushJobPersistence()
-        let saved = try JSONRepository<JobLedgerCollection>(url: ApplicationPaths(root: root).jobLedger).load(default: .init(jobs: []))
+        let paths = ApplicationPaths(root: root)
+        let saved = try XCTUnwrap(JobPersistenceStore(journalURL: paths.jobJournal).recover())
         XCTAssertEqual(saved.jobs.first?.snapshot.backendType, .vertexAI)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: paths.jobLedger.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: paths.recentJobs.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("job-journal.previous.json").path))
     }
 
     func testEngineChangesExcludeRunningAndCheckpointJobs() {
@@ -188,7 +192,9 @@ final class AppCredentialMigrationTests: XCTestCase {
             "settings-legacy-secret"
         )
         XCTAssertFalse(try fileContainsSecret(fixture.paths.settings))
-        XCTAssertFalse(try fileContainsSecret(fixture.paths.jobLedger))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.paths.jobJournal.path))
+        XCTAssertFalse(try fileContainsSecret(fixture.paths.jobJournal))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.paths.jobLedger.path))
     }
 
     func testFailedMigrationLeavesLegacyFilesUntouchedAcrossPersistenceAttempts() async throws {
@@ -207,6 +213,7 @@ final class AppCredentialMigrationTests: XCTestCase {
 
         XCTAssertEqual(try Data(contentsOf: fixture.paths.settings), originalSettings)
         XCTAssertEqual(try Data(contentsOf: fixture.paths.jobLedger), originalLedger)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.paths.jobJournal.path))
         XCTAssertEqual(
             viewModel.settings.googleAIStudioAPIKey,
             "settings-legacy-secret"
@@ -234,7 +241,9 @@ final class AppCredentialMigrationTests: XCTestCase {
         XCTAssertEqual(viewModel.settings.googleAIStudioAPIKey, "keychain-secret")
         XCTAssertEqual(store.saveCallCount, 0)
         XCTAssertFalse(try fileContainsSecret(fixture.paths.settings))
-        XCTAssertFalse(try fileContainsSecret(fixture.paths.jobLedger))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.paths.jobJournal.path))
+        XCTAssertFalse(try fileContainsSecret(fixture.paths.jobJournal))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.paths.jobLedger.path))
     }
 
     func testClearAfterMigrationRecoverySanitizesLedgerAndCannotResurrectKey() async throws {
@@ -253,7 +262,9 @@ final class AppCredentialMigrationTests: XCTestCase {
         do { let result = await firstLaunch.setGoogleAIStudioAPIKey(nil); XCTAssertTrue(result) }
         XCTAssertEqual(firstLaunch.googleAIStudioCredentialStorageState, .absent)
         XCTAssertFalse(try fileContainsSecret(fixture.paths.settings))
-        XCTAssertFalse(try fileContainsSecret(fixture.paths.jobLedger))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.paths.jobJournal.path))
+        XCTAssertFalse(try fileContainsSecret(fixture.paths.jobJournal))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.paths.jobLedger.path))
 
         let secondLaunch = AppViewModel(
             paths: fixture.paths,

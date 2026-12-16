@@ -1,3 +1,4 @@
+import Darwin
 import XCTest
 @testable import RecordToTextCore
 
@@ -23,17 +24,53 @@ final class OutputPublicationTests: XCTestCase {
     }
 
     func testProcessCrashAcrossPublicationJournalAndCleanup() throws {
+        let env = ProcessInfo.processInfo.environment
+        if let rootPath = env["RTT_PUBLICATION_CRASH_ROOT"],
+           let stage = env["RTT_PUBLICATION_CRASH_STAGE"]
+        {
+            let paths = ApplicationPaths(root: URL(fileURLWithPath: rootPath, isDirectory: true))
+            func stop(_ point: String) { if stage == point { Darwin._exit(73) } }
+            do {
+                let store = JobPersistenceStore(journalURL: paths.jobJournal, checkpoint: stop)
+                guard let job = try store.recover()?.jobs.first else { Darwin.exit(75) }
+                let output = paths.root.appendingPathComponent("final.txt")
+                let publication = OutputPublicationStore(paths: paths)
+                try publication.prepare(job: job, result: .init(outputURL: output, rawOutputURL: nil, duration: 1), text: "完整正式稿")
+                stop("beforePublish")
+                try AtomicFileWriter.writeTextNew("完整正式稿", to: output)
+                stop("afterPublish")
+                guard let completed = try publication.recover(job: job) else { Darwin.exit(76) }
+                let snapshot = PersistenceSnapshot(revision: 2, jobs: [completed], recentJobs: [], recentHistoryLimit: 10)
+                try store.write(snapshot)
+                stop("beforeCleanup")
+                publication.prune(after: snapshot)
+                stop("afterCleanup")
+                Darwin.exit(0)
+            } catch {
+                Darwin.exit(74)
+            }
+        }
+
+        let bundlePath = Bundle(for: OutputPublicationTests.self).bundleURL.path
         for stage in ["beforePublish", "afterPublish", "beforeJournal", "afterJournal", "beforeCleanup", "afterCleanup"] {
             let root = try TestSupport.makeTemporaryDirectory()
             defer { try? FileManager.default.removeItem(at: root) }
             let paths = ApplicationPaths(root: root)
             let snapshot = JobSnapshot(modelID: "fixture", glossaryID: nil, glossaryName: nil, terms: [], prompt: "fixture", outputLocationMode: .fixedDirectory, outputDirectory: root.path, keepRawTranscript: false)
             let job = TranscriptionJob(sourcePath: "/fixture.wav", snapshot: snapshot)
-            let store = JobPersistenceStore(ledgerURL: paths.jobLedger, recentURL: paths.recentJobs)
+            let store = JobPersistenceStore(journalURL: paths.jobJournal)
             try store.write(.init(revision: 1, jobs: [job], recentJobs: [], recentHistoryLimit: 10))
             let process = Process()
-            process.executableURL = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent(".build/debug/record-to-text-self-test")
-            process.arguments = ["--publication-crash-fixture", root.path, stage]
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+            process.arguments = [
+                "xctest", "-XCTest",
+                "RecordToTextCoreTests.OutputPublicationTests/testProcessCrashAcrossPublicationJournalAndCleanup",
+                bundlePath
+            ]
+            var childEnv = env.filter { ["PATH", "HOME", "LANG", "DEVELOPER_DIR", "CFFIXED_USER_HOME", "TMPDIR", "DIRHELPER_USER_DIR_SUFFIX"].contains($0.key) }
+            childEnv["RTT_PUBLICATION_CRASH_ROOT"] = root.path
+            childEnv["RTT_PUBLICATION_CRASH_STAGE"] = stage
+            process.environment = childEnv
             try process.run(); process.waitUntilExit()
             XCTAssertEqual(process.terminationStatus, 73, stage)
             let recovered = try XCTUnwrap(store.recover())

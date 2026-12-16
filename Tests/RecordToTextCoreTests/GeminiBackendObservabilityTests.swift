@@ -236,4 +236,66 @@ final class GeminiBackendObservabilityTests: XCTestCase {
             .flashOnly
         )
     }
+
+    func testGeminiTransportHelperDetectsPOSIX40AndNestedUnderlyingErrors() {
+        let directPOSIX40 = NSError(
+            domain: NSPOSIXErrorDomain,
+            code: 40,
+            userInfo: [NSLocalizedDescriptionKey: "Message too long"]
+        )
+        let directPOSIX2 = NSError(domain: NSPOSIXErrorDomain, code: 2, userInfo: [:])
+        let cfStream40 = NSError(
+            domain: "kCFErrorDomainCFNetwork",
+            code: -1005,
+            userInfo: [
+                "_kCFStreamErrorCodeKey": 40,
+                "_kCFStreamErrorDomainKey": 1
+            ]
+        )
+        let wrappedPOSIX40 = NSError(
+            domain: NSURLErrorDomain,
+            code: NSURLErrorCannotConnectToHost,
+            userInfo: [NSUnderlyingErrorKey: directPOSIX40]
+        )
+        let nestedWrapped = NSError(
+            domain: "CustomDomain",
+            code: 999,
+            userInfo: [NSUnderlyingErrorKey: wrappedPOSIX40]
+        )
+
+        XCTAssertTrue(GeminiTransportHelper.isPOSIXMessageTooLarge(directPOSIX40))
+        XCTAssertFalse(GeminiTransportHelper.isPOSIXMessageTooLarge(directPOSIX2))
+        XCTAssertTrue(GeminiTransportHelper.isPOSIXMessageTooLarge(cfStream40))
+        XCTAssertTrue(GeminiTransportHelper.isPOSIXMessageTooLarge(wrappedPOSIX40))
+        XCTAssertTrue(GeminiTransportHelper.isPOSIXMessageTooLarge(nestedWrapped))
+    }
+
+    func testGeminiTransportHelperTemporaryRequestFileUsesTightPermissions() throws {
+        let testData = Data("{\"test\":\"gemini_transport_payload\"}".utf8)
+        let tempURL = try GeminiTransportHelper.writeTemporaryRequestFile(
+            data: testData,
+            prefix: "xctest_req"
+        )
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: tempURL.path))
+        XCTAssertEqual(try Data(contentsOf: tempURL), testData)
+        let fileAttrs = try FileManager.default.attributesOfItem(atPath: tempURL.path)
+        let dirAttrs = try FileManager.default.attributesOfItem(
+            atPath: tempURL.deletingLastPathComponent().path
+        )
+        XCTAssertEqual((fileAttrs[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+        XCTAssertEqual((dirAttrs[.posixPermissions] as? NSNumber)?.intValue, 0o700)
+    }
+
+    func testTransportMessageTooLargeProvidesExplicitChannelDiagnosticText() {
+        let vertexError = VertexAIError.transportMessageTooLarge.localizedDescription
+        let aiStudioError = GoogleAIStudioError.transportMessageTooLarge.localizedDescription
+
+        XCTAssertTrue(vertexError.contains("傳輸通道"))
+        XCTAssertTrue(vertexError.contains("不是音檔超過 Gemini 時長上限"))
+        XCTAssertFalse(vertexError.contains("無法完成作業。訊息太長"))
+        XCTAssertTrue(aiStudioError.contains("傳輸通道"))
+        XCTAssertTrue(aiStudioError.contains("不是音檔超過 Gemini 時長上限"))
+    }
 }

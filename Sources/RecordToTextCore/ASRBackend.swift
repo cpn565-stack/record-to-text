@@ -41,7 +41,6 @@ public struct ASRRequest: Codable, Equatable, Sendable {
     public let chunkDurationSeconds: Double
     public let segmentIndex: Int
     public let segmentCount: Int
-    public let chunkCheckpointDirectory: String?
     /// Start of this segment in the original recording (optional for older requests).
     public let timeOffsetSeconds: Double?
     /// v2 checkpoint coordinates. A single optional block keeps the contract
@@ -65,7 +64,6 @@ public struct ASRRequest: Codable, Equatable, Sendable {
         chunkDurationSeconds: Double = ASRRequest.defaultChunkDurationSeconds,
         segmentIndex: Int = 1,
         segmentCount: Int = 1,
-        chunkCheckpointDirectory: String? = nil,
         timeOffsetSeconds: Double? = nil,
         checkpointV2: ASRCheckpointV2? = nil
     ) {
@@ -84,7 +82,6 @@ public struct ASRRequest: Codable, Equatable, Sendable {
         self.chunkDurationSeconds = chunkDurationSeconds
         self.segmentIndex = segmentIndex
         self.segmentCount = segmentCount
-        self.chunkCheckpointDirectory = chunkCheckpointDirectory
         self.timeOffsetSeconds = timeOffsetSeconds
         self.checkpointV2 = checkpointV2
     }
