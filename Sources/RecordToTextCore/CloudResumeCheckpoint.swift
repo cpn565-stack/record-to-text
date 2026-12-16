@@ -7,19 +7,22 @@ public struct ReusableCloudSegment: Equatable, Sendable {
     public let status: AudioSegmentStatus
     public let metadata: CloudTranscriptionMetadata?
     public let diagnostic: CloudSegmentDiagnostic?
+    public let astraTurns: AstraSegmentTurns?
 
     public init(
         segmentIndex: Int,
         transcript: String,
         status: AudioSegmentStatus,
         metadata: CloudTranscriptionMetadata?,
-        diagnostic: CloudSegmentDiagnostic? = nil
+        diagnostic: CloudSegmentDiagnostic? = nil,
+        astraTurns: AstraSegmentTurns? = nil
     ) {
         self.segmentIndex = segmentIndex
         self.transcript = transcript
         self.status = status
         self.metadata = metadata
         self.diagnostic = diagnostic
+        self.astraTurns = astraTurns
     }
 }
 
@@ -296,12 +299,18 @@ public enum CloudResumeCheckpointLoader {
                     throw CloudResumeCheckpointError.incompatibleRecovery("詞彙參照的來源片段已變更，請先取回已完成的內容。")
                 }
             }
+            let loadedTurns = try loadReusableTurns(
+                for: record,
+                transcript: transcript,
+                recoverySegmentsDirectory: recoverySegmentsDirectory
+            )
             reusable[plannedIndex] = ReusableCloudSegment(
                 segmentIndex: plannedIndex,
                 transcript: transcript,
                 status: record.status,
                 metadata: record.cloudMetadata,
-                diagnostic: record.diagnostic
+                diagnostic: record.diagnostic,
+                astraTurns: loadedTurns
             )
         }
 
@@ -368,6 +377,47 @@ public enum CloudResumeCheckpointLoader {
             checkpoint.pendingDiscardedByRoot = recovered
         }
         return checkpoint
+    }
+
+    private static func loadReusableTurns(
+        for record: AudioSegmentRecord,
+        transcript: String,
+        recoverySegmentsDirectory: URL
+    ) throws -> AstraSegmentTurns? {
+        guard record.turnsPath != nil || record.turnsHash != nil else {
+            return nil
+        }
+        guard let rawTurnsPath = record.turnsPath,
+              let expectedHash = record.turnsHash else {
+            throw CloudResumeCheckpointError.noReusableSegments
+        }
+        let rawURL = URL(fileURLWithPath: rawTurnsPath)
+        let candidateInDir = recoverySegmentsDirectory.appendingPathComponent(rawURL.lastPathComponent)
+        let resolvedRaw = rawURL.standardizedFileURL.resolvingSymlinksInPath()
+        let resolvedCandidate = candidateInDir.standardizedFileURL.resolvingSymlinksInPath()
+        let values = try? candidateInDir.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        guard resolvedRaw.path == resolvedCandidate.path,
+              resolvedCandidate.deletingLastPathComponent().path == recoverySegmentsDirectory.path,
+              values?.isRegularFile == true,
+              values?.isSymbolicLink == false,
+              let turnsData = try? Data(contentsOf: candidateInDir),
+              SHA256.hash(data: turnsData).map({ String(format: "%02x", $0) }).joined() == expectedHash,
+              let decoded = try? JSONDecoder().decode(AstraSegmentTurns.self, from: turnsData),
+              decoded.isValid(for: transcript) else {
+            throw CloudResumeCheckpointError.noReusableSegments
+        }
+        let expectedBounds = AudioRange(
+            Int((record.startSeconds * 1000).rounded()),
+            Int((record.endSeconds * 1000).rounded())
+        )
+        guard decoded.bounds == expectedBounds else {
+            throw CloudResumeCheckpointError.noReusableSegments
+        }
+        if let review = record.diagnostic?.timestampReview,
+           review.needsReview != decoded.timestampNeedsReview {
+            throw CloudResumeCheckpointError.noReusableSegments
+        }
+        return decoded
     }
 
     private static func standardizedPath(_ path: String) -> String {

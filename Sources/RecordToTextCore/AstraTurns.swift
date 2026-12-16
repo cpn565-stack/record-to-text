@@ -71,7 +71,13 @@ enum AstraTurns {
         let uncertain: Bool
     }
 
-    static func render(_ response: Response, range: AudioRange, snapshot: JobSnapshot) throws -> TranscriptTimestampResult {
+    struct RenderResult: Equatable, Sendable {
+        let text: String
+        let review: TranscriptTimestampReview
+        let segmentTurns: AstraSegmentTurns
+    }
+
+    static func render(_ response: Response, range: AudioRange, snapshot: JobSnapshot) throws -> RenderResult {
         guard response.result != "no_speech", !response.turns.isEmpty else {
             throw OpenAIError.empty
         }
@@ -79,26 +85,10 @@ enum AstraTurns {
         var issues = [TranscriptTimestampIssue]()
         var stops = [String: Int]()
         let termContext = try CloudRecordingContext.referenceBlock(snapshot.cloudRecordingContext)
-        var aliases = [String: String]()
-        var lines = [(Int?, String)]()
-        var intervals = [AudioRange]()
-
-        func review(_ disposition: TranscriptTimestampReview.Disposition) -> TranscriptTimestampReview {
-            var result = TranscriptTimestampReview(disposition: disposition, issues: issues)
-            if issues.isEmpty {
-                result.astraIntervals = intervals
-            }
-            if let links = response.speaker_links, let refs = snapshot.openAI.references {
-                let terms = TermParser.merge([snapshot.terms])
-                let people = refs.people.compactMap { terms.indices.contains($0) ? terms[$0] : nil }
-                let candidates = response.result == "speech" && people.count == refs.people.count
-                    ? AstraReferences.candidates(links: links, turns: response.turns, people: people)
-                    : []
-                result.astraCandidates = candidates
-                result.discardedCandidateCount = links.count - candidates.count
-            }
-            return result
-        }
+        var aliases = [String: Int]()
+        let candidates = validatedCandidates(response: response, snapshot: snapshot)
+        var rawTurns = [AstraTurnFormatter.DraftTurn]()
+        rawTurns.reserveCapacity(response.turns.count)
 
         func flag(_ issue: TranscriptTimestampIssue) {
             if !issues.contains(issue) {
@@ -106,7 +96,7 @@ enum AstraTurns {
             }
         }
 
-        for turn in response.turns {
+        for (rowIndex, turn) in response.turns.enumerated() {
             try Task.checkCancellation()
             guard TranscriptBody.containsSpeech(turn.text) else {
                 throw OpenAIError.empty
@@ -119,16 +109,18 @@ enum AstraTurns {
                 recordingContextBlock: termContext
             )
             let speaker = turn.speaker?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            var label = "講者不明"
-            if !speaker.isEmpty {
-                if aliases[speaker] == nil {
-                    aliases[speaker] = "S\(aliases.count + 1)"
-                }
-                label = "片段 \(AudioRange.clock(range.start)) · " + (aliases[speaker] ?? label)
+            let speakerNumber: Int?
+            if speaker.isEmpty {
+                speakerNumber = nil
+            } else if let existing = aliases[speaker] {
+                speakerNumber = existing
+            } else {
+                let assigned = aliases.count + 1
+                aliases[speaker] = assigned
+                speakerNumber = assigned
             }
             let relative = range.relative(turn.start_ms, turn.end_ms)
             if let relative {
-                intervals.append(relative)
                 if relative.start < previous || (!speaker.isEmpty && relative.start < (stops[speaker] ?? 0)) {
                     flag(.invalidOrder)
                 }
@@ -137,33 +129,68 @@ enum AstraTurns {
             } else {
                 flag(turn.start_ms == nil && turn.end_ms == nil ? .missingIntervals : .outsideSegment)
             }
-            let warning = turn.uncertain || response.result == "uncertain" ? "〔待確認〕" : ""
-            lines.append((relative?.start, label + "：" + warning + turn.text))
+            let uncertain = turn.uncertain || response.result == "uncertain"
+            let candidateName = (speakerNumber != nil && !uncertain) ? candidates.byRow[rowIndex] : nil
+            rawTurns.append(
+                AstraTurnFormatter.DraftTurn(
+                    speaker: speakerNumber,
+                    startMs: relative?.start,
+                    endMs: relative?.end,
+                    uncertain: uncertain,
+                    body: turn.text,
+                    candidateName: candidateName
+                )
+            )
         }
 
-        if !issues.isEmpty {
-            let text = [range.heading, TranscriptTimestampValidator.reviewNotice] + lines.map(\.1)
-            return .init(text: text.joined(separator: "\n"), review: review(.segmentRangeOnly))
-        }
+        let needsReview = !issues.isEmpty
+        let finalTurns = needsReview
+            ? rawTurns.map {
+                AstraTurnFormatter.DraftTurn(
+                    speaker: $0.speaker,
+                    startMs: nil,
+                    endMs: nil,
+                    uncertain: $0.uncertain,
+                    body: $0.body,
+                    candidateName: $0.candidateName
+                )
+            }
+            : rawTurns
+        let formatted = try AstraTurnFormatter.formatSegment(
+            bounds: range,
+            timestampNeedsReview: needsReview,
+            turns: finalTurns
+        )
+        let review = TranscriptTimestampReview(
+            disposition: needsReview ? .segmentRangeOnly : .unchanged,
+            issues: issues,
+            discardedCandidateCount: candidates.discardedCount
+        )
+        let segmentTurns = AstraSegmentTurns(
+            bounds: range,
+            timestampNeedsReview: needsReview,
+            turns: formatted.entries
+        )
+        return RenderResult(text: formatted.text, review: review, segmentTurns: segmentTurns)
+    }
 
-        var paragraphs = [String]()
-        var lastBucket = -1
-        for (start, line) in lines {
-            guard let start else {
-                throw OpenAIError.invalid
-            }
-            let bucket = (start - range.start) / 300_000
-            if bucket != lastBucket {
-                let bucketStart = range.start + bucket * 300_000
-                guard let section = AudioRange(bucketStart, min(range.end, bucketStart + 300_000)) else {
-                    throw OpenAIError.invalid
-                }
-                paragraphs.append(section.heading)
-                lastBucket = bucket
-            }
-            paragraphs.append("約 " + AudioRange.clock(start) + "　" + line)
+    private static func validatedCandidates(
+        response: Response,
+        snapshot: JobSnapshot
+    ) -> (byRow: [Int: String], discardedCount: Int?) {
+        guard let links = response.speaker_links, let refs = snapshot.openAI.references else {
+            return ([:], nil)
         }
-        return .init(text: paragraphs.joined(separator: "\n"), review: review(.unchanged))
+        let terms = TermParser.merge([snapshot.terms])
+        let people = refs.people.compactMap { terms.indices.contains($0) ? terms[$0] : nil }
+        let accepted = response.result == "speech" && people.count == refs.people.count
+            ? AstraReferences.candidates(links: links, turns: response.turns, people: people)
+            : []
+        var byRow = [Int: String]()
+        for candidate in accepted {
+            byRow[candidate.row] = candidate.name
+        }
+        return (byRow, links.count - accepted.count)
     }
 }
 
@@ -241,6 +268,7 @@ extension OpenAIClient {
             )
         )
         result.timestampReview = rendered.review
+        result.astraTurns = rendered.segmentTurns
         return result
     }
 }

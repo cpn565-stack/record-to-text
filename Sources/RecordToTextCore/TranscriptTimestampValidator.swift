@@ -15,9 +15,6 @@ public struct TranscriptTimestampReview: Codable, Equatable, Sendable {
     }
     public let disposition: Disposition
     public let issues: [TranscriptTimestampIssue]
-    // Optional, absolute, numeric-only metadata. Older TXT files only have starts.
-    public var astraIntervals: [AudioRange]? = nil
-    public var astraCandidates: [AstraCandidate]? = nil
     public var discardedCandidateCount: Int? = nil
     public var needsReview: Bool { disposition == .segmentRangeOnly }
 }

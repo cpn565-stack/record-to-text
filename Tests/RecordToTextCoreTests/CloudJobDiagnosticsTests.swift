@@ -1,5 +1,6 @@
 import XCTest
 @testable import RecordToTextCore
+@testable import RecordToTextApp
 
 final class CloudJobDiagnosticsTests: XCTestCase {
     private func fixture() -> CloudJobDiagnostics {
@@ -72,5 +73,52 @@ final class CloudJobDiagnosticsTests: XCTestCase {
         XCTAssertGreaterThan(result.stageTimings.last!.seconds, 0)
         XCTAssertEqual(result.retryReasons, [.network])
         XCTAssertFalse(String(decoding: try JSONEncoder().encode(result), as: UTF8.self).contains("SECRET"))
+    }
+
+    func testDiagnosticsAndClipboardNeverContainRemovedAstraFields() throws {
+        let review = TranscriptTimestampReview(
+            disposition: .unchanged,
+            issues: [],
+            discardedCandidateCount: 2
+        )
+        let segment = CloudSegmentDiagnostic(
+            startSeconds: 0,
+            endSeconds: 300,
+            outcome: .completed,
+            timestampReview: review
+        )
+        let diagnostics = CloudJobDiagnostics(
+            audioDurationSeconds: 300,
+            segments: [segment],
+            postprocessingSeconds: 0.1
+        )
+        let snapshot = JobSnapshot(
+            modelID: OpenAIMode.deep.rawValue,
+            glossaryID: nil,
+            glossaryName: nil,
+            terms: [],
+            prompt: "",
+            outputLocationMode: .fixedDirectory,
+            outputDirectory: "/tmp",
+            keepRawTranscript: false,
+            backendType: .openAI
+        )
+        var job = TranscriptionJob(sourcePath: "/tmp/source.wav", snapshot: snapshot, stage: .completed)
+        job.cloudDiagnostics = diagnostics
+        let summary = RecentJobSummary(job: job)
+
+        let payloads: [String] = [
+            String(decoding: try JSONEncoder().encode(review), as: UTF8.self),
+            String(decoding: try JSONEncoder().encode(diagnostics), as: UTF8.self),
+            String(decoding: try JSONEncoder().encode(job), as: UTF8.self),
+            String(decoding: try JSONEncoder().encode(summary), as: UTF8.self),
+            JobDebugClipboard.dump(job),
+            JobDebugClipboard.dump(summary)
+        ]
+        for payload in payloads {
+            XCTAssertFalse(payload.contains("astraIntervals"), payload)
+            XCTAssertFalse(payload.contains("astraCandidates"), payload)
+        }
+        XCTAssertTrue(payloads[0].contains("discardedCandidateCount"))
     }
 }

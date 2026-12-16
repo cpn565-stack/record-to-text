@@ -14,7 +14,7 @@ final class AstraReadingExportTests: XCTestCase {
         let root = try TestSupport.makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
         let f = try AstraReadingFixture(root)
-        let edition = try XCTUnwrap(AstraReadingEdition(job: f.job, document: f.doc))
+        let edition = try XCTUnwrap(AstraReadingEdition(job: f.job, document: f.doc, index: f.index))
         let dest = edition.suggestedURL(in: root)
         for stage in ["temporaryCreated", "beforeRename"] {
             for failure in [POSIXError(.ENOSPC), CocoaError(.fileWriteOutOfSpace), CancellationError()] as [Error] {
@@ -37,7 +37,7 @@ final class AstraReadingExportTests: XCTestCase {
         let root = try TestSupport.makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
         let f = try AstraReadingFixture(root)
-        let edition = try XCTUnwrap(AstraReadingEdition(job: f.job, document: f.doc))
+        let edition = try XCTUnwrap(AstraReadingEdition(job: f.job, document: f.doc, index: f.index))
         let dest = edition.suggestedURL(in: root)
         let other = Data("其他程序新建的內容".utf8)
         XCTAssertThrowsError(try edition.export(to: dest) { stage in
@@ -63,7 +63,7 @@ final class AstraReadingExportTests: XCTestCase {
         let root = try TestSupport.makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
         let f = try AstraReadingFixture(root)
-        let edition = try XCTUnwrap(AstraReadingEdition(job: f.job, document: f.doc))
+        let edition = try XCTUnwrap(AstraReadingEdition(job: f.job, document: f.doc, index: f.index))
         let folder = root.appendingPathComponent("locked")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
         XCTAssertEqual(chmod(folder.path, 0o500), 0)
@@ -81,7 +81,7 @@ final class AstraReadingExportTests: XCTestCase {
         let root = try TestSupport.makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
         let f = try AstraReadingFixture(root)
-        let edition = try XCTUnwrap(AstraReadingEdition(job: f.job, document: f.doc))
+        let edition = try XCTUnwrap(AstraReadingEdition(job: f.job, document: f.doc, index: f.index))
         let folder = root.appendingPathComponent("gone")
         XCTAssertThrowsError(try edition.export(to: edition.suggestedURL(in: folder)))
         XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
@@ -95,7 +95,9 @@ final class AstraReadingExportTests: XCTestCase {
         let root = try TestSupport.makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
         let f = try AstraReadingFixture(root)
-        let model = AppViewModel(paths: ApplicationPaths(root: root.appendingPathComponent("Support")),
+        let supportPaths = ApplicationPaths(root: root.appendingPathComponent("Support"))
+        try f.writeIndex(to: supportPaths)
+        let model = AppViewModel(paths: supportPaths,
                                  systemTempRoot: root.appendingPathComponent("temp"),
                                  credentialStore: ExportTestCredentials())
         await model.waitForCredentialLoading()

@@ -307,12 +307,15 @@ final class MainWindowPolishTests: XCTestCase {
         for size in [NSSize(width: 760, height: 680), NSSize(width: 900, height: 780)] {
             let rect = NSRect(origin: .zero, size: size)
             let window = NSWindow(
-                contentRect: rect,
+                contentRect: NSRect(origin: NSPoint(x: -16_000, y: -16_000), size: size),
                 styleMask: [.borderless],
                 backing: .buffered,
                 defer: false
             )
             window.isReleasedWhenClosed = false
+            window.alphaValue = 0
+            window.ignoresMouseEvents = true
+            window.animationBehavior = .none
             let hosting = NSHostingView(rootView: MainView(viewModel: model))
             hosting.frame = rect
             window.contentView = hosting
@@ -715,12 +718,15 @@ final class MainWindowPolishTests: XCTestCase {
     ) async throws {
         let rect = NSRect(origin: .zero, size: size)
         let window = NSWindow(
-            contentRect: rect,
+            contentRect: NSRect(origin: NSPoint(x: -16_000, y: -16_000), size: size),
             styleMask: [.borderless],
             backing: .buffered,
             defer: false
         )
         window.isReleasedWhenClosed = false
+        window.alphaValue = 0
+        window.ignoresMouseEvents = true
+        window.animationBehavior = .none
         window.appearance = appearance
 
         let hosting = NSHostingView(

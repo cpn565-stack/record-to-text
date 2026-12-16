@@ -110,8 +110,10 @@ final class WorkspaceNativeVisualTests: XCTestCase {
         let root = try TestSupport.makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at:root) }
         let f = try AstraReadingFixture(root)
-        let model = AppViewModel(paths:ApplicationPaths(root:root.appendingPathComponent("Support")),
-                                 systemTempRoot:root.appendingPathComponent("temp"), credentialStore:VisualFixtureCredentialStore())
+        let supportPaths = ApplicationPaths(root: root.appendingPathComponent("Support"))
+        try f.writeIndex(to: supportPaths)
+        let model = AppViewModel(paths: supportPaths,
+                                 systemTempRoot: root.appendingPathComponent("temp"), credentialStore: VisualFixtureCredentialStore())
         await model.waitForCredentialLoading()
         let stub = AstraLostConnection()
         model.openAITransport = stub
@@ -237,10 +239,17 @@ final class WorkspaceNativeVisualTests: XCTestCase {
     }
 
     func testNativeWorkspaceStateAndSizeMatrix() async throws {
+        let allowForeground = ProcessInfo.processInfo.environment["RECORD_TO_TEXT_ALLOW_FOREGROUND_UI_TESTS"] == "1"
         let application = NSApplication.shared
         let originalActivationPolicy = application.activationPolicy()
-        _ = application.setActivationPolicy(.regular)
-        defer { _ = application.setActivationPolicy(originalActivationPolicy) }
+        if allowForeground {
+            _ = application.setActivationPolicy(.regular)
+        }
+        defer {
+            if allowForeground {
+                _ = application.setActivationPolicy(originalActivationPolicy)
+            }
+        }
         let root = try TestSupport.makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
         let paths = ApplicationPaths(root: root.appendingPathComponent("Support"))
@@ -416,7 +425,9 @@ final class WorkspaceNativeVisualTests: XCTestCase {
 
     private func render(_ model: AppViewModel, size: NSSize, appearance: NSAppearance.Name,
                         name: String, exportDirectory: URL?, content: AnyView? = nil, scrollFraction: CGFloat? = nil) async throws {
-        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
+        let allowForeground = ProcessInfo.processInfo.environment["RECORD_TO_TEXT_ALLOW_FOREGROUND_UI_TESTS"] == "1"
+        let origin = allowForeground ? NSPoint.zero : NSPoint(x: -16_000, y: -16_000)
+        let window = NSWindow(contentRect: NSRect(origin: origin, size: size),
             styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.appearance = NSAppearance(named: appearance)
@@ -427,8 +438,16 @@ final class WorkspaceNativeVisualTests: XCTestCase {
         let container = NSView(frame: hosting.frame)
         container.addSubview(hosting)
         window.contentView = container
-        window.makeKeyAndOrderFront(nil)
-        NSApplication.shared.activate(ignoringOtherApps: true)
+        if allowForeground {
+            window.makeKeyAndOrderFront(nil)
+            NSApplication.shared.activate(ignoringOtherApps: true)
+        } else {
+            window.alphaValue = 0
+            window.ignoresMouseEvents = true
+            window.animationBehavior = .none
+            window.collectionBehavior = [.transient, .ignoresCycle]
+            window.orderBack(nil)
+        }
         XCTAssertTrue(window.isVisible)
         defer { window.orderOut(nil); window.contentView = nil; window.close() }
         hosting.layoutSubtreeIfNeeded()

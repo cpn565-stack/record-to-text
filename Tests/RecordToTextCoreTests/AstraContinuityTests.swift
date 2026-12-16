@@ -23,19 +23,58 @@ final class AstraContinuityTests: XCTestCase {
     }
 
     func testC03C04PriorReferencesUseOnlyApprovedIndices() throws {
-        let source = """
-        片段 00:00:00.000 · S1：青禾 KPI，KPI，APAC。
-        片段 00:00:00.000 · S1：〔待確認〕Lin Lin Lin。
-        """
-        XCTAssertEqual(AstraReferences.matches(text:source,terms:words), [1,0])
-        let refs = AstraReferences(carryTerms:true,people:[3])
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bounds = AudioRange(0, 30_000)!
+        let formatted = try AstraTurnFormatter.formatSegment(
+            bounds: bounds,
+            timestampNeedsReview: true,
+            turns: [
+                .init(speaker: 1, startMs: nil, endMs: nil, uncertain: false, body: "青禾 KPI，KPI，APAC。"),
+                .init(speaker: 1, startMs: nil, endMs: nil, uncertain: true, body: "Lin Lin Lin。")
+            ]
+        )
+        let segmentTurns = AstraSegmentTurns(bounds: bounds, timestampNeedsReview: true, turns: formatted.entries)
+        XCTAssertEqual(AstraReferences.matches(turns: segmentTurns, segmentText: formatted.text, terms: words), [1, 0])
+
+        let txtURL = root.appendingPathComponent("segment-0001.txt")
+        let turnsURL = root.appendingPathComponent("segment-0001.turns.json")
+        try AtomicFileWriter.writeText(formatted.text, to: txtURL)
+        try AtomicFileWriter.write(try JSONEncoder().encode(segmentTurns), to: turnsURL)
+        var prior = AudioSegmentRecord(
+            segmentIndex: 1,
+            segmentCount: 2,
+            startSeconds: 0,
+            endSeconds: 30,
+            audioPath: "",
+            outputPath: txtURL.path,
+            status: .completed,
+            completedEventCount: 1,
+            turnsPath: turnsURL.path,
+            turnsHash: try FileIntegrity.sha256(of: turnsURL)
+        )
+        prior.transcriptHash = try FileIntegrity.sha256(of: txtURL)
+        let current = AudioSegmentRecord(
+            segmentIndex: 2,
+            segmentCount: 2,
+            startSeconds: 30,
+            endSeconds: 60,
+            audioPath: "",
+            outputPath: root.appendingPathComponent("segment-0002.txt").path
+        )
+        XCTAssertEqual(try AstraPriorSegment.terms([prior, current], before: 1, vocabulary: words), [1, 0])
+
+        try AtomicFileWriter.write(Data("{}".utf8), to: turnsURL)
+        XCTAssertThrowsError(try AstraPriorSegment.terms([prior, current], before: 1, vocabulary: words))
+
+        let refs = AstraReferences(carryTerms: true, people: [3])
         let terms = words + (1...30).map { "K\($0)" }
         let data = try refs.context(terms: terms, recent: Array(0..<terms.count))
-        XCTAssertEqual((data["recent_keyword_indexes"] as? [Int])?.count,24)
-        XCTAssertLessThanOrEqual(try JSONSerialization.data(withJSONObject:data).count,2048)
-        XCTAssertThrowsError(try AstraReferences(carryTerms:true,people:Array(0..<9)).context(terms:terms,recent:[]))
-        XCTAssertThrowsError(try AstraReferences(carryTerms:true,people:[3,3]).context(terms:terms,recent:[]))
-        XCTAssertThrowsError(try refs.context(terms:["short"],recent:[]))
+        XCTAssertEqual((data["recent_keyword_indexes"] as? [Int])?.count, 24)
+        XCTAssertLessThanOrEqual(try JSONSerialization.data(withJSONObject: data).count, 2048)
+        XCTAssertThrowsError(try AstraReferences(carryTerms: true, people: Array(0..<9)).context(terms: terms, recent: []))
+        XCTAssertThrowsError(try AstraReferences(carryTerms: true, people: [3, 3]).context(terms: terms, recent: []))
+        XCTAssertThrowsError(try refs.context(terms: ["short"], recent: []))
     }
 
     func testStructuredSpeakerRequestNoCrossTrialTerms() async throws {
@@ -54,7 +93,8 @@ final class AstraContinuityTests: XCTestCase {
         XCTAssertFalse(String(decoding:trial.params,as:UTF8.self).contains("recent_keyword_indexes"))
         let result = try await client.transcribeTurns(Data([1]),snapshot:snapshot,range:AudioRange(0,30000)!,
                     request:request,budget:.init(limit:.seconds(2)))
-        XCTAssertEqual(result.timestampReview?.astraCandidates?.first?.row,0)
+        XCTAssertEqual(result.astraTurns?.turns.first?.candidateName, "Aster")
+        XCTAssertEqual(result.timestampReview?.discardedCandidateCount, 0)
         XCTAssertTrue(result.text.contains(" · S1：我是 Aster。"))
     }
 }

@@ -7,8 +7,9 @@ public struct AstraSpeakerKey: Hashable, Sendable {
     public var label: String { "片段 \(segment + 1) · 講者 \(speaker)" }
 }
 
-/// An immutable projection of a verified Astra TXT. NSTextView and both sides
-/// of each mapping use UTF-16 offsets. The original text is always authoritative.
+/// An immutable projection of a verified Astra TXT driven strictly by its
+/// verified `AstraTurnIndex`. NSTextView and both sides of each mapping use
+/// UTF-16 offsets. The original text is always authoritative.
 public struct AstraReadingEdition: Sendable {
     public struct Turn: Sendable {
         public let segment: Int
@@ -40,8 +41,14 @@ public struct AstraReadingEdition: Sendable {
     public let pages: [NSRange]
     public let segmentCount: Int
     public let document: ReadingDocument
+    public let index: AstraTurnIndex
 
-    public init?(job: RecentJobSummary, document: ReadingDocument, confirmed: [AstraSpeakerKey: String] = [:]) {
+    public init?(
+        job: RecentJobSummary,
+        document: ReadingDocument,
+        index: AstraTurnIndex?,
+        confirmed: [AstraSpeakerKey: String] = [:]
+    ) {
         guard job.backendType == .openAI,
               job.modelID == OpenAIMode.deep.rawValue,
               job.stage == .completed,
@@ -52,78 +59,36 @@ public struct AstraReadingEdition: Sendable {
               [OpenAIMode.deep.contract, "transcript_turns_v2"].contains(evidence.contract),
               evidence.endMs < 1_000_000_000_000,
               let audio = AudioRange(evidence.startMs, evidence.endMs),
-              let segments = Self.segments(for: job, audio: audio),
-              let rows = Self.parse(document.text, segments: segments) else {
+              let index,
+              index.schemaVersion == AstraTurnIndex.currentSchemaVersion,
+              index.jobID == job.id,
+              index.contract == evidence.contract,
+              document.version == index.outputSHA256 || document.normalizedVersion == index.outputSHA256,
+              let rows = Self.buildRows(
+                from: index,
+                audio: audio,
+                contract: evidence.contract,
+                document: document
+              ) else {
             return nil
         }
-        let source = document.text as NSString
-        var output = segments.count > 1 ? "講者編號依片段重新起算" : ""
-        var count = output.utf16.count
-        func append(_ chunk: String) {
-            count += chunk.utf16.count
-            output += chunk
+
+        guard let projected = Self.project(
+            rows: rows,
+            segments: index.segments,
+            document: document,
+            confirmed: confirmed
+        ) else {
+            return nil
         }
 
-        var spans = [Turn]()
-        var groupSize = 0
-        var groupLength = 0
-        for (index, row) in rows.enumerated() {
-            if Task.isCancelled { return nil }
-            let body = source.substring(with: row.source)
-            let key = row.speaker.map { AstraSpeakerKey(segment: row.segment, speaker: $0) }
-            let name = key.flatMap { confirmed[$0] }
-            if let name, !AstraReferences.validName(name) { return nil }
-            if let heading = row.heading {
-                if !output.isEmpty { append("\n\n") }
-                append("\(heading)　片段 \(row.segment + 1)")
-                if row.start == nil {
-                    append("\n" + TranscriptTimestampValidator.reviewNotice)
-                }
-            }
-            let gap = Self.requiresSpace(output.utf8.last, body.utf8.first) ? " " : ""
-            let nextLength = groupLength + gap.count + body.count
-            if index > 0, groupSize < 4, nextLength <= 120, row.canJoin(rows[index - 1]) {
-                append(gap)
-                groupSize += 1
-                groupLength = nextLength
-            } else {
-                append("\n\n" + (name ?? row.speaker.map { "講者 \($0)" } ?? "講者不明") + "：")
-                if row.uncertain { append(Self.marker) }
-                groupSize = 1
-                groupLength = body.count
-            }
-            let display = NSRange(location: count, length: row.source.length)
-            append(body)
-            spans.append(
-                Turn(
-                    segment: row.segment,
-                    bounds: segments[row.segment].range,
-                    speaker: row.speaker,
-                    candidate: evidence.contract == "transcript_turns_v2" ? row.candidate : nil,
-                    confirmed: name,
-                    start: row.start,
-                    end: row.end,
-                    uncertain: row.uncertain,
-                    source: row.source,
-                    display: display
-                )
-            )
-        }
-
-        // A composed character must never cross an insertion or label boundary.
-        let shown = output as NSString
-        for span in spans {
-            guard shown.rangeOfComposedCharacterSequences(for: span.display) == span.display,
-                  shown.substring(with: span.display).utf8.elementsEqual(source.substring(with: span.source).utf8) else {
-                return nil
-            }
-        }
         self.document = document
-        self.text = output
-        self.turns = spans
-        self.questions = spans.filter(\.uncertain)
-        self.pages = ReadingDocument.pageRanges(in: output)
-        self.segmentCount = segments.count
+        self.index = index
+        self.text = projected.text
+        self.turns = projected.turns
+        self.questions = projected.turns.filter(\.uncertain)
+        self.pages = ReadingDocument.pageRanges(in: projected.text)
+        self.segmentCount = index.segments.count
     }
 
     public func suggestedURL(in directory: URL) -> URL {
@@ -191,40 +156,32 @@ public struct AstraReadingEdition: Sendable {
         return lo < turns.count ? turns[lo] : turns.last
     }
 
-    private struct Segment {
-        let range: AudioRange
-        let review: TranscriptTimestampReview?
-    }
-
     private struct Row {
         let heading: String?
         let segment: Int
         let speaker: Int?
         let start: Int?
-        var end: Int?
+        let end: Int?
         let source: NSRange
         let uncertain: Bool
-        let afterBlank: Bool
-        var candidate: String? = nil
+        let candidate: String?
 
         func canJoin(_ previous: Self) -> Bool {
             guard heading == nil,
-                  !afterBlank,
                   previous.segment == segment,
                   speaker != nil,
                   speaker == previous.speaker,
                   !uncertain,
                   !previous.uncertain,
                   let start,
-                  let before = previous.start else {
+                  let stop = previous.end else {
                 return false
             }
-            if let stop = previous.end {
-                return (0...1200).contains(start - stop)
-            }
-            return (1...2000).contains(start - before)
+            return (0...1200).contains(start - stop)
         }
     }
+
+    private static let marker = "〔待確認〕"
 
     private static func requiresSpace(_ a: UInt8?, _ b: UInt8?) -> Bool {
         func alphanumeric(_ c: UInt8?) -> Bool {
@@ -234,190 +191,245 @@ public struct AstraReadingEdition: Sendable {
         return alphanumeric(a) && alphanumeric(b)
     }
 
-    private static func segments(for job: RecentJobSummary, audio: AudioRange) -> [Segment]? {
-        let completed = job.cloudDiagnostics?.segments.filter { $0.outcome == .completed } ?? []
-        if completed.isEmpty {
-            return [Segment(range: audio, review: nil)]
+    private static func project(
+        rows: [Row],
+        segments: [AstraTurnIndex.SegmentEntry],
+        document: ReadingDocument,
+        confirmed: [AstraSpeakerKey: String]
+    ) -> (text: String, turns: [Turn])? {
+        let source = document.text as NSString
+        var output = segments.count > 1 ? "講者編號依片段重新起算" : ""
+        var count = output.utf16.count
+        func append(_ chunk: String) {
+            count += chunk.utf16.count
+            output += chunk
         }
-        var result = [Segment]()
-        var next = audio.start
-        for segment in completed.sorted(by: { $0.startSeconds < $1.startSeconds }) {
-            guard (0..<1e9).contains(segment.startSeconds),
-                  (0..<1e9).contains(segment.endSeconds),
-                  let range = AudioRange(
-                    Int((segment.startSeconds * 1000).rounded()),
-                    Int((segment.endSeconds * 1000).rounded())
-                  ),
-                  range.start == next,
-                  range.end <= audio.end else {
-                return nil
-            }
-            result.append(Segment(range: range, review: segment.timestampReview))
-            next = range.end
-        }
-        return next == audio.end ? result : nil
-    }
 
-    private static let marker = "〔待確認〕"
-    private static let clock = #"[0-9]{2,6}:[0-5][0-9]:[0-5][0-9]\.[0-9]{3}"#
-    private static let prefix = try? NSRegularExpression(
-        pattern: #"^(?:約 (\#(clock))　)?(?:片段 (\#(clock)) · S([1-9][0-9]{0,6})|講者不明)：(〔待確認〕)?"#
-    )
-
-    private static func time(_ string: String) -> Int? {
-        let fields = string.split(whereSeparator: { $0 == ":" || $0 == "." }).compactMap { Int($0) }
-        guard fields.count == 4 else { return nil }
-        return ((fields[0] * 60 + fields[1]) * 60 + fields[2]) * 1000 + fields[3]
-    }
-
-    private static func parse(_ text: String, segments: [Segment]) -> [Row]? {
-        guard let prefixRegex = prefix else { return nil }
-        let ns = text as NSString
-        var rows = [Row]()
-        var segment = 0
-        var offset = 0
-        var heading: String?
-        var warning = false
-        var blank = false
-        var title: String?
-        var lastBucket = -1
-
-        while offset < ns.length {
+        var spans = [Turn]()
+        spans.reserveCapacity(rows.count)
+        var groupSize = 0
+        var groupLength = 0
+        for (rowIndex, row) in rows.enumerated() {
             if Task.isCancelled { return nil }
-            var end = 0
-            var next = 0
-            ns.getLineStart(nil, end: &next, contentsEnd: &end, for: NSRange(location: offset, length: 0))
-            let range = NSRange(location: offset, length: end - offset)
-            offset = next
-            if range.length == 0 {
-                blank = true
-                continue
-            }
-            let line = ns.substring(with: range)
-            if line == TranscriptTimestampValidator.reviewNotice {
-                guard heading != nil, !warning else { return nil }
-                warning = true
-                continue
-            }
-            if line.first == "[" {
-                guard heading == nil, !warning else { return nil }
-                heading = line
-                continue
-            }
-            guard let match = prefixRegex.firstMatch(
-                in: line,
-                options: [.anchored],
-                range: NSRange(location: 0, length: range.length)
-            ) else {
-                return nil
-            }
-            func field(_ index: Int) -> String? {
-                let r = match.range(at: index)
-                return r.location == NSNotFound ? nil : (line as NSString).substring(with: r)
-            }
-            let start = field(1).flatMap(time)
-            let base = field(2).flatMap(time)
-            if let heading {
-                if !rows.isEmpty, segment + 1 < segments.count {
-                    let candidate = segments[segment + 1].range
-                    if base == candidate.start
-                        || (base == nil && (start.map { $0 >= candidate.start } ?? (candidate.heading == heading))) {
-                        segment += 1
-                        lastBucket = -1
-                    }
+            let body = source.substring(with: row.source)
+            let key = row.speaker.map { AstraSpeakerKey(segment: row.segment, speaker: $0) }
+            let name = key.flatMap { confirmed[$0] }
+            if let name, !AstraReferences.validName(name) { return nil }
+            if let heading = row.heading {
+                if !output.isEmpty { append("\n\n") }
+                append("\(heading)　片段 \(row.segment + 1)")
+                if row.start == nil {
+                    append("\n" + TranscriptTimestampValidator.reviewNotice)
                 }
-                let span = segments[segment].range
-                let bucket: Int
-                if let start, !warning, start >= span.start, start < span.end {
-                    bucket = (start - span.start) / 300_000
-                    let bucketStart = span.start + bucket * 300_000
-                    guard AudioRange(bucketStart, min(span.end, bucketStart + 300_000))?.heading == heading else {
-                        return nil
-                    }
-                } else {
-                    guard warning, start == nil, span.heading == heading else { return nil }
-                    bucket = 0
-                }
-                guard bucket > lastBucket,
-                      segments[segment].review.map({ $0.needsReview == warning }) ?? true else {
-                    return nil
-                }
-                lastBucket = bucket
-                title = heading
             }
-            let bounds = segments[segment].range
-            guard title != nil, base == nil || base == bounds.start else { return nil }
-            if let start {
-                guard start >= bounds.start,
-                      start < bounds.end,
-                      (start - bounds.start) / 300_000 == lastBucket,
-                      heading != nil || rows.last?.start != nil,
-                      start >= (rows.last?.start ?? 0) else {
-                    return nil
-                }
-            } else if !warning && (heading != nil || rows.last?.start != nil) {
-                return nil
+            let gap = requiresSpace(output.utf8.last, body.utf8.first) ? " " : ""
+            let nextLength = groupLength + gap.count + body.count
+            if rowIndex > 0, groupSize < 4, nextLength <= 120, row.canJoin(rows[rowIndex - 1]) {
+                append(gap)
+                groupSize += 1
+                groupLength = nextLength
+            } else {
+                append("\n\n" + (name ?? row.speaker.map { "講者 \($0)" } ?? "講者不明") + "：")
+                if row.uncertain { append(marker) }
+                groupSize = 1
+                groupLength = body.count
             }
-            let body = NSRange(
-                location: range.location + match.range.length,
-                length: range.length - match.range.length
-            )
-            guard body.length > 0,
-                  ns.rangeOfComposedCharacterSequences(for: body) == body,
-                  !ns.substring(with: body).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                return nil
-            }
-            rows.append(
-                Row(
-                    heading: heading,
-                    segment: segment,
-                    speaker: field(3).flatMap(Int.init),
-                    start: start,
-                    end: nil,
-                    source: body,
-                    uncertain: field(4) != nil,
-                    afterBlank: blank
+            let display = NSRange(location: count, length: row.source.length)
+            append(body)
+            spans.append(
+                Turn(
+                    segment: row.segment,
+                    bounds: segments[row.segment].bounds,
+                    speaker: row.speaker,
+                    candidate: row.candidate,
+                    confirmed: name,
+                    start: row.start,
+                    end: row.end,
+                    uncertain: row.uncertain,
+                    source: row.source,
+                    display: display
                 )
             )
-            blank = false
-            heading = nil
-            warning = false
         }
 
-        guard !rows.isEmpty, segment == segments.count - 1, heading == nil else { return nil }
-        return attachMetadata(rows: rows, segments: segments, source: ns)
+        // A composed character must never cross an insertion or label boundary.
+        let shown = output as NSString
+        for span in spans {
+            guard shown.rangeOfComposedCharacterSequences(for: span.display) == span.display,
+                  shown.substring(with: span.display).utf8.elementsEqual(source.substring(with: span.source).utf8) else {
+                return nil
+            }
+        }
+        return (output, spans)
     }
 
-    private static func attachMetadata(rows: [Row], segments: [Segment], source: NSString) -> [Row]? {
-        var enriched = rows
-        var first = 0
-        for (index, segment) in segments.enumerated() {
-            var last = first
-            while last < enriched.count && enriched[last].segment == index {
-                last += 1
+    private static func buildRows(
+        from index: AstraTurnIndex,
+        audio: AudioRange,
+        contract: String,
+        document: ReadingDocument
+    ) -> [Row]? {
+        guard !index.segments.isEmpty else { return nil }
+        var expectedStart = audio.start
+        var normalizedRanges = [NSRange]()
+        for segment in index.segments {
+            guard !segment.turns.isEmpty,
+                  segment.bounds.start == expectedStart,
+                  segment.bounds.end <= audio.end else {
+                return nil
             }
-            guard last > first else { return nil }
-            if let hints = segment.review?.astraCandidates, hints.count <= 8 {
-                for hint in hints where (0..<(last - first)).contains(hint.row) {
-                    let rowIndex = first + hint.row
-                    guard enriched[rowIndex].speaker != nil, !enriched[rowIndex].uncertain else { continue }
-                    let body = source.substring(with: enriched[rowIndex].source)
-                    enriched[rowIndex].candidate = hint.verifiedName(in: body)
-                }
+            expectedStart = segment.bounds.end
+            for turn in segment.turns {
+                normalizedRanges.append(turn.sourceRange)
             }
-            if let times = segment.review?.astraIntervals,
-               times.count == last - first,
-               times.enumerated().allSatisfy({ i, interval in
-                   interval.start == enriched[first + i].start
-                       && interval.end > interval.start
-                       && interval.end <= segment.range.end
-               }) {
-                for (i, interval) in times.enumerated() {
-                    enriched[first + i].end = interval.end
-                }
-            }
-            first = last
         }
-        return enriched
+        guard expectedStart == audio.end, !normalizedRanges.isEmpty else { return nil }
+
+        let needsCRLFMap = document.version != index.outputSHA256 && document.normalizedVersion == index.outputSHA256
+        let rawRanges: [NSRange]
+        if needsCRLFMap {
+            guard let mapped = mapNormalizedRanges(normalizedRanges, in: document.text) else { return nil }
+            rawRanges = mapped
+        } else {
+            rawRanges = normalizedRanges
+        }
+
+        let source = document.text as NSString
+        var rows = [Row]()
+        rows.reserveCapacity(rawRanges.count)
+        var cursor = 0
+        var previousRawEnd = 0
+
+        for (segmentIndex, segment) in index.segments.enumerated() {
+            var lastBucket = -1
+            var previousStart = -1
+            for (turnIndex, turn) in segment.turns.enumerated() {
+                if Task.isCancelled { return nil }
+                if let speaker = turn.speaker, speaker <= 0 { return nil }
+                let rawRange = rawRanges[cursor]
+                cursor += 1
+                guard rawRange.location >= previousRawEnd,
+                      rawRange.length > 0,
+                      rawRange.location <= source.length - rawRange.length,
+                      source.rangeOfComposedCharacterSequences(for: rawRange) == rawRange,
+                      !source.substring(with: rawRange).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    return nil
+                }
+                previousRawEnd = NSMaxRange(rawRange)
+
+                guard let headingResult = resolveHeading(
+                    for: turn,
+                    turnIndex: turnIndex,
+                    segment: segment,
+                    lastBucket: lastBucket,
+                    previousStart: previousStart
+                ) else {
+                    return nil
+                }
+                lastBucket = headingResult.lastBucket
+                previousStart = headingResult.previousStart
+
+                guard let candidate = resolveCandidate(for: turn, contract: contract) else {
+                    return nil
+                }
+
+                rows.append(
+                    Row(
+                        heading: headingResult.heading,
+                        segment: segmentIndex,
+                        speaker: turn.speaker,
+                        start: turn.startMs,
+                        end: turn.endMs,
+                        source: rawRange,
+                        uncertain: turn.uncertain,
+                        candidate: candidate.value
+                    )
+                )
+            }
+        }
+        return rows
+    }
+
+    private static func resolveHeading(
+        for turn: AstraTurnIndex.TurnEntry,
+        turnIndex: Int,
+        segment: AstraTurnIndex.SegmentEntry,
+        lastBucket: Int,
+        previousStart: Int
+    ) -> (heading: String?, lastBucket: Int, previousStart: Int)? {
+        if segment.timestampNeedsReview {
+            guard turn.startMs == nil, turn.endMs == nil else { return nil }
+            return (turnIndex == 0 ? segment.bounds.heading : nil, lastBucket, previousStart)
+        }
+        guard let start = turn.startMs,
+              let end = turn.endMs,
+              start >= segment.bounds.start,
+              end > start,
+              end <= segment.bounds.end,
+              start >= previousStart else {
+            return nil
+        }
+        let bucket = (start - segment.bounds.start) / 300_000
+        if turnIndex == 0 || bucket != lastBucket {
+            let bucketStart = segment.bounds.start + bucket * 300_000
+            guard let section = AudioRange(bucketStart, min(segment.bounds.end, bucketStart + 300_000)) else {
+                return nil
+            }
+            return (section.heading, bucket, start)
+        }
+        return (nil, lastBucket, start)
+    }
+
+    private static func resolveCandidate(
+        for turn: AstraTurnIndex.TurnEntry,
+        contract: String
+    ) -> (value: String?, Void)? {
+        guard let rawCandidate = turn.candidateName else {
+            return (nil, ())
+        }
+        guard AstraReferences.validName(rawCandidate) else {
+            return nil
+        }
+        let allowed = contract == "transcript_turns_v2" && turn.speaker != nil && !turn.uncertain
+        return (allowed ? rawCandidate : nil, ())
+    }
+
+    private static func mapNormalizedRanges(_ ranges: [NSRange], in rawText: String) -> [NSRange]? {
+        let units = rawText.utf16
+        var idx = units.startIndex
+        var rawPos = 0
+        var lfPos = 0
+
+        func advance(to targetLF: Int) -> Int? {
+            guard targetLF >= lfPos else { return nil }
+            while lfPos < targetLF {
+                guard idx < units.endIndex else { return nil }
+                let unit = units[idx]
+                idx = units.index(after: idx)
+                rawPos += 1
+                if unit == 0x000D, idx < units.endIndex, units[idx] == 0x000A {
+                    idx = units.index(after: idx)
+                    rawPos += 1
+                }
+                lfPos += 1
+            }
+            return rawPos
+        }
+
+        var mapped = [NSRange]()
+        mapped.reserveCapacity(ranges.count)
+        var previousEnd = 0
+        for range in ranges {
+            guard range.location >= previousEnd,
+                  range.length > 0,
+                  let rawStart = advance(to: range.location),
+                  let rawEnd = advance(to: NSMaxRange(range)),
+                  rawEnd > rawStart else {
+                return nil
+            }
+            mapped.append(NSRange(location: rawStart, length: rawEnd - rawStart))
+            previousEnd = NSMaxRange(range)
+        }
+        return mapped
     }
 }

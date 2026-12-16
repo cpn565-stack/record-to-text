@@ -627,7 +627,7 @@ final class MainWindowMotionTests: XCTestCase {
             return results
         }
 
-        let windowRect = NSRect(x: 100, y: 100, width: 900, height: 780)
+        let windowRect = NSRect(x: -16_000, y: -16_000, width: 900, height: 780)
         let window = NSWindow(
             contentRect: windowRect,
             styleMask: [.borderless],
@@ -635,6 +635,9 @@ final class MainWindowMotionTests: XCTestCase {
             defer: false
         )
         window.isReleasedWhenClosed = false
+        window.alphaValue = 0
+        window.ignoresMouseEvents = true
+        window.animationBehavior = .none
         let mainHosting = NSHostingView(rootView: MainView(viewModel: model))
         mainHosting.frame = NSRect(origin: .zero, size: windowRect.size)
         window.contentView = mainHosting
@@ -902,12 +905,15 @@ final class MainWindowMotionTests: XCTestCase {
 
         let rect = NSRect(x: 0, y: 0, width: 900, height: 900)
         let window = NSWindow(
-            contentRect: rect,
+            contentRect: NSRect(origin: NSPoint(x: -16_000, y: -16_000), size: rect.size),
             styleMask: [.borderless],
             backing: .buffered,
             defer: false
         )
         window.isReleasedWhenClosed = false
+        window.alphaValue = 0
+        window.ignoresMouseEvents = true
+        window.animationBehavior = .none
         let hosting = NSHostingView(
             rootView: DiskWritebackHarnessView(
                 viewModel: model,
@@ -1118,8 +1124,17 @@ final class MainWindowMotionTests: XCTestCase {
     ) -> NSWindow {
         _ = NSApplication.shared
         let rect = NSRect(origin: .zero, size: size)
-        let window = NSWindow(contentRect: rect, styleMask: [.borderless], backing: .buffered, defer: false)
+        let window = NSWindow(
+            contentRect: NSRect(origin: NSPoint(x: -16_000, y: -16_000), size: size),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
         window.isReleasedWhenClosed = false
+        window.alphaValue = 0
+        window.ignoresMouseEvents = true
+        window.animationBehavior = .none
+        window.collectionBehavior = [.transient, .ignoresCycle]
 
         // The container owns the fixed viewport. Setting an empty SwiftUI host
         // directly as contentView can project a zero contentMaxSize onto the window.
@@ -1128,7 +1143,7 @@ final class MainWindowMotionTests: XCTestCase {
         hosting.autoresizingMask = [.width, .height]
         container.addSubview(hosting)
         window.contentView = container
-        window.orderFrontRegardless()
+        window.orderBack(nil)
         container.layoutSubtreeIfNeeded()
         window.displayIfNeeded()
         return window

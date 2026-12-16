@@ -41,17 +41,15 @@ public struct AstraReferences: Codable, Equatable, Sendable {
             && name.range(of: #"[:：\[\]【】〔〕]"#, options: .regularExpression) == nil
     }
 
-    /// Match only canonical speaker lines produced by AstraTurns. Never search
-    /// labels, marginalia, or uncertain turns. Only existing keyword indices leave the device.
-    static func matches(text: String, terms: [String]) -> [Int] {
-        let lines = text.split(separator: "\n").compactMap { line -> String? in
-            guard let split = line.firstIndex(of: "："),
-                  line.hasPrefix("約 ") || line.hasPrefix("片段 ") || line.hasPrefix("講者不明：") else {
-                return nil
-            }
-            let phrase = line[line.index(after: split)...]
-            return phrase.hasPrefix("〔待確認〕") ? nil : String(phrase)
-        }.joined(separator: "\n").precomposedStringWithCanonicalMapping
+    /// Match only verified non-uncertain turn bodies produced by AstraTurns.
+    /// Never inspect labels, marginalia, or uncertain turns. Only existing keyword indices leave the device.
+    static func matches(bodies: [String], terms: [String]) -> [Int] {
+        let lines = bodies
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+            .precomposedStringWithCanonicalMapping
+        guard !lines.isEmpty else { return [] }
 
         let span = NSRange(location: 0, length: lines.utf16.count)
         let edge = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
@@ -66,6 +64,15 @@ public struct AstraReferences: Codable, Equatable, Sendable {
         }.sorted { lhs, rhs in
             lhs.1 == rhs.1 ? lhs.0 < rhs.0 : lhs.1 > rhs.1
         }.map(\.0)
+    }
+
+    static func matches(turns: AstraSegmentTurns, segmentText: String, terms: [String]) -> [Int]? {
+        guard turns.isValid(for: segmentText) else { return nil }
+        let ns = segmentText as NSString
+        let certainBodies = turns.turns
+            .filter { !$0.uncertain }
+            .map { ns.substring(with: $0.sourceRange) }
+        return matches(bodies: certainBodies, terms: terms)
     }
 
     static func candidates(links: [AstraSpeakerLink], turns: [AstraTurns.Turn], people: [String]) -> [AstraCandidate] {
@@ -101,7 +108,8 @@ public struct AstraReferences: Codable, Equatable, Sendable {
                 row: link.turn_index,
                 location: nsRange.location,
                 length: nsRange.length,
-                digest: AstraCandidate.hash(name)
+                digest: AstraCandidate.hash(name),
+                name: name
             )
         }
     }
@@ -119,21 +127,10 @@ public struct AstraCandidate: Codable, Equatable, Sendable {
     let location: Int
     let length: Int
     let digest: String
+    let name: String
 
     static func hash(_ name: String) -> String {
         SHA256.hash(data: Data(name.utf8)).map { String(format: "%02x", $0) }.joined()
-    }
-
-    func verifiedName(in body: String) -> String? {
-        let ns = body as NSString
-        guard location >= 0,
-              location <= ns.length,
-              length > 0,
-              length <= ns.length - location else {
-            return nil
-        }
-        let name = ns.substring(with: NSRange(location: location, length: length))
-        return Self.hash(name) == digest && AstraReferences.validName(name) ? name : nil
     }
 }
 
@@ -166,15 +163,45 @@ public struct AstraPriorSegment: Equatable, Codable, Sendable {
 
     static func terms(_ records: [AudioSegmentRecord], before index: Int, vocabulary: [String]) throws -> [Int] {
         var recent = [Int]()
+        var seen = Set<Int>()
         for (offset, input) in inputs(records, before: index).enumerated() {
             try Task.checkCancellation()
-            let url = URL(fileURLWithPath: records[index - offset - 1].outputPath)
-            let data = try Data(contentsOf: url)
+            let record = records[index - offset - 1]
+            let textURL = URL(fileURLWithPath: record.outputPath)
+            guard let textValues = try? textURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+                  textValues.isRegularFile == true,
+                  textValues.isSymbolicLink == false else {
+                throw CloudResumeCheckpointError.noReusableSegments
+            }
+            let data = try Data(contentsOf: textURL)
             let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
             guard digest == input.hash, let text = String(data: data, encoding: .utf8) else {
                 throw CloudResumeCheckpointError.noReusableSegments
             }
-            recent.append(contentsOf: AstraReferences.matches(text: text, terms: vocabulary))
+            if record.turnsPath == nil && record.turnsHash == nil {
+                continue
+            }
+            guard let turnsPath = record.turnsPath,
+                  let expectedTurnsHash = record.turnsHash else {
+                throw CloudResumeCheckpointError.noReusableSegments
+            }
+            let turnsURL = URL(fileURLWithPath: turnsPath)
+            guard let turnsValues = try? turnsURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+                  turnsValues.isRegularFile == true,
+                  turnsValues.isSymbolicLink == false,
+                  let turnsData = try? Data(contentsOf: turnsURL),
+                  SHA256.hash(data: turnsData).map({ String(format: "%02x", $0) }).joined() == expectedTurnsHash,
+                  let segmentTurns = try? JSONDecoder().decode(AstraSegmentTurns.self, from: turnsData),
+                  segmentTurns.bounds == input.range,
+                  let matched = AstraReferences.matches(turns: segmentTurns, segmentText: text, terms: vocabulary) else {
+                throw CloudResumeCheckpointError.noReusableSegments
+            }
+            for termIndex in matched where seen.insert(termIndex).inserted {
+                recent.append(termIndex)
+                if recent.count >= 24 {
+                    return recent
+                }
+            }
         }
         return recent
     }

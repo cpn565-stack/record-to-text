@@ -108,9 +108,13 @@ final class WorkspacePerformanceTests: XCTestCase {
         let minimumScrollRange = Double(historyCount) * 20
         let mountStart = clock()
         let size = NSSize(width: 900, height: 780)
-        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
+        let window = NSWindow(contentRect: NSRect(origin: NSPoint(x: -16_000, y: -16_000), size: size),
             styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
+        window.alphaValue = 0
+        window.ignoresMouseEvents = true
+        window.animationBehavior = .none
+        window.collectionBehavior = [.transient, .ignoresCycle]
         window.appearance = NSAppearance(named: .aqua)
         let mountProbe = PerformanceMountProbe()
         let hosting = NSHostingView(rootView: MainView(viewModel: model)
@@ -122,7 +126,7 @@ final class WorkspacePerformanceTests: XCTestCase {
         let container = NSView(frame: hosting.frame)
         container.addSubview(hosting)
         window.contentView = container
-        window.orderFrontRegardless()
+        window.orderBack(nil)
         let constructMS = milliseconds(since: mountStart)
         defer { window.orderOut(nil); window.contentView = nil; window.close() }
         var mountLayoutMS: [Double] = []

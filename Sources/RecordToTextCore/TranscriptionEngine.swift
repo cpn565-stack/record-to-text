@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 public struct PipelineExecutionError: LocalizedError {
@@ -2413,7 +2414,12 @@ public final class TranscriptionEngine {
                     .appendingPathComponent("\(parentStem)-\(suffix).txt")
                     .path,
                 splitDepth: nextDepth,
-                rootSegmentID: record.rootSegmentID
+                rootSegmentID: record.rootSegmentID,
+                turnsPath: record.turnsPath != nil
+                    ? segmentsDirectory
+                        .appendingPathComponent("\(parentStem)-\(suffix).turns.json")
+                        .path
+                    : nil
             )
         }
 
@@ -2456,7 +2462,8 @@ public final class TranscriptionEngine {
         let fileManager = FileManager.default
         let segmentLimit = cloudSegmentLimit(for: job)
         let openAI = job.snapshot.backendType == .openAI
-        let carryTerms = openAI && job.snapshot.openAI.mode == .deep && job.snapshot.openAI.references?.carryTerms == true
+        let isAstraDeep = openAI && job.snapshot.openAI.mode == .deep
+        let carryTerms = isAstraDeep && job.snapshot.openAI.references?.carryTerms == true
         let validationPrompt = openAI ? job.snapshot.cloudRecordingContext : job.snapshot.prompt
         let validationTerms = job.snapshot.terms
         let validationContext = try CloudRecordingContext.referenceBlock(job.snapshot.cloudRecordingContext)
@@ -2542,6 +2549,9 @@ public final class TranscriptionEngine {
                 let transcriptURL = segmentsDirectory.appendingPathComponent(
                     segment.transcriptFileName
                 )
+                let turnsPath = isAstraDeep
+                    ? segmentsDirectory.appendingPathComponent(segment.turnsFileName).path
+                    : nil
                 return AudioSegmentRecord(
                     segmentIndex: segment.index,
                     segmentCount: initialTotalSegments,
@@ -2550,7 +2560,8 @@ public final class TranscriptionEngine {
                     audioPath: audioURL.path,
                     outputPath: transcriptURL.path,
                     splitDepth: resumeCheckpoint?.splitDepths[segment.index],
-                    rootSegmentID: resumeCheckpoint?.rootSegmentIDs[segment.index] ?? UUID()
+                    rootSegmentID: resumeCheckpoint?.rootSegmentIDs[segment.index] ?? UUID(),
+                    turnsPath: turnsPath
                 )
             },
             speakerRoster: speakerRoster
@@ -2582,6 +2593,19 @@ public final class TranscriptionEngine {
                     startSeconds: record.startSeconds, endSeconds: record.endSeconds)
                 try AtomicFileWriter.writeText(checked.text, to: destination)
                 segmentManifest.segments[segmentIndex - 1].transcriptHash = try FileIntegrity.sha256(of: destination)
+                if let reusableTurns = reusable.astraTurns {
+                    let turnsURL = segmentManifest.segments[segmentIndex - 1].turnsPath
+                        .map { URL(fileURLWithPath: $0) }
+                        ?? segmentsDirectory.appendingPathComponent(
+                            String(format: "segment-%04d.turns.json", segmentIndex)
+                        )
+                    try Self.writePrivateJSON(reusableTurns, to: turnsURL)
+                    segmentManifest.segments[segmentIndex - 1].turnsPath = turnsURL.path
+                    segmentManifest.segments[segmentIndex - 1].turnsHash = try FileIntegrity.sha256(of: turnsURL)
+                } else {
+                    segmentManifest.segments[segmentIndex - 1].turnsPath = nil
+                    segmentManifest.segments[segmentIndex - 1].turnsHash = nil
+                }
                 var diagnostic = reusable.diagnostic ?? CloudSegmentDiagnostic(
                     startSeconds: record.startSeconds, endSeconds: record.endSeconds, outcome: .completed)
                 diagnostic.reusedFromCheckpoint = true
@@ -2862,6 +2886,22 @@ public final class TranscriptionEngine {
                 try budget.commit {
                 try AtomicFileWriter.writeText(validatedText, to: transcriptURL)
                 segmentManifest.segments[segmentIndex - 1].transcriptHash = try FileIntegrity.sha256(of: transcriptURL)
+                if let segmentTurns = result.astraTurns {
+                    guard segmentTurns.isValid(for: validatedText) else {
+                        throw OpenAIError.invalid
+                    }
+                    let turnsURL = segmentManifest.segments[segmentIndex - 1].turnsPath
+                        .map { URL(fileURLWithPath: $0) }
+                        ?? segmentsDirectory.appendingPathComponent(
+                            String(format: "segment-%04d.turns.json", segmentIndex)
+                        )
+                    try Self.writePrivateJSON(segmentTurns, to: turnsURL)
+                    segmentManifest.segments[segmentIndex - 1].turnsPath = turnsURL.path
+                    segmentManifest.segments[segmentIndex - 1].turnsHash = try FileIntegrity.sha256(of: turnsURL)
+                } else {
+                    segmentManifest.segments[segmentIndex - 1].turnsPath = nil
+                    segmentManifest.segments[segmentIndex - 1].turnsHash = nil
+                }
                 let absorbedDiscarded = pendingDiscardedByRoot.removeValue(forKey: rootID)
                 let recordedMetadata = result.metadata.withDiscardedTruncatedEntries(
                     absorbedDiscarded
@@ -2957,6 +2997,9 @@ public final class TranscriptionEngine {
                     try? fileManager.removeItem(at: audioURL)
                     try? fileManager.removeItem(at: transcriptURL)
                     try? fileManager.removeItem(at: partialURL)
+                    if let parentTurnsPath = record.turnsPath {
+                        try? fileManager.removeItem(atPath: parentTurnsPath)
+                    }
                     let boundary = record.startSeconds + boundaryOffset
                     update(
                         .warning(
@@ -3112,55 +3155,94 @@ public final class TranscriptionEngine {
         guard mergeableSegments.contains(where: { $0.status == .completed || $0.status == .completedWithGaps }),
               completedSegmentTexts.contains(where: TranscriptBody.containsSpeech) else { throw LocalMergeError.noSpeechContent }
         var segmentMetadata = mergeableSegments.compactMap(\.cloudMetadata)
-        let mergedText: String
-        if let finalizeTranscript {
-            let finalized = await finalizeTranscript(completedSegmentTexts)
-            mergedText = finalized.text
-            if let summaryMetadata = finalized.summaryMetadata {
-                segmentMetadata.append(summaryMetadata)
-            }
+        let astraTurnSegments = (isAstraDeep && finalizeTranscript == nil && blockedSegments.isEmpty)
+            ? try Self.loadAllAstraSegmentTurns(
+                segments: mergeableSegments,
+                texts: completedSegmentTexts
+            )
+            : nil
+
+        let finalTranscribedText: String
+        let turnIndex: AstraTurnIndex?
+        if let astraTurnSegments {
+            try Task.checkCancellation()
+            currentStage.set(.convertingTraditionalChinese)
+            update(.stage(.convertingTraditionalChinese))
+            update(
+                .progress(
+                    current: 100,
+                    total: 100,
+                    unit: "postprocessing|\(mergeableSegments.count)|\(mergeableSegments.count)"
+                )
+            )
+            update(
+                .log(
+                    level: "info",
+                    message: "正在以 OpenCC 校正台灣繁體字形（保護既有繁體選字並保留原始用詞）。"
+                )
+            )
+            let assembled = try await convertAndAssembleAstraTurns(
+                job: job,
+                segments: astraTurnSegments,
+                cloudRawURL: cloudRawURL,
+                cloudTraditionalURL: cloudTraditionalURL,
+                validationPrompt: validationPrompt,
+                validationTerms: validationTerms,
+                validationContext: validationContext
+            )
+            finalTranscribedText = assembled.text
+            turnIndex = assembled.index
         } else {
-            mergedText = completedSegmentTexts.joined(separator: "\n\n")
+            let mergedText: String
+            if let finalizeTranscript {
+                let finalized = await finalizeTranscript(completedSegmentTexts)
+                mergedText = finalized.text
+                if let summaryMetadata = finalized.summaryMetadata {
+                    segmentMetadata.append(summaryMetadata)
+                }
+            } else {
+                mergedText = completedSegmentTexts.joined(separator: "\n\n")
+            }
+
+            let validatedRaw = try OutputContractValidator.validate(
+                text: mergedText,
+                path: cloudRawURL.path,
+                canonicalPrompt: validationPrompt,
+                terms: validationTerms,
+                recordingContextBlock: validationContext
+            )
+            try AtomicFileWriter.writeText(validatedRaw, to: cloudRawURL)
+
+            try Task.checkCancellation()
+            currentStage.set(.convertingTraditionalChinese)
+            update(.stage(.convertingTraditionalChinese))
+
+            update(
+                .progress(
+                    current: 100,
+                    total: 100,
+                    unit: "postprocessing|\(mergeableSegments.count)|\(mergeableSegments.count)"
+                )
+            )
+            update(
+                .log(
+                    level: "info",
+                    message: "正在以 OpenCC 校正台灣繁體字形（保護既有繁體選字並保留原始用詞）。"
+                )
+            )
+            try await openCCService.convert(
+                sourceURL: cloudRawURL,
+                destinationURL: cloudTraditionalURL,
+                mode: .traditionalAwareTaiwan
+            )
+            finalTranscribedText = try OutputContractValidator.readTranscript(
+                at: cloudTraditionalURL,
+                canonicalPrompt: validationPrompt,
+                terms: validationTerms,
+                recordingContextBlock: validationContext
+            )
+            turnIndex = nil
         }
-
-        let validatedRaw = try OutputContractValidator.validate(
-            text: mergedText,
-            path: cloudRawURL.path,
-            canonicalPrompt: validationPrompt,
-            terms: validationTerms,
-            recordingContextBlock: validationContext
-        )
-        try AtomicFileWriter.writeText(validatedRaw, to: cloudRawURL)
-
-        try Task.checkCancellation()
-        currentStage.set(.convertingTraditionalChinese)
-        update(.stage(.convertingTraditionalChinese))
-
-
-        update(
-            .progress(
-                current: 100,
-                total: 100,
-                unit: "postprocessing|\(mergeableSegments.count)|\(mergeableSegments.count)"
-            )
-        )
-        update(
-            .log(
-                level: "info",
-                message: "正在以 OpenCC 校正台灣繁體字形（保護既有繁體選字並保留原始用詞）。"
-            )
-        )
-        try await openCCService.convert(
-            sourceURL: cloudRawURL,
-            destinationURL: cloudTraditionalURL,
-            mode: .traditionalAwareTaiwan
-        )
-        let finalTranscribedText = try OutputContractValidator.readTranscript(
-            at: cloudTraditionalURL,
-            canonicalPrompt: validationPrompt,
-            terms: validationTerms,
-            recordingContextBlock: validationContext
-        )
 
         try Task.checkCancellation()
         currentStage.set(.writingOutput)
@@ -3219,6 +3301,27 @@ public final class TranscriptionEngine {
         _ = try await LocalSourceVerification.confirmUnchanged(sourceURL: job.sourceURL, expectedSHA256: verified.sha256)
         let evidence = TranscriptEvidence(source: verified, text: finalTranscribedText, job: job, duration: metadata.duration)
         try Task.checkCancellation()
+        if let turnIndex {
+            if turnIndex.outputSHA256 == evidence.outputHash {
+                do {
+                    try AstraTurnIndexStore(paths: paths).save(turnIndex)
+                } catch {
+                    update(
+                        .warning(
+                            code: "astra_turn_index_write_failed",
+                            message: "正式逐字稿將正常寫出，但無法保存閱讀版索引：\(error.localizedDescription)"
+                        )
+                    )
+                }
+            } else {
+                update(
+                    .warning(
+                        code: "astra_turn_index_hash_mismatch",
+                        message: "正式逐字稿將正常寫出，但閱讀版索引雜湊不一致而略過寫入。"
+                    )
+                )
+            }
+        }
         let finalOutputURL = try writeUniqueText(
             finalTranscribedText,
             sourceURL: job.sourceURL,
@@ -3241,6 +3344,131 @@ public final class TranscriptionEngine {
             recoveryDirectory: gapRecoveryDirectory,
             cloudDiagnostics: cloudDiagnostics, evidence: evidence
         )
+    }
+
+    private static func writePrivateJSON<T: Encodable>(_ value: T, to url: URL) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let data = try encoder.encode(value)
+        try AtomicFileWriter.write(data, to: url)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
+    private static func loadAllAstraSegmentTurns(
+        segments: [AudioSegmentRecord],
+        texts: [String]
+    ) throws -> [(segment: AstraSegmentTurns, text: String)]? {
+        guard segments.count == texts.count, !segments.isEmpty else {
+            return nil
+        }
+        if segments.contains(where: { $0.turnsPath == nil && $0.turnsHash == nil }) {
+            return nil
+        }
+        var loaded: [(segment: AstraSegmentTurns, text: String)] = []
+        loaded.reserveCapacity(segments.count)
+        for (record, text) in zip(segments, texts) {
+            guard let rawPath = record.turnsPath,
+                  let expectedHash = record.turnsHash else {
+                throw OpenAIError.invalid
+            }
+            let turnsURL = URL(fileURLWithPath: rawPath)
+            guard let values = try? turnsURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+                  values.isRegularFile == true,
+                  values.isSymbolicLink == false else {
+                throw OpenAIError.invalid
+            }
+            let data = try Data(contentsOf: turnsURL)
+            let actualHash = SHA256.hash(data: data)
+                .map { String(format: "%02x", $0) }
+                .joined()
+            guard actualHash == expectedHash else {
+                throw OpenAIError.invalid
+            }
+            let decoded = try JSONDecoder().decode(AstraSegmentTurns.self, from: data)
+            let expectedBounds = AudioRange(
+                Int((record.startSeconds * 1000).rounded()),
+                Int((record.endSeconds * 1000).rounded())
+            )
+            guard decoded.bounds == expectedBounds, decoded.isValid(for: text) else {
+                throw OpenAIError.invalid
+            }
+            loaded.append((decoded, text))
+        }
+        return loaded
+    }
+
+    private func convertAndAssembleAstraTurns(
+        job: TranscriptionJob,
+        segments: [(segment: AstraSegmentTurns, text: String)],
+        cloudRawURL: URL,
+        cloudTraditionalURL: URL,
+        validationPrompt: String,
+        validationTerms: [String],
+        validationContext: String
+    ) async throws -> (text: String, index: AstraTurnIndex) {
+        var rawBodies: [String] = []
+        var counts: [Int] = []
+        counts.reserveCapacity(segments.count)
+        for item in segments {
+            guard let bodies = item.segment.bodies(in: item.text), !bodies.isEmpty else {
+                throw OpenAIError.invalid
+            }
+            rawBodies.append(contentsOf: bodies)
+            counts.append(bodies.count)
+        }
+        guard !rawBodies.isEmpty else {
+            throw LocalMergeError.noSpeechContent
+        }
+
+        var marker = "<<<RTT_ASTRA_TURN_\(UUID().uuidString)>>>"
+        while rawBodies.contains(where: { $0.contains(marker) }) {
+            marker = "<<<RTT_ASTRA_TURN_\(UUID().uuidString)>>>"
+        }
+        let sentinel = "\n\(marker)\n"
+        try AtomicFileWriter.writeText(rawBodies.joined(separator: sentinel), to: cloudRawURL)
+        try await openCCService.convert(
+            sourceURL: cloudRawURL,
+            destinationURL: cloudTraditionalURL,
+            mode: .traditionalAwareTaiwan
+        )
+        let convertedJoined = AstraTurnFormatter.normalizeLF(
+            try TextFileValidator.readNonEmptyUTF8(at: cloudTraditionalURL)
+        )
+        let convertedBodies = convertedJoined.components(separatedBy: sentinel)
+        guard convertedBodies.count == rawBodies.count else {
+            throw OpenAIError.invalid
+        }
+        for body in convertedBodies {
+            _ = try OutputContractValidator.validate(
+                text: body,
+                path: cloudTraditionalURL.path,
+                canonicalPrompt: job.snapshot.openAI.profile.instructions,
+                terms: validationTerms,
+                recordingContextBlock: validationContext
+            )
+        }
+
+        var cursor = 0
+        var assembledInput: [(segment: AstraSegmentTurns, bodies: [String])] = []
+        assembledInput.reserveCapacity(segments.count)
+        for (item, count) in zip(segments, counts) {
+            let slice = Array(convertedBodies[cursor..<(cursor + count)])
+            cursor += count
+            assembledInput.append((item.segment, slice))
+        }
+        let assembled = try AstraTurnFormatter.assembleDocument(
+            jobID: job.id,
+            contract: job.snapshot.outputContract,
+            segments: assembledInput
+        )
+        _ = try OutputContractValidator.validate(
+            text: assembled.text,
+            path: cloudTraditionalURL.path,
+            canonicalPrompt: validationPrompt,
+            terms: validationTerms,
+            recordingContextBlock: validationContext
+        )
+        return assembled
     }
 
     private func emitCloudMetadataLog(
@@ -3588,6 +3816,26 @@ extension TranscriptionEngine {
                     to: recoveredTranscript
                 )
             }
+            var recoveredTurnsPath: String?
+            var recoveredTurnsHash: String?
+            if let sourceTurnsPath = sourceRecord.turnsPath,
+               let sourceTurnsHash = sourceRecord.turnsHash {
+                let sourceTurns = URL(fileURLWithPath: sourceTurnsPath)
+                if fileManager.fileExists(atPath: sourceTurns.path) {
+                    let turnsName = String(
+                        format: "segment-%04d.turns.json",
+                        sourceRecord.segmentIndex
+                    )
+                    let recoveredTurns = recoveredSegments.appendingPathComponent(turnsName)
+                    try fileManager.copyItem(at: sourceTurns, to: recoveredTurns)
+                    try? fileManager.setAttributes(
+                        [.posixPermissions: 0o600],
+                        ofItemAtPath: recoveredTurns.path
+                    )
+                    recoveredTurnsPath = recoveredTurns.path
+                    recoveredTurnsHash = sourceTurnsHash
+                }
+            }
             recoveredRecords.append(
                 AudioSegmentRecord(
                     segmentIndex: sourceRecord.segmentIndex,
@@ -3604,7 +3852,9 @@ extension TranscriptionEngine {
                     splitDepth: sourceRecord.splitDepth,
                     rootSegmentID: sourceRecord.rootSegmentID,
                     deadlineReason: sourceRecord.deadlineReason,
-                    diagnostic: sourceRecord.diagnostic
+                    diagnostic: sourceRecord.diagnostic,
+                    turnsPath: recoveredTurnsPath,
+                    turnsHash: recoveredTurnsHash
                 )
             )
         }

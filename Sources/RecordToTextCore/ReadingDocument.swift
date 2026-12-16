@@ -37,7 +37,6 @@ public struct ReadingDocument: Sendable {
     public let text: String
     public let pages: [NSRange]
     public let anchors: [Anchor]
-    private let turnStarts: [Int: Int]
 
     // Page boundaries and NSTextView selections both use UTF-16 offsets.
     // Only examine the grapheme at the proposed break, including after edits.
@@ -52,12 +51,6 @@ public struct ReadingDocument: Sendable {
             start = end
         }
         return spans
-    }
-
-    public func estimatedTurnStart(at offset: Int) -> Int? {
-        guard !turnStarts.isEmpty, offset >= 0, offset < text.utf16.count else { return nil }
-        let line = (text as NSString).lineRange(for: NSRange(location: offset, length: 0))
-        return turnStarts[line.location]
     }
 
     public init(file: URL) throws {
@@ -79,20 +72,6 @@ public struct ReadingDocument: Sendable {
         let ns = content as NSString
         try Task.checkCancellation()
         pages = Self.pageRanges(in: content)
-
-        // AstraTurns renders absolute, not slice-relative, turn starts. A
-        // start is only an estimate and never supplies the end of a sentence.
-        let turnRegex = try NSRegularExpression(
-            pattern: #"(?m)^約 (\d{2,6}):([0-5]\d):([0-5]\d)\.(\d{3})　(?:片段 |講者不明：)"#
-        )
-        var starts = [Int: Int]()
-        for match in turnRegex.matches(in: content, range: NSRange(location: 0, length: ns.length)) {
-            try Task.checkCancellation()
-            let fields = (1...4).compactMap { Int(ns.substring(with: match.range(at: $0))) }
-            guard fields.count == 4 else { continue }
-            starts[match.range.location] = ((fields[0] * 60 + fields[1]) * 60 + fields[2]) * 1000 + fields[3]
-        }
-        turnStarts = starts
 
         let anchorRegex = try NSRegularExpression(
             pattern: #"(?m)^\[(\d+(?::\d\d){1,2})\s*[-–]\s*(\d+(?::\d\d){1,2})\]"#

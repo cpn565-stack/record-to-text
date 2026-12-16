@@ -6,6 +6,7 @@ public struct ApplicationPaths: Equatable, Sendable {
     public let runtimes: URL
     public let logs: URL
     public let tempRecovery: URL
+    public let turnIndexes: URL
     public let settings: URL
     public let glossaries: URL
     public let recentJobs: URL
@@ -17,6 +18,7 @@ public struct ApplicationPaths: Equatable, Sendable {
         self.runtimes = root.appendingPathComponent("Runtimes", isDirectory: true)
         self.logs = root.appendingPathComponent("Logs", isDirectory: true)
         self.tempRecovery = root.appendingPathComponent("Temp-Recovery", isDirectory: true)
+        self.turnIndexes = root.appendingPathComponent("Turn-Indexes", isDirectory: true)
         self.settings = root.appendingPathComponent("settings.json")
         self.glossaries = root.appendingPathComponent("glossaries.json")
         self.recentJobs = root.appendingPathComponent("recent-jobs.json")
@@ -42,6 +44,15 @@ public struct ApplicationPaths: Equatable, Sendable {
                 withIntermediateDirectories: true
             )
         }
+        try fileManager.createDirectory(
+            at: turnIndexes,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        try fileManager.setAttributes(
+            [.posixPermissions: 0o700],
+            ofItemAtPath: turnIndexes.path
+        )
     }
 }
 

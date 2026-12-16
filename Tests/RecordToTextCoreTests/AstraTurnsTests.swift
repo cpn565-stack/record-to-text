@@ -22,6 +22,21 @@ final class AstraTurnsTests: XCTestCase {
         XCTAssertTrue(text.contains("約 01:00:00.300"))
         XCTAssertEqual(result.cloudDiagnostics?.segments.map { $0.timestampReview?.needsReview }, (1...13).map { $0 == 4 })
         XCTAssertNotNil(result.cloudDiagnostics?.timestampNotice)
+        let store = AstraTurnIndexStore(paths: f.paths)
+        let savedIndex = try XCTUnwrap(store.load(jobID: f.job.id))
+        XCTAssertEqual(savedIndex.segments.count, 13)
+        XCTAssertEqual(savedIndex.segments.map(\.timestampNeedsReview), (1...13).map { $0 == 4 })
+        let perms = try FileManager.default.attributesOfItem(atPath: store.fileURL(for: f.job.id).path)[.posixPermissions] as? Int
+        XCTAssertEqual(perms, 0o600)
+        var completedJob = f.job
+        completedJob.stage = .completed
+        completedJob.outputPath = result.outputURL.path
+        completedJob.outputCompleteness = .complete
+        completedJob.evidence = result.evidence
+        completedJob.cloudDiagnostics = result.cloudDiagnostics
+        let doc = try ReadingDocument(file: result.outputURL)
+        let edition = try XCTUnwrap(AstraReadingEdition(job: RecentJobSummary(job: completedJob), document: doc, index: savedIndex))
+        XCTAssertEqual(edition.segmentCount, 13)
         let requests = await mock.requests
         XCTAssertEqual(requests.count,13)
         for req in requests {
@@ -79,6 +94,8 @@ final class AstraTurnsTests: XCTestCase {
         XCTAssertEqual(history.filter { $0.outcome == .completed }.map(\.reusedFromCheckpoint), [true,true,false])
         let text = try String(contentsOf:result.outputURL)
         for word in ["首段","左段","右段"] { XCTAssertEqual(text.components(separatedBy:word).count,2) }
+        let savedIndex = try XCTUnwrap(AstraTurnIndexStore(paths: f.paths).load(jobID: next.id))
+        XCTAssertEqual(savedIndex.segments.count, 3)
         let requests = await mock.requests
         XCTAssertEqual(requests.count,5)
         if references {
@@ -117,7 +134,113 @@ final class AstraTurnsTests: XCTestCase {
         XCTAssertTrue(result.text.contains("[50:00 - 55:00]"))
         let invalid = try AstraTurns.render(.init(result:"speech",turns:turns.reversed()),range:range,snapshot:snapshot)
         XCTAssertTrue(invalid.review.needsReview)
+        XCTAssertTrue(invalid.segmentTurns.timestampNeedsReview)
+        XCTAssertTrue(invalid.segmentTurns.turns.allSatisfy { $0.startMs == nil && $0.endMs == nil })
         XCTAssertThrowsError(try AstraTurns.render(.init(result:"no_speech",turns:[]),range:range,snapshot:snapshot))
         XCTAssertThrowsError(try AstraTurns.render(.init(result:"speech",turns:[]),range:range,snapshot:snapshot))
+    }
+
+    func testCorruptedTurnsCheckpointFailsClosedAndLegacyCheckpointPublishesWithoutIndex() async throws {
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let f = try await OpenAIFixture(root: root, seconds: 390, mode: .deep)
+        let mock = FixtureOpenAI([try response("首段"), .init(503, Data()), try response("尾段")])
+        var job = f.job
+        let recoveryDir: URL
+        do {
+            _ = try await f.engine.run(job: job, openAI: f.grant(mock, job: job)) { _ in }
+            return XCTFail("Expected interruption")
+        } catch let failure as PipelineExecutionError {
+            recoveryDir = try XCTUnwrap(failure.recoveryDirectory)
+            job.stage = .interrupted
+            job.networkRecovery = failure.networkRecovery
+            job.failure = .init(
+                stage: .transcribing,
+                userMessage: "合成中斷",
+                technicalDetails: "",
+                recoverable: true,
+                recoveryDirectory: recoveryDir.path
+            )
+        }
+
+        let turnsFile = recoveryDir.appendingPathComponent("segments/segment-0001.turns.json")
+        let originalTurnsData = try Data(contentsOf: turnsFile)
+        try Data("{\"corrupted\":true}".utf8).write(to: turnsFile, options: .atomic)
+
+        XCTAssertThrowsError(try CloudJobContinuation.make(from: job, paths: f.paths))
+        XCTAssertThrowsError(
+            try CloudResumeCheckpointLoader.load(
+                recoveryDirectory: recoveryDir,
+                job: job,
+                sourceDuration: 390,
+                sourceTimeOffset: 0,
+                maximumSegmentDuration: OpenAIMode.deep.limit,
+                paths: f.paths
+            )
+        ) { error in
+            XCTAssertEqual(error as? CloudResumeCheckpointError, .noReusableSegments)
+        }
+
+        // Simulate a pre-Batch-2 legacy checkpoint without turnsPath/turnsHash.
+        try originalTurnsData.write(to: turnsFile, options: .atomic)
+        try FileManager.default.removeItem(at: turnsFile)
+        let manifestURL = recoveryDir.appendingPathComponent(RecoveryScanner.segmentManifestFileName)
+        var manifest = try JSONDecoder().decode(AudioSegmentManifest.self, from: Data(contentsOf: manifestURL))
+        manifest.segments[0].turnsPath = nil
+        manifest.segments[0].turnsHash = nil
+        try AtomicFileWriter.write(try JSONEncoder().encode(manifest), to: manifestURL)
+
+        let legacyNext = try CloudJobContinuation.make(from: job, paths: f.paths)
+        let result = try await TranscriptionEngine(runtime: f.runtime, paths: f.paths)
+            .run(job: legacyNext, openAI: f.grant(mock, job: legacyNext)) { _ in }
+        let text = try String(contentsOf: result.outputURL)
+        XCTAssertTrue(text.contains("首段"))
+        XCTAssertTrue(text.contains("尾段"))
+        XCTAssertNil(AstraTurnIndexStore(paths: f.paths).load(jobID: legacyNext.id))
+    }
+
+    func testShortRecordingContextDoesNotFalsePositivePromptEchoDuringAstraAssembly() async throws {
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let f = try await OpenAIFixture(root: root, seconds: 25, mode: .deep)
+        let snapshot = JobSnapshot(
+            modelID: f.job.snapshot.modelID,
+            glossaryID: nil,
+            glossaryName: nil,
+            terms: [],
+            prompt: "",
+            cloudRecordingContext: "專案週會",
+            outputLocationMode: .fixedDirectory,
+            outputDirectory: root.path,
+            keepRawTranscript: false,
+            backendType: .openAI,
+            silenceAwareCloudSegmentation: false
+        ).configured(f.job.snapshot.openAI)
+        let job = TranscriptionJob(sourcePath: f.job.sourcePath, snapshot: snapshot)
+        let mock = FixtureOpenAI([try response("專案週會現在開始。")])
+        let result = try await f.engine.run(job: job, openAI: f.grant(mock, job: job)) { _ in }
+        let text = try String(contentsOf: result.outputURL)
+        XCTAssertTrue(text.contains("專案週會現在開始。"))
+        let index = try XCTUnwrap(AstraTurnIndexStore(paths: f.paths).load(jobID: job.id))
+        XCTAssertEqual(index.segments.first?.turns.count, 2)
+    }
+
+    func testTurnIndexWriteFailureIsNonFatalAndStillPublishesOfficialTXT() async throws {
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let f = try await OpenAIFixture(root: root, seconds: 25, mode: .deep)
+        let blocker = f.paths.turnIndexes.appendingPathComponent("\(f.job.id.uuidString).json", isDirectory: true)
+        try FileManager.default.createDirectory(at: blocker, withIntermediateDirectories: true)
+        let mock = FixtureOpenAI([try response("即使索引寫入失敗仍應發布正式稿。")])
+        var warnings: [String] = []
+        let result = try await f.engine.run(job: f.job, openAI: f.grant(mock, job: f.job)) { update in
+            if case let .warning(code, _) = update {
+                warnings.append(code)
+            }
+        }
+        let text = try String(contentsOf: result.outputURL)
+        XCTAssertTrue(text.contains("即使索引寫入失敗仍應發布正式稿。"))
+        XCTAssertTrue(warnings.contains("astra_turn_index_write_failed"), "Expected non-fatal index write warning, got: \(warnings)")
+        XCTAssertNil(AstraTurnIndexStore(paths: f.paths).load(jobID: f.job.id))
     }
 }

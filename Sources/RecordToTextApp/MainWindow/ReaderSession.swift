@@ -107,8 +107,12 @@ final class ReaderSession: ObservableObject, Identifiable {
         return NSUnionRange(pages[page], selection)
     }
 
-    convenience init(job: RecentJobSummary, document: ReadingDocument) {
-        self.init(job: job, document: document, edition: AstraReadingEdition(job: job, document: document))
+    convenience init(job: RecentJobSummary, document: ReadingDocument, index: AstraTurnIndex? = nil) {
+        self.init(
+            job: job,
+            document: document,
+            edition: AstraReadingEdition(job: job, document: document, index: index)
+        )
     }
 
     init(job: RecentJobSummary, document: ReadingDocument, edition: AstraReadingEdition?) {
@@ -223,11 +227,12 @@ final class ReaderSession: ObservableObject, Identifiable {
         }
         let job = self.job
         let doc = self.doc
+        let index = old.index
         saving = true
         defer { saving = false }
         let projection = try await Task.detached {
             try doc.verify()
-            guard let result = AstraReadingEdition(job: job, document: doc, confirmed: names) else {
+            guard let result = AstraReadingEdition(job: job, document: doc, index: index, confirmed: names) else {
                 throw ReaderError.invalid
             }
             return result
@@ -395,14 +400,6 @@ final class ReaderSession: ObservableObject, Identifiable {
               job.cloudDiagnostics?.timestampNotice == nil,
               let anchor = doc.anchors.last(where: { $0.offset <= selection.location }) else {
             origin = "請手動選擇範圍"
-            return
-        }
-        if job.backendType == .openAI,
-           job.modelID == OpenAIMode.deep.rawValue,
-           let estimate = doc.estimatedTurnStart(at: selection.location),
-           estimate >= max(lower, anchor.range.start),
-           estimate < min(upper, anchor.range.end) {
-            setRange(AudioRange(estimate, min(upper, anchor.range.end)), label: "約從發言起點到段末")
             return
         }
         let actual = job.cloudDiagnostics?.segments.first {

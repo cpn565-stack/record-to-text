@@ -75,6 +75,16 @@ final class AstraProfileTests: XCTestCase {
         let txt = try String(contentsOf:result.outputURL)
         XCTAssertTrue(txt.contains("約 00:05:01.000　片段 00:00:00.000 · S1"))
         XCTAssertEqual(txt.components(separatedBy:"繼續討論").count,2)
+        let savedIndex = try XCTUnwrap(AstraTurnIndexStore(paths: f.paths).load(jobID: next.id))
+        XCTAssertEqual(savedIndex.segments.count, 3)
+        var completedJob = next
+        completedJob.stage = .completed
+        completedJob.outputPath = result.outputURL.path
+        completedJob.outputCompleteness = .complete
+        completedJob.evidence = result.evidence
+        completedJob.cloudDiagnostics = result.cloudDiagnostics
+        let doc = try ReadingDocument(file: result.outputURL)
+        XCTAssertNotNil(AstraReadingEdition(job: RecentJobSummary(job: completedJob), document: doc, index: savedIndex))
         let sent = await mock.requests
         XCTAssertEqual(sent.count,4)
     }
@@ -121,7 +131,8 @@ final class AstraProfileTests: XCTestCase {
                 let response = try await client.transcribeTurns(Data([1]),snapshot:actual,range: AudioRange(0,30000)!,
                     request:request,budget:.init(limit:.seconds(5)))
                 XCTAssertTrue(response.text.contains("不是 15%，是 50%。"))
-                XCTAssertEqual(response.timestampReview?.astraIntervals,[AudioRange(50,500)!])
+                XCTAssertEqual(response.astraTurns?.turns.first?.startMs, 50)
+                XCTAssertEqual(response.astraTurns?.turns.first?.endMs, 500)
             }
             let sent = await mock.requests
             XCTAssertEqual(sent.count,2)

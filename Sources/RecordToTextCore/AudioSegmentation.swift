@@ -23,6 +23,10 @@ public struct PlannedAudioSegment: Codable, Equatable, Sendable {
         String(format: "segment-%04d.txt", index)
     }
 
+    public var turnsFileName: String {
+        String(format: "segment-%04d.turns.json", index)
+    }
+
     public var requestFileName: String {
         String(format: "segment-%04d-request.json", index)
     }
@@ -64,6 +68,8 @@ public enum AudioSegmentStatus: String, Codable, Equatable, Sendable {
 
 public struct AudioSegmentRecord: Codable, Equatable, Sendable {
     public var transcriptHash: String?
+    public var turnsPath: String? = nil
+    public var turnsHash: String? = nil
     public var astraPrior: [AstraPriorSegment]?
     public var segmentIndex: Int
     public var segmentCount: Int
@@ -96,7 +102,9 @@ public struct AudioSegmentRecord: Codable, Equatable, Sendable {
         splitDepth: Int? = nil,
         rootSegmentID: UUID? = nil,
         deadlineReason: String? = nil,
-        diagnostic: CloudSegmentDiagnostic? = nil
+        diagnostic: CloudSegmentDiagnostic? = nil,
+        turnsPath: String? = nil,
+        turnsHash: String? = nil
     ) {
         self.segmentIndex = segmentIndex
         self.segmentCount = segmentCount
@@ -104,6 +112,8 @@ public struct AudioSegmentRecord: Codable, Equatable, Sendable {
         self.endSeconds = endSeconds
         self.audioPath = audioPath
         self.outputPath = outputPath
+        self.turnsPath = turnsPath
+        self.turnsHash = turnsHash
         self.status = status
         self.completedEventCount = completedEventCount
         self.failureMessage = failureMessage

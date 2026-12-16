@@ -132,13 +132,15 @@ final class AppViewModel: ObservableObject {
         reader = nil
         returningToRow = nil
         let token = UUID()
+        let paths = self.paths
         readToken = token
         Task {
             do {
                 let (doc, edition) = try await Task.detached(priority: .userInitiated) {
                     guard HistoryOutputResolver.isRegularFile(path) else { throw CocoaError(.fileReadNoSuchFile) }
                     let doc = try ReadingDocument(file: URL(fileURLWithPath: path))
-                    return (doc, AstraReadingEdition(job: summary, document: doc))
+                    let index = AstraTurnIndexStore(paths: paths).load(jobID: summary.id)
+                    return (doc, AstraReadingEdition(job: summary, document: doc, index: index))
                 }.value
                 guard readToken == token, !isTerminating else { return }
                 let session = ReaderSession(job: summary, document: doc, edition: edition)
@@ -253,6 +255,7 @@ final class AppViewModel: ObservableObject {
             try jobLedgerSaveOverride?(JobLedgerCollection(jobs: snapshot.canonical().jobs))
             try JobPersistenceStore(ledgerURL: paths.jobLedger, recentURL: paths.recentJobs).write(snapshot)
             OutputPublicationStore(paths: paths).prune(after: snapshot)
+            AstraTurnIndexStore(paths: paths).prune(after: snapshot)
         },
         observer: { [weak self] status in
             Task { @MainActor in self?.applyPersistenceStatus(status) }
@@ -1406,6 +1409,9 @@ final class AppViewModel: ObservableObject {
             jobs.removeAll(where: { $0.id == id })
         }
         recentJobs.removeAll(where: { $0.id == id })
+        if !jobs.contains(where: { $0.id == id }) && !recentJobs.contains(where: { $0.id == id }) {
+            AstraTurnIndexStore(paths: paths).remove(jobIDs: [id])
+        }
         persistJobs()
     }
 
@@ -1430,6 +1436,9 @@ final class AppViewModel: ObservableObject {
         for id in targets.liveIDs { queueSleep.cancelWork(id) }
         jobs.removeAll(where: { targets.liveIDs.contains($0.id) })
         recentJobs.removeAll(where: { targets.recentIDs.contains($0.id) })
+        let remainingIDs = Set(jobs.map(\.id)).union(recentJobs.map(\.id))
+        let removedIndexIDs = targets.liveIDs.union(targets.recentIDs).subtracting(remainingIDs)
+        AstraTurnIndexStore(paths: paths).remove(jobIDs: removedIndexIDs)
         persistJobs()
     }
 
@@ -1667,6 +1676,8 @@ final class AppViewModel: ObservableObject {
             return (0, 0)
         }
         for id in remove { queueSleep.cancelWork(id); authorizedContinuations.remove(id) }
+        let remainingAfterRemove = Set(jobs.map(\.id)).union(recentJobs.map(\.id))
+        AstraTurnIndexStore(paths: paths).remove(jobIDs: remove.subtracting(remainingAfterRemove))
         var deleted = 0, failed = 0
         for target in targets {
             if isTerminating || Task.isCancelled { break }

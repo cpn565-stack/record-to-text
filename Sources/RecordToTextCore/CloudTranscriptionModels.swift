@@ -251,6 +251,7 @@ public struct CloudTranscriptionMetadata: Codable, Equatable, Sendable {
 
 public struct CloudTranscriptionResult: Equatable, Sendable {
     var timestampReview: TranscriptTimestampReview?
+    var astraTurns: AstraSegmentTurns?
     public let text: String
     public let metadata: CloudTranscriptionMetadata
 

@@ -15,20 +15,24 @@ final class AstraReaderAccessibilityTests: XCTestCase {
         let root = try TestSupport.makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
         let f = try AstraReadingFixture(root)
-        let session = ReaderSession(job: f.job, document: f.doc)
+        let session = ReaderSession(job: f.job, document: f.doc, index: f.index)
         defer { session.close() }
         let edition = try XCTUnwrap(session.edition)
         let size = NSSize(width: width, height: 470)
-        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
+        let window = NSWindow(contentRect: NSRect(origin: NSPoint(x: -16_000, y: -16_000), size: size),
                               styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
+        window.alphaValue = 0
+        window.ignoresMouseEvents = true
+        window.animationBehavior = .none
+        window.collectionBehavior = [.transient, .ignoresCycle]
         defer { window.orderOut(nil); window.contentView = nil; window.close() }
         let host = NSHostingView(rootView: VStack {
             AstraReadingControls(session: session, edition: edition)
             ReadingText(session: session)
         }.frame(width: size.width, height: size.height))
         window.contentView = host
-        window.makeKeyAndOrderFront(nil)
+        window.orderBack(nil)
         host.layoutSubtreeIfNeeded()
         try await Task.sleep(for: .milliseconds(200))
         func findText(in view: NSView) -> TranscriptTextView? {

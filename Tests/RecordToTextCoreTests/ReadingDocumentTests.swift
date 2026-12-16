@@ -73,20 +73,25 @@ final class ReadingDocumentTests: XCTestCase {
     @MainActor func testReaderJumpsToAbsoluteAstraTurnWithoutReapplyingSliceOffset() async throws {
         let root = try TestSupport.makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
-        let file = root.appendingPathComponent("turn.txt")
-        let text = "[45:00 - 50:00]\n約 00:45:12.500　片段 00:45:00.000 · S1：確認時間"
-        try AtomicFileWriter.writeText(text, to: file)
-        let summary = RecentJobSummary(id: UUID(), sourcePath: "missing", outputPath: file.path,
-            stage: .completed, startedAt: nil, completedAt: nil, modelID: OpenAIMode.deep.rawValue,
-            glossaryName: nil, backendType: .openAI)
-        let reader = ReaderSession(job: summary, document: try ReadingDocument(file: file))
+        let f = try AstraReadingFixture(
+            root,
+            segments: [
+                (
+                    bounds: AudioRange(2_700_000, 3_000_000)!,
+                    timestampNeedsReview: false,
+                    turns: [.init(speaker: 1, startMs: 2_712_500, endMs: 2_714_000, uncertain: false, body: "確認時間")]
+                )
+            ]
+        )
+        let reader = ReaderSession(job: f.job, document: f.doc, index: f.index)
         defer { reader.close() }
         reader.lower = 1_800_000
         reader.upper = 3_600_000
-        reader.selection = (text as NSString).range(of: "確認時間")
+        reader.selection = try XCTUnwrap(reader.edition?.turns.first?.display)
         reader.locate()
         XCTAssertEqual(reader.position, 2_712_500)
         XCTAssertTrue(reader.origin.contains("約"))
+        XCTAssertTrue(reader.prepareOriginal())
         reader.edit("改寫")
         reader.locate()
         XCTAssertTrue(reader.origin.contains("手動"))
