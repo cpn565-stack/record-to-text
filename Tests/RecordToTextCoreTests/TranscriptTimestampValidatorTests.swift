@@ -17,17 +17,19 @@ final class TranscriptTimestampValidatorTests: XCTestCase {
         XCTAssertFalse(result.review.needsReview)
     }
 
-    func testMissingFifteenMinutesOfHeadingsUsesActualRangeWithoutInventingAlignment() {
+    func testMissingFifteenMinutesOfHeadingsReportsPossibleOmissionWithoutInventingAlignment() {
+        // Headings alone cannot tell missing headings from missing speech, so the
+        // text stays untouched and the reader is told where to check.
         let body = "講者 1：" + String(repeating: "內容仍然完整。\n", count: 200)
-        let result = TranscriptTimestampValidator.validate(text: "[19:58 - 24:58]\n\n" + body,
-            startSeconds: 1198, endSeconds: 2398)
-        XCTAssertTrue(result.text.hasPrefix("[19:58 - 39:58]"))
-        XCTAssertTrue(result.text.contains(body.trimmingCharacters(in: .newlines)))
+        let text = "[19:58 - 24:58]\n\n" + body
+        let result = TranscriptTimestampValidator.validate(text: text, startSeconds: 1198, endSeconds: 2398)
+        XCTAssertTrue(result.text.hasPrefix(text.trimmingCharacters(in: .newlines)))
         XCTAssertFalse(result.text.contains("[24:58 - 29:58]"))
-        XCTAssertTrue(result.review.needsReview)
+        XCTAssertFalse(result.text.contains("[19:58 - 39:58]"))
+        XCTAssertEqual(result.review.possibleOmissionStart, 1498)
         XCTAssertEqual(result.review.issues, [.missingIntervals])
-        XCTAssertEqual(result.text.components(separatedBy: TranscriptTimestampValidator.reviewNotice).count, 2)
-        XCTAssertEqual(TranscriptTimestampValidator.validate(text: result.text, startSeconds: 1198, endSeconds: 2398).text, result.text)
+        XCTAssertTrue(result.text.hasSuffix(TranscriptTimestampValidator.omissionNotice(after: 1498, end: 2398)))
+        XCTAssertEqual(TranscriptTimestampValidator.validate(text: result.text, startSeconds: 1198, endSeconds: 2398), result)
     }
 
     func testBadOrderOverlapAndResetNeverShiftTextToGuessedTimes() {

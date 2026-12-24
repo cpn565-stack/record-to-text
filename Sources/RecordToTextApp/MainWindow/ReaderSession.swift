@@ -258,7 +258,10 @@ import UniformTypeIdentifiers
                 audio = url
                 audioStatus = known == nil ? "手動指定，無法比對舊檔內容" : "已核對原音"
                 setRange(AudioRange(lower, upper), label: known == nil ? "手動指定" : "原音範圍")
-                if !externalChange, let warning = job.cloudDiagnostics?.segments.first(where: { $0.timestampReview?.needsReview == true }) {
+                if !externalChange, let (stop, end) = job.cloudDiagnostics?.segments.lazy
+                    .compactMap({ s in s.timestampReview?.possibleOmissionStart.map { ($0, s.endSeconds) } }).first {
+                    setRange(AudioRange(Int(stop * 1000), Int(end * 1000)), label: "可能漏稿 · 請核對")
+                } else if !externalChange, let warning = job.cloudDiagnostics?.segments.first(where: { $0.timestampReview?.needsReview == true }) {
                     setRange(AudioRange(Int(warning.startSeconds * 1000), Int(warning.endSeconds * 1000)), label: "實際切段 · 時間待核對")
                 }
             } catch {

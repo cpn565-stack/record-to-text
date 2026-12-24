@@ -41,8 +41,11 @@ public struct OutputPublicationStore: Sendable {
         guard let text = String(data: output, encoding: .utf8),
               (try? OutputContractValidator.validate(text: text, path: intent.result.outputURL.path)) != nil else { return nil }
         if let proof = intent.result.evidence {
-            guard proof.outputHash == intent.sha256, proof.contract == job.snapshot.outputContract,
-                  (try? RecordingID(checking: job.sourceURL)) == proof.source else { return nil }
+            guard proof.outputHash == intent.sha256, proof.contract == job.snapshot.outputContract else { return nil }
+            // A moved recording cannot be checked again; a different one is refused.
+            if FileManager.default.fileExists(atPath: job.sourcePath) {
+                guard (try? RecordingID(checking: job.sourceURL)) == proof.source else { return nil }
+            }
         }
         var recovered = job
         recovered.evidence = intent.result.evidence
@@ -57,7 +60,7 @@ public struct OutputPublicationStore: Sendable {
         recovered.failure = nil
         if intent.result.containsSkippedAudio {
             recovered.failure = JobFailure(stage: .completed,
-                userMessage: "已找回完成稿；稿件含未完成音訊的缺口標記。",
+                userMessage: "已找回完成稿；" + (intent.result.gapMessage ?? "稿件含未完成音訊的缺口標記。"),
                 technicalDetails: "Recovered publication with audio gaps.", recoverable: intent.result.recoveryDirectory != nil,
                 recoveryDirectory: intent.result.recoveryDirectory?.path, partialTranscriptPath: nil)
         }

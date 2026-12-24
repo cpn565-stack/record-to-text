@@ -44,12 +44,16 @@ public struct PipelineExecutionError: LocalizedError {
     }
 }
 
-private struct CloudSafetyGapSummaryError: LocalizedError {
-    let segmentIndices: [Int]
+private struct CloudGapSummaryError: LocalizedError {
+    let blockedIndices: [Int]
+    let omissionIndices: [Int]
 
     var errorDescription: String? {
-        let labels = segmentIndices.map(String.init).joined(separator: "、")
-        return "第 \(labels) 段遭 Google 內容安全政策攔截；其餘片段已繼續完成。"
+        func labels(_ indices: [Int]) -> String { indices.map(String.init).joined(separator: "、") }
+        var parts: [String] = []
+        if !blockedIndices.isEmpty { parts.append("第 \(labels(blockedIndices)) 段遭 Google 內容安全政策攔截") }
+        if !omissionIndices.isEmpty { parts.append("第 \(labels(omissionIndices)) 段可能漏稿") }
+        return parts.joined(separator: "；") + "；其餘片段已繼續完成。"
     }
 }
 
@@ -155,6 +159,11 @@ public final class TranscriptionEngine {
         }
         return false
     }
+
+    private static let sourceUnavailableWarning = PipelineUpdate.warning(
+        code: "source_unavailable_at_publish",
+        message: "原始錄音已移動、改名或無法讀取，未能再次核對。逐字稿依開始時的錄音副本完成，照常輸出到原本的位置。"
+    )
 
     static func cloudSafetyGapMarker(for record: AudioSegmentRecord) -> String {
         let start = cloudTimestamp(record.startSeconds)
@@ -306,7 +315,8 @@ public final class TranscriptionEngine {
         self.usesCustomGoogleAIStudioBackend = googleAIStudioBackend != nil
         self.googleAIStudioBackend = googleAIStudioBackend ?? GoogleAIStudioBackend()
         self.usesCustomVertexAIBackend = vertexAIBackend != nil
-        self.vertexAIBackend = vertexAIBackend ?? VertexAIGeminiBackend(authService: GCloudAuthService(runner: authRunner))
+        self.vertexAIBackend = vertexAIBackend ?? VertexAIGeminiBackend(authService: GCloudAuthService(runner: authRunner),
+            cleanupLedger: GCSCleanupLedger(paths: paths))
         self.sleepPrevention = sleepPrevention
         self.maximumASRSegmentDuration = maximumASRSegmentDuration
         self.cloudAdaptiveMinimumChildDuration = cloudAdaptiveMinimumChildDuration
@@ -573,8 +583,10 @@ public final class TranscriptionEngine {
                 // Never report completion while that check is still pending.
                 if let persistCompletion { shouldKeepWorkingDirectory = !(await persistCompletion(result)) }
                 if !shouldKeepWorkingDirectory {
-                    update(.log(level: "info", message: result.incompleteCloudSegmentIndices.isEmpty
+                    update(.log(level: "info", message: !result.containsSkippedAudio
                         ? "轉錄完成！已儲存至：\(result.outputURL.lastPathComponent)"
+                        : result.incompleteCloudSegmentIndices.isEmpty
+                        ? "轉錄完成，但有片段可能漏稿，已在稿件中標記。已儲存至：\(result.outputURL.lastPathComponent)"
                         : "其餘片段已完成，未完成片段已在稿件中標記。已儲存至：\(result.outputURL.lastPathComponent)"))
                     update(.stage(.completed))
                 }
@@ -1163,10 +1175,12 @@ public final class TranscriptionEngine {
             // source if the source still has the bytes it had at job start. An
             // edited recording must not inherit a transcript made from the old one.
             if let localPreparation {
-                _ = try await LocalSourceVerification.confirmUnchanged(
+                if try await !LocalSourceVerification.confirmNotReplaced(
                     sourceURL: sourceURL,
                     expectedSHA256: localPreparation.sourceFacts.sha256
-                )
+                ) {
+                    update(Self.sourceUnavailableWarning)
+                }
             }
             let convertedText = try OutputContractValidator.readTranscript(
                 at: convertedTranscriptURL
@@ -2585,7 +2599,7 @@ public final class TranscriptionEngine {
                 var diagnostic = reusable.diagnostic ?? CloudSegmentDiagnostic(
                     startSeconds: record.startSeconds, endSeconds: record.endSeconds, outcome: .completed)
                 diagnostic.reusedFromCheckpoint = true
-                if checked.review.needsReview || diagnostic.timestampReview == nil {
+                if checked.review.needsReview || checked.review.suspectsOmission || diagnostic.timestampReview == nil {
                     diagnostic.timestampReview = checked.review
                 }
                 segmentManifest.segments[segmentIndex - 1].diagnostic = diagnostic
@@ -2851,7 +2865,9 @@ public final class TranscriptionEngine {
                 segmentManifest.segments[segmentIndex - 1].diagnostic = diagnosticCollector.snapshot(
                     start: record.startSeconds, end: record.endSeconds, outcome: .completed,
                     preparation: preparationSeconds, cloud: cloudSeconds, review: checked.review)
-                if checked.review.needsReview {
+                if let stop = checked.review.possibleOmissionStart {
+                    update(.warning(code: "possible_omission", message: "第 \(segmentIndex) 段約 \(TranscriptTimestampValidator.timestamp(stop)) 之後可能漏稿，本段音訊到 \(TranscriptTimestampValidator.timestamp(record.endSeconds))；已在稿中標示。"))
+                } else if checked.review.needsReview {
                     update(.warning(code: "timestamp_review", message: "第 \(segmentIndex) 段的段內時間待核對；全文保留，已改標實際音訊範圍。"))
                 } else if checked.review.disposition == .boundsCorrected {
                     update(.log(level: "info", message: "第 \(segmentIndex) 段的時間標記已校正至實際音訊起訖。"))
@@ -3099,6 +3115,10 @@ public final class TranscriptionEngine {
         let blockedSegments = mergeableSegments.filter {
             $0.status == .blockedBySafety
         }
+        let omissionIndices = mergeableSegments.filter {
+            $0.diagnostic?.timestampReview?.suspectsOmission == true
+        }.map(\.segmentIndex)
+        let hasGaps = !blockedSegments.isEmpty || !omissionIndices.isEmpty
         let completedSegmentTexts = try mergeableSegments.map { record in
             if record.status == .blockedBySafety {
                 return Self.cloudSafetyGapMarker(for: record)
@@ -3174,7 +3194,7 @@ public final class TranscriptionEngine {
         )
 
         var gapRecoveryDirectory: URL?
-        if !blockedSegments.isEmpty {
+        if hasGaps {
             let blockedIndices = blockedSegments.map(\.segmentIndex)
             let hasReusableTranscript = mergeableSegments.contains {
                 $0.status == .completed || $0.status == .completedWithGaps
@@ -3188,11 +3208,13 @@ public final class TranscriptionEngine {
                     gapRecoveryDirectory = try preserveCloudRecoveryData(
                         job: job,
                         stage: .transcribing,
-                        error: CloudSafetyGapSummaryError(
-                            segmentIndices: blockedIndices
+                        error: CloudGapSummaryError(
+                            blockedIndices: blockedIndices,
+                            omissionIndices: omissionIndices
                         ),
                         segmentManifestURL: segmentManifestURL,
-                        recoveryDirectory: recoveryDirectory
+                        recoveryDirectory: recoveryDirectory,
+                        resending: Set(omissionIndices)
                     )
                 } catch {
                     update(
@@ -3216,7 +3238,9 @@ public final class TranscriptionEngine {
             segments: (segmentManifest.discardedDiagnostics ?? []) + mergeableSegments.compactMap(\.diagnostic),
             postprocessingSeconds: postprocessingStart.duration(to: .now).secondsValue,
             failureHistory: failureHistory.snapshot())
-        _ = try await LocalSourceVerification.confirmUnchanged(sourceURL: job.sourceURL, expectedSHA256: verified.sha256)
+        if try await !LocalSourceVerification.confirmNotReplaced(sourceURL: job.sourceURL, expectedSHA256: verified.sha256) {
+            update(Self.sourceUnavailableWarning)
+        }
         let evidence = TranscriptEvidence(source: verified, text: finalTranscribedText, job: job, duration: metadata.duration)
         try Task.checkCancellation()
         let finalOutputURL = try writeUniqueText(
@@ -3228,14 +3252,14 @@ public final class TranscriptionEngine {
                 sourceSlice: job.sourceSlice
             ),
             publicationJob: job,
-            publicationResult: { .init(outputURL: $0, rawOutputURL: nil, duration: Date().timeIntervalSince(startedAt), containsSkippedAudio: !blockedSegments.isEmpty, cloudSegmentMetadata: segmentMetadata, incompleteCloudSegmentIndices: blockedSegments.map(\.segmentIndex), recoveryDirectory: gapRecoveryDirectory, cloudDiagnostics: cloudDiagnostics, evidence: evidence) }
+            publicationResult: { .init(outputURL: $0, rawOutputURL: nil, duration: Date().timeIntervalSince(startedAt), containsSkippedAudio: hasGaps, cloudSegmentMetadata: segmentMetadata, incompleteCloudSegmentIndices: blockedSegments.map(\.segmentIndex), recoveryDirectory: gapRecoveryDirectory, cloudDiagnostics: cloudDiagnostics, evidence: evidence) }
         )
 
         return PipelineResult(
             outputURL: finalOutputURL,
             rawOutputURL: nil,
             duration: Date().timeIntervalSince(startedAt),
-            containsSkippedAudio: !blockedSegments.isEmpty,
+            containsSkippedAudio: hasGaps,
             cloudSegmentMetadata: segmentMetadata,
             incompleteCloudSegmentIndices: blockedSegments.map(\.segmentIndex),
             recoveryDirectory: gapRecoveryDirectory,
@@ -3503,7 +3527,8 @@ extension TranscriptionEngine {
         stage: TranscriptionStage,
         error: Error,
         segmentManifestURL: URL,
-        recoveryDirectory: URL
+        recoveryDirectory: URL,
+        resending: Set<Int> = []
     ) throws -> URL {
         struct CloudRecoveryMetadata: Codable {
             let schemaVersion: Int
@@ -3612,6 +3637,13 @@ extension TranscriptionEngine {
         for i in recoveredRecords.indices {
             recoveredRecords[i].transcriptHash = sourceManifest.segments[i].transcriptHash
             recoveredRecords[i].astraPrior = sourceManifest.segments[i].astraPrior
+            // The published transcript already holds this text. Leaving the
+            // segment open here is what lets a resend request only this part.
+            if resending.contains(recoveredRecords[i].segmentIndex) {
+                recoveredRecords[i].status = .failed
+                recoveredRecords[i].completedEventCount = 0
+                recoveredRecords[i].failureMessage = "可能漏稿"
+            }
         }
         var recoveredManifestValue = AudioSegmentManifest(
             schemaVersion: sourceManifest.schemaVersion,

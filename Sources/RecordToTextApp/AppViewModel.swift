@@ -66,6 +66,8 @@ final class AppViewModel: ObservableObject {
     @Published private(set) var isSelectedModelInDefaultHFCache = false
     @Published private(set) var modelDownloadPhase: ModelDownloadPhase = .idle { didSet { refreshQueueSleep() } }
     @Published private(set) var modelDownloadProgressLine: String = ""
+    @Published private(set) var pendingCloudDeletionCount = 0
+    @Published private(set) var isRetryingCloudDeletions = false
     @Published private(set) var recoveryScanReport: RecoveryScanReport?
     @Published private(set) var isRecoveryScanRunning = false
     @Published private(set) var isModelCacheStatusRefreshing = false
@@ -637,6 +639,7 @@ final class AppViewModel: ObservableObject {
             self?.refreshSelectedModelCacheStatus()
             // Read-only inventory only — never deletes on startup.
             self?.runRecoveryScan(presentIfNonEmpty: true)
+            await self?.retryPendingCloudDeletions()
         }
     }
 
@@ -694,6 +697,32 @@ final class AppViewModel: ObservableObject {
             }
             self.scheduleQueueIfNeeded()
         }
+    }
+
+    /// A running job still needs its own upload, so only older entries count.
+    private var cloudDeletionCutoff: Date {
+        guard let activeJobID else { return Date() }
+        return jobs.first { $0.id == activeJobID }?.startedAt ?? .distantPast
+    }
+
+    func refreshPendingCloudDeletions() {
+        pendingCloudDeletionCount = GCSCleanupLedger(paths: paths).entries(before: cloudDeletionCutoff).count
+    }
+
+    func retryPendingCloudDeletions() async {
+        refreshPendingCloudDeletions()
+        guard pendingCloudDeletionCount > 0, !isRetryingCloudDeletions else { return }
+        isRetryingCloudDeletions = true
+        defer { isRetryingCloudDeletions = false }
+        let cutoff = cloudDeletionCutoff
+        let session = GeminiTransportHelper.makeInteractiveProbeSession()
+        defer { session.finishTasksAndInvalidate() }
+        await VertexAIGeminiBackend(
+            authService: GCloudAuthService(customGCloudPath: settings.customGCloudPath),
+            urlSession: session,
+            cleanupLedger: GCSCleanupLedger(paths: paths)
+        ).retryPendingDeletions(before: cutoff)
+        refreshPendingCloudDeletions()
     }
 
     func waitForCredentialLoading() async {
@@ -3884,7 +3913,8 @@ final class AppViewModel: ObservableObject {
                         : result.cloudSegmentMetadata
                 jobs[index].completedAt = Date()
                 jobs[index].progressUnit = nil
-                if !result.incompleteCloudSegmentIndices.isEmpty {
+                let omissionNotice = result.cloudDiagnostics?.omissionNotice
+                if !result.incompleteCloudSegmentIndices.isEmpty || (result.containsSkippedAudio && omissionNotice != nil) {
                     let labels = result.incompleteCloudSegmentIndices
                         .map(String.init)
                         .joined(separator: "、")
@@ -3899,16 +3929,17 @@ final class AppViewModel: ObservableObject {
                     }
                     jobs[index].failure = JobFailure(
                         stage: .completed,
-                        userMessage: "其餘片段已完成；第 \(labels) 段遭 Google 內容安全政策攔截，已在逐字稿標出缺口。",
-                        technicalDetails:
-                            "Google safety-blocked segments: \(labels)",
+                        userMessage: result.gapMessage ?? "",
+                        technicalDetails: labels.isEmpty
+                            ? "Transcript headings stop before the audio does."
+                            : "Google safety-blocked segments: \(labels)",
                         recoverable: recoveryPath != nil,
                         recoveryDirectory: recoveryPath,
                         partialTranscriptPath: partialPath
                     )
                 } else if result.containsSkippedAudio {
                     jobs[index].failure = JobFailure(stage: .completed,
-                        userMessage: "稿件含因 token 上限跳過的音訊；請查看逐字稿中的缺口標記。",
+                        userMessage: result.gapMessage ?? "",
                         technicalDetails: "Local transcription completed with token-limit gaps.",
                         recoverable: result.recoveryDirectory != nil,
                         recoveryDirectory: result.recoveryDirectory?.path)
@@ -3925,6 +3956,8 @@ final class AppViewModel: ObservableObject {
                     jobs[index].logLines.append(
                         "完成，但第 \(labels) 段遭 Google 安全性攔截；其餘片段已完成。耗時 \(duration)。"
                     )
+                } else if result.containsSkippedAudio, let omissionNotice {
+                    jobs[index].logLines.append("完成，但\(omissionNotice)耗時 \(duration)。")
                 } else if result.containsSkippedAudio {
                     jobs[index].logLines.append(
                         "完成，但有音訊片段因 token 上限跳過；請查看逐字稿中的缺口標記。耗時 \(duration)。"

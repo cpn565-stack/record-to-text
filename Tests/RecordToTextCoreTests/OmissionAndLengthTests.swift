@@ -1,0 +1,365 @@
+import AppKit
+import SwiftUI
+import XCTest
+@testable import RecordToTextCore
+@testable import RecordToTextApp
+
+/// Every request is intercepted; audio is generated locally.
+private final class OmissionURLProtocol: URLProtocol {
+    static var handler: ((URLRequest) throws -> (Int, Data))?
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        do {
+            let (status, body) = try XCTUnwrap(Self.handler)(request)
+            let url = try XCTUnwrap(request.url)
+            let headers = url.path == "/upload/v1beta/files" ? ["X-Goog-Upload-URL": "https://upload.example.test/x"] : [:]
+            client?.urlProtocol(self, didReceive: try XCTUnwrap(HTTPURLResponse(url: url, statusCode: status,
+                httpVersion: nil, headerFields: headers)), cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: body)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch { client?.urlProtocol(self, didFailWithError: error) }
+    }
+    override func stopLoading() {}
+    static func session() -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [OmissionURLProtocol.self]
+        return URLSession(configuration: config)
+    }
+}
+
+/// Answers the Gemini file and generation calls with one text per generation.
+private final class ScriptedGemini: @unchecked Sendable {
+    private let lock = NSLock()
+    private var texts: [String]
+    private var count = 0
+    private let onGenerate: (() throws -> Void)?
+    init(_ texts: [String], onGenerate: (() throws -> Void)? = nil) { self.texts = texts; self.onGenerate = onGenerate }
+    var generations: Int { lock.withLock { count } }
+    func handle(_ request: URLRequest) throws -> (Int, Data) {
+        let url = try XCTUnwrap(request.url)
+        if url.host == "upload.example.test" {
+            return (200, Data(#"{"file":{"name":"files/abc","uri":"https://files.example.test/files/abc","state":"ACTIVE"}}"#.utf8))
+        }
+        if url.path == "/upload/v1beta/files" { return (200, Data("{}".utf8)) }
+        if url.path.hasPrefix("/v1beta/files/") { return (200, Data(#"{"state":"ACTIVE"}"#.utf8)) }
+        guard url.path.contains(":generateContent") else { throw URLError(.badURL) }
+        try onGenerate?()
+        let text = try lock.withLock { () throws -> String in
+            count += 1
+            guard !texts.isEmpty else { throw URLError(.badServerResponse) }
+            return texts.removeFirst()
+        }
+        return (200, try JSONSerialization.data(withJSONObject: ["candidates": [["finishReason": "STOP",
+            "content": ["parts": [["text": text]]]]]]))
+    }
+}
+
+@MainActor
+final class OmissionAndLengthTests: XCTestCase {
+    private struct Fixture {
+        let root: URL, paths: ApplicationPaths, runtime: ResolvedRuntime, source: URL, output: URL, job: TranscriptionJob
+        let session: URLSession
+        func engine() -> TranscriptionEngine {
+            TranscriptionEngine(runtime: runtime, paths: paths, googleAIStudioBackend: GoogleAIStudioBackend(
+                urlSession: session, configuration: .init(apiKey: "synthetic-key", modelID: "gemini-4-hydrogen")))
+        }
+    }
+
+    private func fixture(seconds: Int, folder: String = "錄音") async throws -> Fixture {
+        let root = try TestSupport.makeTemporaryDirectory()
+        let paths = ApplicationPaths(root: root.appendingPathComponent("Support"))
+        try paths.createDirectories()
+        let runtime = RuntimeEnvironment.candidate(paths: paths, settings: .defaultValue(developerMode: true), bundledHelperURL: nil)
+        for tool in [runtime.ffmpeg, runtime.ffprobe, runtime.opencc] {
+            guard FileManager.default.isExecutableFile(atPath: tool.path) else { throw XCTSkip("Requires audio tools") }
+        }
+        let output = root.appendingPathComponent(folder)
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        let source = output.appendingPathComponent("synthetic.wav")
+        _ = try await ProcessRunner().run(executableURL: runtime.ffmpeg, arguments: ["-nostdin", "-v", "error", "-f", "lavfi",
+            "-i", "sine=frequency=440:sample_rate=16000", "-t", String(seconds), source.path])
+        let snapshot = JobSnapshot(modelID: "fixture", glossaryID: nil, glossaryName: nil, terms: [], prompt: "",
+            outputLocationMode: .fixedDirectory, outputDirectory: output.path, keepRawTranscript: false,
+            backendType: .googleAIStudio, googleAIStudioAPIKey: "synthetic-key", googleAIStudioModelID: "gemini-4-hydrogen",
+            silenceAwareCloudSegmentation: false)
+        let session = OmissionURLProtocol.session()
+        addTeardownBlock {
+            session.invalidateAndCancel()
+            OmissionURLProtocol.handler = nil
+            try? FileManager.default.removeItem(at: root)
+        }
+        return Fixture(root: root, paths: paths, runtime: runtime, source: source, output: output,
+                       job: TranscriptionJob(sourcePath: source.path, snapshot: snapshot), session: session)
+    }
+
+    // MARK: - Early stop
+
+    func testEarlyStopKeepsHeadingsNamesTheSpotAndIsStable() throws {
+        for text in ["[00:00 - 05:00]\n講者 1：前段。\n\n[05:00 - 08:12]\n講者 2：中段。\n", "[00:00 - 08:12]\n講者 1：前段。"] {
+            let first = TranscriptTimestampValidator.validate(text: text, startSeconds: 0, endSeconds: 1140)
+            XCTAssertTrue(first.text.hasPrefix(text.trimmingCharacters(in: .newlines)))
+            XCTAssertTrue(first.text.hasSuffix("[漏稿提示：約 08:12 之後可能漏稿，本段音訊到 19:00，請核對錄音。]"))
+            XCTAssertFalse(first.text.contains("[00:00 - 19:00]"))
+            XCTAssertFalse(first.text.contains(TranscriptTimestampValidator.reviewNotice))
+            XCTAssertEqual(first.review.possibleOmissionStart, 492)
+            XCTAssertFalse(first.review.needsReview)
+            XCTAssertEqual(TranscriptTimestampValidator.validate(text: first.text, startSeconds: 0, endSeconds: 1140), first)
+        }
+    }
+
+    func testEarlyStopSurvivesUnreliableHeadingsAndASecondPass() {
+        let text = "[05:00 - 08:12]\n甲：後\n[00:00 - 05:00]\n乙：前"
+        let first = TranscriptTimestampValidator.validate(text: text, startSeconds: 0, endSeconds: 1140)
+        XCTAssertTrue(first.review.needsReview)
+        XCTAssertEqual(first.review.possibleOmissionStart, 492)
+        let second = TranscriptTimestampValidator.validate(text: first.text, startSeconds: 0, endSeconds: 1140)
+        XCTAssertEqual(second.text, first.text)
+        XCTAssertEqual(second.review.possibleOmissionStart, 492)
+        XCTAssertTrue(second.review.needsReview)
+    }
+
+    func testShortGapsRestartedClocksAndUnreadableHeadingsAreNotReportedAsOmissions() {
+        let cases: [(String, Double, Double)] = [
+            ("[00:00 - 04:31]\n甲：話", 0, 300),
+            ("[00:00 - 05:00]\n甲：話", 1200, 2400),
+            ("[00:00 - 05:00]\n甲：話", 100, 400),
+            ("[00:00 - 05:00]\n甲：話\n[05:00 - 未知]\n乙：話", 0, 1140),
+            ("甲：沒有任何標題", 0, 1140)
+        ]
+        for (text, start, end) in cases {
+            let result = TranscriptTimestampValidator.validate(text: text, startSeconds: start, endSeconds: end)
+            XCTAssertNil(result.review.possibleOmissionStart, text)
+            XCTAssertTrue(result.review.needsReview, text)
+        }
+    }
+
+    func testOmissionNoticeIsNotSpeechAndOlderBuildsCanReadTheReview() throws {
+        XCTAssertFalse(TranscriptBody.containsSpeech(TranscriptTimestampValidator.omissionNotice(after: 492, end: 1140)))
+        let review = TranscriptTimestampValidator.validate(text: "[00:00 - 05:00]\n甲：話", startSeconds: 0, endSeconds: 1140).review
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(review)) as? [String: Any])
+        // Build 37 rejects unknown dispositions, so this must stay a known one.
+        XCTAssertEqual(json["disposition"] as? String, "unchanged")
+    }
+
+    func testOmittedSegmentIsPublishedAsAGapAndOnlyThatSegmentIsResent() async throws {
+        let f = try await fixture(seconds: 1240)
+        let gemini = ScriptedGemini(["[00:00 - 05:00]\n講者 1：第一段開頭。\n[05:00 - 08:12]\n講者 1：第一段停在這裡。",
+                                     "[20:00 - 20:40]\n講者 1：第二段完整。",
+                                     "[00:00 - 20:00]\n講者 1：第一段重送後完整。"])
+        OmissionURLProtocol.handler = { try gemini.handle($0) }
+        let result = try await f.engine().run(job: f.job) { _ in }
+        XCTAssertEqual(gemini.generations, 2)
+        XCTAssertTrue(result.containsSkippedAudio)
+        XCTAssertEqual(result.incompleteCloudSegmentIndices, [])
+        let text = try String(contentsOf: result.outputURL, encoding: .utf8)
+        XCTAssertTrue(text.contains("[05:00 - 08:12]"))
+        XCTAssertTrue(text.contains("約 08:12 之後可能漏稿，本段音訊到 20:00"))
+        XCTAssertTrue(text.contains("第二段完整"))
+        XCTAssertEqual(result.gapMessage, "約 08:12 之後（音訊到 20:00）可能漏稿，請核對錄音。")
+
+        var published = f.job
+        published.stage = .completed
+        published.outputCompleteness = .hasGaps
+        published.failure = JobFailure(stage: .completed, userMessage: "", technicalDetails: "", recoverable: true,
+                                       recoveryDirectory: try XCTUnwrap(result.recoveryDirectory).path)
+        XCTAssertTrue(published.hasPendingGapRecovery)
+        XCTAssertTrue(CloudResumeCheckpointLoader.containsUsableCheckpoint(for: published, paths: f.paths))
+        let next = try CloudJobContinuation.make(from: published, paths: f.paths)
+        var keyed = next
+        keyed.snapshot = next.snapshot.withGoogleAIStudioAPIKey("synthetic-key")
+        let repaired = try await f.engine().run(job: keyed) { _ in }
+        XCTAssertEqual(gemini.generations, 3, "Only the suspected segment may be requested again")
+        XCTAssertFalse(repaired.containsSkippedAudio)
+        XCTAssertNotEqual(repaired.outputURL, result.outputURL)
+        let final = try String(contentsOf: repaired.outputURL, encoding: .utf8)
+        XCTAssertTrue(final.contains("第一段重送後完整") && final.contains("第二段完整"))
+        XCTAssertFalse(final.contains("漏稿提示"))
+    }
+
+    func testSingleSegmentOmissionStillOffersAFullResend() async throws {
+        let f = try await fixture(seconds: 100)
+        let gemini = ScriptedGemini(["[00:00 - 00:40]\n講者 1：停在這裡。"])
+        OmissionURLProtocol.handler = { try gemini.handle($0) }
+        let result = try await f.engine().run(job: f.job) { _ in }
+        XCTAssertTrue(result.containsSkippedAudio)
+
+        let model = AppViewModel(paths: f.paths, credentialStore: IsolatedKey())
+        await model.waitForCredentialLoading()
+        for (setting, value) in [(\AppSettings.showNotificationWhenCompleted, false), (\.revealInFinderWhenCompleted, false),
+                                 (\.openTextWhenCompleted, false)] { model.setSetting(setting, to: value) }
+        model.setSetting(\.backendType, to: .googleAIStudio)
+        model.addFiles([f.source])
+        let id = try XCTUnwrap(model.jobs.first?.id)
+        let accepted = await model.acceptCompletedResult(result, id: id)
+        XCTAssertTrue(accepted)
+        let job = try XCTUnwrap(model.jobs.first { $0.id == id })
+        XCTAssertEqual(job.resolvedOutputCompleteness, .hasGaps)
+        XCTAssertTrue(job.hasPendingGapRecovery)
+        XCTAssertTrue(job.failure?.userMessage.contains("00:40 之後") == true)
+        XCTAssertFalse(job.failure?.userMessage.contains("Google") == true)
+
+        var original = f.job
+        original.stage = .completed
+        original.failure = job.failure
+        XCTAssertNil(try CloudJobContinuation.make(from: original, paths: f.paths).resumeFromRecoveryDirectory)
+    }
+
+    // MARK: - Real length
+
+    func testBareStreamsUseTheirRealLengthAndReliableHeadersAreKept() async throws {
+        let f = try await fixture(seconds: 1)
+        let ffmpeg = f.runtime.ffmpeg, probe = AudioProbeService(executableURL: f.runtime.ffprobe)
+        // Loud first, then nearly silent: the bitrate estimate is wrong by design.
+        let input = ["-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                     "aevalsrc='if(lt(t,60),0.5*sin(2*PI*440*t)+0.2*random(0),0.0002*sin(2*PI*440*t))':s=16000:d=240"]
+        let outputs: [(String, [String])] = [
+            ("bare.aac", ["-c:a", "aac", "-b:a", "48k"]),
+            ("bare.mp3", ["-c:a", "libmp3lame", "-q:a", "5", "-write_xing", "0"]),
+            ("tagged.mp3", ["-c:a", "libmp3lame", "-q:a", "5"]),
+            ("fine.m4a", ["-c:a", "aac", "-b:a", "48k"])
+        ]
+        for (name, options) in outputs {
+            let url = f.root.appendingPathComponent(name)
+            _ = try await ProcessRunner().run(executableURL: ffmpeg, arguments: input + options + [url.path])
+            let raw = try await ProcessRunner().run(executableURL: f.runtime.ffprobe,
+                arguments: ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", url.path])
+            let header = try XCTUnwrap(Double(raw.standardOutputText.trimmingCharacters(in: .whitespacesAndNewlines)))
+            let measured = try await probe.probe(url).duration
+            XCTAssertEqual(measured, 240, accuracy: 0.25, name)
+            if name.hasPrefix("bare") {
+                XCTAssertGreaterThan(abs(header - 240), 5, "\(name) must reproduce the wrong estimate")
+            } else {
+                XCTAssertEqual(measured, header, "\(name) keeps the length existing checkpoints recorded")
+            }
+        }
+    }
+
+    // MARK: - Moved source
+
+    func testMovedRecordingStillPublishesWithAWarning() async throws {
+        let f = try await fixture(seconds: 4)
+        let moved = f.root.appendingPathComponent("改名後")
+        let gemini = ScriptedGemini(["[00:00 - 00:04]\n講者 1：已經轉好的內容。"]) {
+            try FileManager.default.moveItem(at: f.output, to: moved)
+        }
+        OmissionURLProtocol.handler = { try gemini.handle($0) }
+        var warnings: [String] = []
+        let result = try await f.engine().run(job: f.job) { if case let .warning(code, _) = $0 { warnings.append(code) } }
+        XCTAssertTrue(try String(contentsOf: result.outputURL, encoding: .utf8).contains("已經轉好的內容"))
+        XCTAssertEqual(warnings, ["source_unavailable_at_publish"])
+        XCTAssertFalse(result.containsSkippedAudio)
+        // A crash right after publishing must also find this transcript again.
+        var interrupted = f.job
+        interrupted.stage = .interrupted
+        XCTAssertEqual(try OutputPublicationStore(paths: f.paths).recover(job: interrupted)?.stage, .completed)
+        try Data("另一份錄音".utf8).write(to: f.source)
+        XCTAssertNil(try OutputPublicationStore(paths: f.paths).recover(job: interrupted))
+    }
+
+    func testOnlyDifferentBytesBlockPublication() async throws {
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("a.wav")
+        try Data("原始".utf8).write(to: url)
+        let hash = try FileIntegrity.sha256(of: url)
+        let same = try await LocalSourceVerification.confirmNotReplaced(sourceURL: url, expectedSHA256: hash)
+        XCTAssertTrue(same)
+        try Data("改過".utf8).write(to: url)
+        do {
+            _ = try await LocalSourceVerification.confirmNotReplaced(sourceURL: url, expectedSHA256: hash)
+            XCTFail("Changed bytes must block publication")
+        } catch is LocalSourceVerificationError {}
+        try FileManager.default.removeItem(at: url)
+        let missing = try await LocalSourceVerification.confirmNotReplaced(sourceURL: url, expectedSHA256: hash)
+        XCTAssertFalse(missing)
+    }
+
+    // MARK: - Bucket cleanup
+
+    func testFailedBucketDeletionIsRecordedAndRetriedLater() async throws {
+        let root = try TestSupport.makeTemporaryDirectory()
+        let session = OmissionURLProtocol.session()
+        defer {
+            session.invalidateAndCancel(); OmissionURLProtocol.handler = nil
+            try? FileManager.default.removeItem(at: root)
+        }
+        let gcloud = root.appendingPathComponent("gcloud")
+        try "#!/bin/sh\necho fixture-token\n".write(to: gcloud, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: gcloud.path)
+        let ledger = GCSCleanupLedger(paths: ApplicationPaths(root: root))
+        let recordedBeforeUpload = RecoveryValue(0), deletes = RecoveryValue<[String]>([]), refuse = RecoveryValue(true)
+        OmissionURLProtocol.handler = { request in
+            let url = try XCTUnwrap(request.url)
+            if request.httpMethod == "DELETE" {
+                deletes.value.append(url.lastPathComponent)
+                return (refuse.value ? 403 : 204, Data())
+            }
+            if url.host == "storage.googleapis.com" {
+                recordedBeforeUpload.value = ledger.entries(before: .distantFuture).count
+                return (200, Data("{}".utf8))
+            }
+            return (200, Data("data: {\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"parts\":[{\"text\":\"完成。\"}]}}]}\n\n".utf8))
+        }
+        let backend = VertexAIGeminiBackend(authService: GCloudAuthService(customGCloudPath: gcloud.path), urlSession: session,
+            configuration: .init(projectID: "fixture-project", modelID: "gemini-4-neon", gcsBucket: "fixture-bucket"),
+            cleanupLedger: ledger)
+        _ = try await backend.transcribe(audioData: Data("audio".utf8))
+        XCTAssertEqual(recordedBeforeUpload.value, 1)
+        let left = ledger.entries(before: .distantFuture)
+        XCTAssertEqual(left.map(\.objectName), deletes.value)
+
+        // Something not named by this app must never be requested.
+        try ledger.add(bucket: "fixture-bucket", objectName: "客戶原檔.mp3")
+        refuse.value = false
+        deletes.value = []
+        await backend.retryPendingDeletions(before: .distantPast)
+        XCTAssertEqual(deletes.value, [], "An upload newer than the cutoff may still be in use")
+        await backend.retryPendingDeletions(before: .distantFuture)
+        XCTAssertEqual(deletes.value, left.map(\.objectName))
+        XCTAssertEqual(ledger.entries(before: .distantFuture), [])
+    }
+
+    func testSettingsReportRecordingsThatCouldNotBeDeleted() async throws {
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = ApplicationPaths(root: root)
+        // No token means no request, so the startup retry must leave the entry.
+        let gcloud = root.appendingPathComponent("gcloud")
+        try "#!/bin/sh\nexit 1\n".write(to: gcloud, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: gcloud.path)
+        var settings = AppSettings.defaultValue()
+        settings.backendType = .vertexAI
+        settings.customGCloudPath = gcloud.path
+        settings.vertexAIGCSBucket = "fixture-bucket"
+        try JSONRepository<AppSettings>(url: paths.settings).save(settings)
+        try GCSCleanupLedger(paths: paths).add(bucket: "fixture-bucket", objectName: "record_to_text_A.mp3")
+        let model = AppViewModel(paths: paths, credentialStore: IsolatedKey())
+        await model.waitForCredentialLoading()
+        await model.retryPendingCloudDeletions()
+        try await TestSupport.eventually { !model.isRetryingCloudDeletions }
+        XCTAssertEqual(model.pendingCloudDeletionCount, 1)
+
+        guard let directory = ProcessInfo.processInfo.environment["RECORD_TO_TEXT_UI_SNAPSHOT_DIR"] else { return }
+        let hosting = NSHostingView(rootView: SettingsView(viewModel: model).tint(AppColors.accent))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 680, height: 620), styleMask: [.titled],
+                              backing: .buffered, defer: false)
+        window.contentView = hosting
+        hosting.layoutSubtreeIfNeeded()
+        // The tab bar lives in the title bar as a segmented control.
+        func tabBar(_ view: NSView) -> NSSegmentedControl? {
+            (view as? NSSegmentedControl) ?? view.subviews.lazy.compactMap(tabBar).first
+        }
+        try await Task.sleep(for: .milliseconds(300))
+        let control = try XCTUnwrap(window.contentView?.superview.flatMap(tabBar))
+        control.selectedSegment = control.segmentCount - 1
+        _ = control.sendAction(control.action, to: control.target)
+        try await Task.sleep(for: .milliseconds(600))
+        hosting.layoutSubtreeIfNeeded()
+        let bitmap = try XCTUnwrap(hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds))
+        hosting.cacheDisplay(in: hosting.bounds, to: bitmap)
+        try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+        try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+            .write(to: URL(fileURLWithPath: directory).appendingPathComponent("settings-vertex-advanced.png"))
+    }
+}

@@ -5,6 +5,7 @@ private enum AudioProcessTimeouts {
     static let minimumOutputReserve: Int64 = 32 * 1_024 * 1_024
     static let probe: TimeInterval = 30
     static let probeInactivity: TimeInterval = 15
+    static let lengthScan: TimeInterval = 5 * 60
     static let ffmpegInactivity: TimeInterval = 5 * 60
     static let openCC: TimeInterval = 10 * 60
 
@@ -19,6 +20,7 @@ public enum AudioServiceError: LocalizedError {
     case unsupportedExtension(String)
     case noAudioStream
     case invalidProbeResponse
+    case unverifiableDuration
     case insufficientDiskSpace(required: Int64, available: Int64)
     case insufficientDiskSpaceAt(path: String, required: Int64, available: Int64)
     case outputMissing(String)
@@ -33,6 +35,8 @@ public enum AudioServiceError: LocalizedError {
             return "檔案中找不到可讀取的音訊軌。"
         case .invalidProbeResponse:
             return "ffprobe 回傳的音檔資訊無法解讀。"
+        case .unverifiableDuration:
+            return "無法確認音檔的實際長度。為避免漏掉後段，已停止處理，請先轉成 M4A 或 WAV 再試。"
         case let .insufficientDiskSpace(required, available):
             return "磁碟空間不足。需要約 \(required) bytes，目前可用 \(available) bytes。"
         case let .insufficientDiskSpaceAt(path, required, available):
@@ -51,6 +55,13 @@ public final class AudioProbeService {
     public static let supportedExtensions: Set<String> = [
         "m4a", "mp3", "wav", "aac", "flac"
     ]
+
+    /// Bare streams carry no reliable total. ffprobe then extrapolates from the
+    /// bitrate, and everything past that estimate would never be sent.
+    private static let estimatedLengthFormats: Set<String> = ["aac", "mp3"]
+    /// Encoder delay and padding stay below this, so a correct header still wins
+    /// and existing checkpoints keep the length they were created with.
+    private static let headerTolerance = 0.25
 
     private let executableURL: URL
     private let runner: ProcessRunner
@@ -83,7 +94,7 @@ public final class AudioProbeService {
             arguments: [
                 "-v", "error",
                 "-select_streams", "a:0",
-                "-show_entries", "stream=codec_name,sample_rate,channels:format=duration",
+                "-show_entries", "stream=codec_name,sample_rate,channels:format=duration,format_name",
                 "-of", "json",
                 sourceURL.path
             ],
@@ -100,6 +111,7 @@ public final class AudioProbeService {
 
             struct Format: Decodable {
                 let duration: String?
+                let format_name: String?
             }
 
             let streams: [Stream]
@@ -125,12 +137,45 @@ public final class AudioProbeService {
             throw AudioServiceError.invalidProbeResponse
         }
 
+        var measured = duration
+        if let format = decoded.format?.format_name, Self.estimatedLengthFormats.contains(format) {
+            let actual = try await packetEnd(of: sourceURL)
+            if abs(actual - duration) > Self.headerTolerance { measured = actual }
+        }
+
         return AudioMetadata(
-            duration: duration,
+            duration: measured,
             codecName: stream.codec_name ?? "unknown",
             sampleRate: Int(stream.sample_rate ?? "") ?? 0,
             channels: stream.channels ?? 0
         )
+    }
+
+    /// Reads packet times without decoding, which takes under a second for hours of audio.
+    private func packetEnd(of sourceURL: URL) async throws -> Double {
+        let result = try await runner.run(
+            executableURL: executableURL,
+            arguments: [
+                "-v", "error",
+                "-select_streams", "a:0",
+                "-show_entries", "packet=pts_time,duration_time",
+                "-of", "csv=p=0",
+                sourceURL.path
+            ],
+            timeout: AudioProcessTimeouts.lengthScan,
+            inactivityTimeout: AudioProcessTimeouts.probeInactivity
+        )
+        // Long recordings exceed the capture limit, which keeps the latest output.
+        let ends = String(decoding: result.standardOutput.suffix(4_096), as: UTF8.self)
+            .split(whereSeparator: \.isNewline).suffix(20)
+            .compactMap { line -> Double? in
+                let fields = line.split(separator: ",").compactMap { Double($0) }
+                return fields.count >= 2 ? fields[0] + fields[1] : nil
+            }
+        guard let end = ends.max(), end.isFinite, end > 0 else {
+            throw AudioServiceError.unverifiableDuration
+        }
+        return end
     }
 
     public func validateDiskSpace(

@@ -1576,6 +1576,20 @@ public struct PipelineResult: Codable, Equatable, Sendable {
     }
 }
 
+public extension PipelineResult {
+    /// What the published transcript is missing or may be missing.
+    var gapMessage: String? {
+        guard containsSkippedAudio else { return nil }
+        var parts: [String] = []
+        if !incompleteCloudSegmentIndices.isEmpty {
+            let labels = incompleteCloudSegmentIndices.map(String.init).joined(separator: "、")
+            parts.append("其餘片段已完成；第 \(labels) 段遭 Google 內容安全政策攔截，已在逐字稿標出缺口。")
+        }
+        if let omission = cloudDiagnostics?.omissionNotice { parts.append(omission) }
+        return parts.isEmpty ? "稿件含因 token 上限跳過的音訊；請查看逐字稿中的缺口標記。" : parts.joined()
+    }
+}
+
 public enum PipelineUpdate: Sendable {
     case networkRecovery(CloudNetworkRecovery?)
     case serviceRecovery(CloudServiceRecovery?)

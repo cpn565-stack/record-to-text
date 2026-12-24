@@ -120,6 +120,7 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
     private let urlSession: URLSession
     private let networkEnvironment: CloudNetworkEnvironment
     private let streamingLimits: GeminiStreamingLimits
+    private let cleanupLedger: GCSCleanupLedger?
     private let lock = NSLock()
     private var config: Configuration
 
@@ -131,8 +132,10 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
         authService: GCloudAuthService = GCloudAuthService(),
         urlSession: URLSession = GeminiTransportHelper.makeEphemeralRetrySession(),
         configuration: Configuration = .default,
-        streamingLimits: GeminiStreamingLimits = .default
+        streamingLimits: GeminiStreamingLimits = .default,
+        cleanupLedger: GCSCleanupLedger? = nil
     ) {
+        self.cleanupLedger = cleanupLedger
         self.authService = authService
         self.urlSession = urlSession
         self.networkEnvironment = networkEnvironment
@@ -690,9 +693,14 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
     ) async throws -> PreparedAudio {
         // 第二層優先：若有設定 GCS Bucket 則走 GCS 上傳
         if let bucket, !bucket.isEmpty {
-            let objectName = "record_to_text_\(UUID().uuidString).mp3"
+            let objectName = "\(GCSCleanupLedger.objectPrefix)\(UUID().uuidString).mp3"
             logger?("info", "使用設定的 GCS 儲存貯體串流上傳音訊...")
 
+            do {
+                try cleanupLedger?.add(bucket: bucket, objectName: objectName)
+            } catch {
+                logger?("warning", "無法登記雲端暫存錄音；若刪除失敗將不會自動補刪。")
+            }
             let latestTokenBox = AccessTokenBox(accessToken)
             let uploadedBytes: Int
             do {
@@ -1331,16 +1339,21 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
                 )
                 defer { cleanupSession.finishTasksAndInvalidate() }
                 let cleanupBudget = CloudSegmentBudget(limit: .seconds(15))
-                _ = try? await cleanupBudget.withDeadline(stage: "cleanup") {
-                    let cleanupToken = (try? await authService.getAccessToken())
-                        ?? accessToken
-                    return await self.deleteGCSObject(
-                        bucket: bucket,
-                        objectName: objectName,
-                        accessToken: cleanupToken,
-                        authService: authService,
-                        session: cleanupSession
-                    )
+                do {
+                    let failure = try await cleanupBudget.withDeadline(stage: "cleanup") {
+                        let cleanupToken = (try? await authService.getAccessToken())
+                            ?? accessToken
+                        return await self.deleteGCSObject(
+                            bucket: bucket,
+                            objectName: objectName,
+                            accessToken: cleanupToken,
+                            authService: authService,
+                            session: cleanupSession
+                        )
+                    }
+                    if let failure { logger?("warning", Self.cleanupFailureMessage(failure.logCodeSummary)) }
+                } catch {
+                    logger?("warning", Self.cleanupFailureMessage("逾時"))
                 }
             }
             return
@@ -1359,7 +1372,24 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
             )
         }.value
         if let diagnostic {
-            logger?("warning", "清理 GCS 暫存檔未完成（\(diagnostic.logCodeSummary)）。")
+            logger?("warning", Self.cleanupFailureMessage(diagnostic.logCodeSummary))
+        }
+    }
+
+    private static func cleanupFailureMessage(_ reason: String) -> String {
+        "清理 GCS 暫存檔未完成（\(reason)）。下次啟動會再試，也可在設定的「Vertex 進階連線」重試。"
+    }
+
+    /// Retries deletions an earlier run could not confirm. Entries leave the
+    /// ledger only when the server reports the object gone.
+    public func retryPendingDeletions(before cutoff: Date) async {
+        let pending = cleanupLedger?.entries(before: cutoff) ?? []
+        guard !pending.isEmpty else { return }
+        let authService = lock.withLock { self.authService }
+        guard let token = try? await authService.getAccessToken() else { return }
+        for entry in pending {
+            _ = await deleteGCSObject(bucket: entry.bucket, objectName: entry.objectName,
+                accessToken: token, authService: authService)
         }
     }
 
@@ -1400,6 +1430,7 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
                 }
             }
             if httpResponse.statusCode == 200 || httpResponse.statusCode == 204 || httpResponse.statusCode == 404 {
+                cleanupLedger?.remove(bucket: bucket, objectName: objectName)
                 return nil
             }
             return CloudFailureDiagnostic.http(httpResponse.statusCode, stage: .cleanup)

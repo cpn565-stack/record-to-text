@@ -201,6 +201,7 @@ private struct SettingsContentView: View {
         .frame(width: 680)
         .frame(minHeight: 560, idealHeight: 660)
         .onAppear(perform: syncAllDraftsFromSettings)
+        .onAppear(perform: viewModel.refreshPendingCloudDeletions)
         .onDisappear {
             commitPendingDrafts()
             commitGoogle(.close)
@@ -723,13 +724,28 @@ private struct SettingsContentView: View {
             TextField(
                 "GCS Bucket 名稱（可選）",
                 text: $vertexBucketDraft,
-                prompt: Text("例：my-transcription-bucket（超過 20MB 音訊分流上傳用）")
+                prompt: Text("一般留空")
             )
             .textFieldStyle(.roundedBorder)
             .onSubmit(commitVertexBucketDraft)
             .onChange(of: vertexBucketDraft) { _, newValue in
                 let clean = normalizedBucketString(newValue)
                 viewModel.setSetting(\.vertexAIGCSBucket, to: clean.isEmpty ? nil : clean)
+            }
+            Text("留空時，音訊直接隨請求送出。填入後，每一段音訊都會先上傳到這個 Bucket，轉錄後刪除。建議在 Google Cloud 另設 1 天自動刪除。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            if viewModel.pendingCloudDeletionCount > 0 {
+                HStack {
+                    Label("有 \(viewModel.pendingCloudDeletionCount) 個暫存錄音尚未確認刪除", systemImage: "exclamationmark.triangle")
+                        .font(.callout)
+                        .foregroundStyle(AppColors.warning)
+                    Spacer()
+                    Button(viewModel.isRetryingCloudDeletions ? "刪除中…" : "重試刪除") {
+                        Task { await viewModel.retryPendingCloudDeletions() }
+                    }
+                    .disabled(viewModel.isRetryingCloudDeletions)
+                }
             }
 
             TextField(

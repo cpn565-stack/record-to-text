@@ -196,7 +196,7 @@ public enum CloudResumeCheckpointLoader {
         }
         guard abs(manifest.sourceDurationSeconds - sourceDuration) <= 0.001 else {
             throw CloudResumeCheckpointError.incompatibleRecovery(
-                "來源長度已改變"
+                "來源長度與檢查點不同，舊檢查點可能沒有涵蓋整份錄音，請另建工作從頭轉錄"
             )
         }
         // Build 33 recorded 15-minute segments. New long plans also have a

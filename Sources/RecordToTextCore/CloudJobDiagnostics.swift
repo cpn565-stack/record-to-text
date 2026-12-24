@@ -162,6 +162,16 @@ public struct CloudJobDiagnostics: Codable, Equatable, Sendable {
         return count > 0 ? "\(count) 個片段的段內時間待核對；全文已保留，請依稿內實際音訊範圍回查。" : nil
     }
 
+    /// Suspected early stops, located so the reader can go straight to them.
+    public var omissionNotice: String? {
+        let places = segments.filter { $0.outcome == .completed }.compactMap { segment in
+            segment.timestampReview?.possibleOmissionStart.map {
+                "\(TranscriptTimestampValidator.timestamp($0)) 之後（音訊到 \(TranscriptTimestampValidator.timestamp(segment.endSeconds))）"
+            }
+        }
+        return places.isEmpty ? nil : "約 \(places.joined(separator: "、"))可能漏稿，請核對錄音。"
+    }
+
     /// Fixed fields only: no audio, transcript, prompt, paths, URLs or raw errors.
     public var debugSummary: String {
         var lines = ["音訊長度：\(String(format: "%.1f", audioDurationSeconds)) 秒",
@@ -176,6 +186,9 @@ public struct CloudJobDiagnostics: Codable, Equatable, Sendable {
             for timing in segment.stageTimings { parts.append(String(format: "%@=%.2fs", timing.stage.rawValue, timing.seconds)) }
             if !segment.retryReasons.isEmpty { parts.append("重試／切換原因=" + segment.retryReasons.map(\.rawValue).joined(separator: ",")) }
             if let review = segment.timestampReview { parts.append("時間標記=" + review.disposition.rawValue) }
+            if let start = segment.timestampReview?.possibleOmissionStart {
+                parts.append("可能漏稿起點=" + TranscriptTimestampValidator.timestamp(start))
+            }
             if let count = segment.generationRequestCount { parts.append("App 生成發送=\(count)") }
             if let stream = segment.attempts?.last, stream.responseMode == .openAISSE {
                 parts.append("OpenAI 串流")
