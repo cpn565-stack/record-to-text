@@ -447,9 +447,6 @@ private struct SettingsContentView: View {
             ZStack {
                 Form {
                     servicePrivacySection
-                    if viewModel.pendingCloudDeletionCount > 0 {
-                        CloudDeletionSection(viewModel: viewModel)
-                    }
                     switch viewModel.settings.backendType {
                     case .googleAIStudio:
                         googleAIStudioCredentialsSection
@@ -1194,6 +1191,9 @@ private struct SettingsContentView: View {
             Section {
                 Text("以下進階選項對應目前選擇的服務：\(viewModel.settings.backendType.displayName)")
                     .font(.callout)
+            }
+            if viewModel.pendingCloudDeletionCount > 0 {
+                CloudDeletionSection(viewModel: viewModel)
             }
             switch viewModel.settings.backendType {
             case .googleAIStudio:
