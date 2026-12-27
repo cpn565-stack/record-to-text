@@ -169,7 +169,7 @@ public struct GeminiModelDescriptor: Identifiable, Hashable, Sendable {
         GeminiModelDescriptor(
             id: "gemini-4-hydrogen",
             displayName: "Gemini 4 Hydrogen",
-            note: "支援音訊轉錄與低／中／高／極高思考強度，預設極高。較高強度可能增加耗時及 token 用量，不保證逐字稿更準；費用以 Google 帳單為準。"
+            note: "支援音訊轉錄與低／中／高／極高思考強度，預設高。較高強度可能增加耗時及 token 用量，不保證逐字稿更準；費用以 Google 帳單為準。"
         ),
         GeminiModelDescriptor(
             id: "gemini-4-carbon",
@@ -1171,7 +1171,8 @@ public struct TranscriptionJob: Codable, Equatable, Identifiable, Sendable {
 
     public var hasPendingGapRecovery: Bool {
         stage == .completed && resolvedOutputCompleteness == .hasGaps
-            && failure?.recoverable == true && failure?.recoveryDirectory != nil
+            && failure?.recoverable == true
+            && (failure?.recoveryDirectory != nil || cloudDiagnostics?.omissionNotice != nil)
     }
 
     public init(

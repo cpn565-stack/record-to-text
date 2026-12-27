@@ -66,7 +66,8 @@ final class AppViewModel: ObservableObject {
     @Published private(set) var isSelectedModelInDefaultHFCache = false
     @Published private(set) var modelDownloadPhase: ModelDownloadPhase = .idle { didSet { refreshQueueSleep() } }
     @Published private(set) var modelDownloadProgressLine: String = ""
-    @Published private(set) var pendingCloudDeletionCount = 0
+    @Published private(set) var pendingCloudDeletions: [CloudCleanupLedger.Entry] = []
+    var pendingCloudDeletionCount: Int { pendingCloudDeletions.count }
     @Published private(set) var isRetryingCloudDeletions = false
     @Published private(set) var recoveryScanReport: RecoveryScanReport?
     @Published private(set) var isRecoveryScanRunning = false
@@ -639,6 +640,7 @@ final class AppViewModel: ObservableObject {
             self?.refreshSelectedModelCacheStatus()
             // Read-only inventory only — never deletes on startup.
             self?.runRecoveryScan(presentIfNonEmpty: true)
+            await self?.credentialLoadingTask?.value
             await self?.retryPendingCloudDeletions()
         }
     }
@@ -706,7 +708,13 @@ final class AppViewModel: ObservableObject {
     }
 
     func refreshPendingCloudDeletions() {
-        pendingCloudDeletionCount = GCSCleanupLedger(paths: paths).entries(before: cloudDeletionCutoff).count
+        pendingCloudDeletions = CloudCleanupLedger(paths: paths).entries(before: cloudDeletionCutoff)
+    }
+
+    func forgetCloudDeletion(_ entry: CloudCleanupLedger.Entry) throws {
+        guard !isRetryingCloudDeletions, entry.createdAt < cloudDeletionCutoff else { return }
+        try CloudCleanupLedger(paths: paths).forget(entry)
+        refreshPendingCloudDeletions()
     }
 
     func retryPendingCloudDeletions() async {
@@ -717,6 +725,12 @@ final class AppViewModel: ObservableObject {
         let cutoff = cloudDeletionCutoff
         let session = GeminiTransportHelper.makeInteractiveProbeSession()
         defer { session.finishTasksAndInvalidate() }
+        if let key = settings.googleAIStudioAPIKey, !key.isEmpty {
+            await GoogleAIStudioBackend(
+                urlSession: session, configuration: .init(apiKey: key),
+                cleanupLedger: CloudCleanupLedger(paths: paths)
+            ).retryPendingDeletions(before: cutoff)
+        }
         await VertexAIGeminiBackend(
             authService: GCloudAuthService(customGCloudPath: settings.customGCloudPath),
             urlSession: session,
@@ -3881,6 +3895,7 @@ final class AppViewModel: ObservableObject {
         activeExecutionTask = nil
         activeEngine = nil
         activeJobID = nil
+        refreshPendingCloudDeletions()
         pruneHistoryIfNeeded()
         persistJobs()
         if queuePausedForRecovery && nextRunnableJobID == nil {
@@ -3893,8 +3908,9 @@ final class AppViewModel: ObservableObject {
     func acceptCompletedResult(_ result: PipelineResult, id: UUID) async -> Bool {
         if let proof = result.evidence {
             let valid = await Task.detached {
-                (try? FileIntegrity.sha256(of: result.outputURL)) == proof.outputHash &&
-                    (try? OutputContractValidator.readTranscript(at: result.outputURL)) != nil
+                guard (try? FileIntegrity.sha256(of: result.outputURL)) == proof.outputHash,
+                      let text = try? String(contentsOf: result.outputURL, encoding: .utf8) else { return false }
+                return result.validatesPublishedText(text)
             }.value
             guard valid else {
                 if let i = jobs.firstIndex(where: { $0.id == id }) {
@@ -3940,7 +3956,7 @@ final class AppViewModel: ObservableObject {
                         technicalDetails: labels.isEmpty
                             ? "Transcript headings stop before the audio does."
                             : "Google safety-blocked segments: \(labels)",
-                        recoverable: recoveryPath != nil,
+                        recoverable: recoveryPath != nil || omissionNotice != nil,
                         recoveryDirectory: recoveryPath,
                         partialTranscriptPath: partialPath
                     )
@@ -3963,6 +3979,7 @@ final class AppViewModel: ObservableObject {
                     jobs[index].logLines.append(
                         "完成，但第 \(labels) 段遭 Google 安全性攔截；其餘片段已完成。耗時 \(duration)。"
                     )
+                    if let omissionNotice { jobs[index].logLines.append(omissionNotice) }
                 } else if result.containsSkippedAudio, let omissionNotice {
                     jobs[index].logLines.append("完成，但\(omissionNotice)耗時 \(duration)。")
                 } else if result.containsSkippedAudio {
@@ -4073,7 +4090,17 @@ final class AppViewModel: ObservableObject {
         catch { jobPersistenceError = error.localizedDescription; return false }
     }
 
-    private func apply(_ update: PipelineUpdate, to jobID: UUID) {
+    func apply(_ update: PipelineUpdate, to jobID: UUID) {
+        // Detached deletion may finish after publication or cancellation.
+        // No other late pipeline event is allowed to mutate terminal jobs.
+        if case let .log(level, message) = update, level == "cleanupWarning" || level == "cleanupFinished" {
+            refreshPendingCloudDeletions()
+            if level == "cleanupWarning", !message.isEmpty, jobs.contains(where: { $0.id == jobID }) {
+                appendLog("警告：" + message, to: jobID)
+                persistJobs(urgency: .critical)
+            }
+            return
+        }
         guard let index = jobs.firstIndex(where: { $0.id == jobID }) else {
             return
         }

@@ -66,7 +66,7 @@ final class OmissionAndLengthTests: XCTestCase {
         }
     }
 
-    private func fixture(seconds: Int, folder: String = "錄音") async throws -> Fixture {
+    private func fixture(seconds: Int, folder: String = "錄音", besideSource: Bool = false) async throws -> Fixture {
         let root = try TestSupport.makeTemporaryDirectory()
         let paths = ApplicationPaths(root: root.appendingPathComponent("Support"))
         try paths.createDirectories()
@@ -80,7 +80,8 @@ final class OmissionAndLengthTests: XCTestCase {
         _ = try await ProcessRunner().run(executableURL: runtime.ffmpeg, arguments: ["-nostdin", "-v", "error", "-f", "lavfi",
             "-i", "sine=frequency=440:sample_rate=16000", "-t", String(seconds), source.path])
         let snapshot = JobSnapshot(modelID: "fixture", glossaryID: nil, glossaryName: nil, terms: [], prompt: "",
-            outputLocationMode: .fixedDirectory, outputDirectory: output.path, keepRawTranscript: false,
+            outputLocationMode: besideSource ? .sameAsSource : .fixedDirectory,
+            outputDirectory: besideSource ? root.appendingPathComponent("備用").path : output.path, keepRawTranscript: false,
             backendType: .googleAIStudio, googleAIStudioAPIKey: "synthetic-key", googleAIStudioModelID: "gemini-4-hydrogen",
             silenceAwareCloudSegmentation: false)
         let session = OmissionURLProtocol.session()
@@ -184,6 +185,8 @@ final class OmissionAndLengthTests: XCTestCase {
         let result = try await f.engine().run(job: f.job) { _ in }
         XCTAssertTrue(result.containsSkippedAudio)
 
+        XCTAssertNil(result.recoveryDirectory)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: f.paths.tempRecovery.appendingPathComponent(f.job.id.uuidString).path))
         let model = AppViewModel(paths: f.paths, credentialStore: IsolatedKey())
         await model.waitForCredentialLoading()
         for (setting, value) in [(\AppSettings.showNotificationWhenCompleted, false), (\.revealInFinderWhenCompleted, false),
@@ -361,5 +364,130 @@ final class OmissionAndLengthTests: XCTestCase {
         try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
         try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
             .write(to: URL(fileURLWithPath: directory).appendingPathComponent("settings-vertex-advanced.png"))
+    }
+}
+
+extension OmissionAndLengthTests {
+    func testSmallLeadInsAndEarlierGapsDoNotHideOmissions() {
+        for seconds in [2, 3, 5, 15] {
+            let first = TranscriptTimestampValidator.timestamp(Double(1198 - seconds))
+            let result = TranscriptTimestampValidator.validate(text: "[\(first) - 25:00]\n保留", startSeconds: 1198, endSeconds: 2398)
+            XCTAssertTrue(result.text.hasPrefix("[19:58 - 25:00]"))
+            XCTAssertEqual(result.review.possibleOmissionStart, 1500)
+        }
+        for text in ["[05:00 - 08:12]\n前段", "[00:00 - 03:00]\n前段\n[05:00 - 08:12]\n後段"] {
+            let result = TranscriptTimestampValidator.validate(text: text, startSeconds: 0, endSeconds: 1140)
+            XCTAssertTrue(result.review.needsReview)
+            XCTAssertEqual(result.review.possibleOmissionStart, 492)
+            XCTAssertTrue(result.text.hasPrefix(text))
+            XCTAssertEqual(TranscriptTimestampValidator.validate(text: result.text, startSeconds: 0, endSeconds: 1140), result)
+        }
+    }
+
+    func testSameAsSourceDoesNotRecreateMovedDirectory() async throws {
+        let f = try await fixture(seconds: 4, besideSource: true)
+        let gemini = ScriptedGemini(["[00:00 - 00:04]\n保留文字"]) {
+            try FileManager.default.moveItem(at: f.output, to: f.root.appendingPathComponent("已搬移"))
+        }
+        OmissionURLProtocol.handler = { try gemini.handle($0) }
+        var warning: String?
+        let result = try await f.engine().run(job: f.job) {
+            if case let .warning("output_directory_moved", message) = $0 { warning = message }
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: f.output.path))
+        XCTAssertEqual(result.outputURL.deletingLastPathComponent().path, f.job.snapshot.outputDirectory)
+        XCTAssertTrue(warning?.contains(result.outputURL.path) == true)
+        XCTAssertTrue(try String(contentsOf: result.outputURL).contains("保留文字"))
+    }
+
+    func testSilenceBetweenSpeechSkipsUploadAndCheckpointIsReadableBeforeNextRequest() async throws {
+        let f = try await fixture(seconds: 6)
+        let filters = "sine=frequency=440:sample_rate=16000:d=2[a];anullsrc=r=16000:cl=mono:d=2[b];sine=frequency=550:sample_rate=16000:d=2[c];[a][b][c]concat=n=3:v=0:a=1"
+        _ = try await ProcessRunner().run(executableURL: f.runtime.ffmpeg, arguments: [
+            "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", filters, f.source.path])
+        let dir = f.paths.tempRecovery.appendingPathComponent(f.job.id.uuidString)
+        let text = ["[00:00 - 00:02]\n第一段", "[00:04 - 00:06]\n最後一段"]
+        let calls = RecoveryValue(0)
+        let gemini = ScriptedGemini(text) {
+            calls.value += 1
+            if calls.value == 2 {
+                let checkpoint = try CloudResumeCheckpointLoader.load(recoveryDirectory: dir, job: f.job,
+                    sourceDuration: 6, sourceTimeOffset: 0, maximumSegmentDuration: 2, paths: f.paths)
+                XCTAssertEqual(checkpoint.reusableSegments.keys.sorted(), [1, 2])
+                XCTAssertEqual(checkpoint.reusableSegments[2]?.diagnostic?.verifiedSilence, true)
+                XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.appendingPathComponent("segments").path).sorted(),
+                               ["segment-0001.txt", "segment-0002.txt"])
+            }
+        }
+        OmissionURLProtocol.handler = { try gemini.handle($0) }
+        let engine = TranscriptionEngine(runtime: f.runtime, paths: f.paths, googleAIStudioBackend: GoogleAIStudioBackend(
+            urlSession: f.session, configuration: .init(apiKey: "synthetic-key", modelID: "gemini-4-hydrogen")),
+            maximumASRSegmentDuration: 2)
+        let result = try await engine.run(job: f.job) { _ in }
+        XCTAssertEqual(gemini.generations, 2)
+        XCTAssertEqual(result.cloudDiagnostics?.segments.map { $0.generationRequestCount }, [1, 0, 1])
+        XCTAssertTrue(try String(contentsOf: result.outputURL).contains("[00:02 - 00:04]\n[無語音]"))
+        XCTAssertFalse(result.containsSkippedAudio)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.path))
+    }
+
+    func testFilesLedgerAndLateFailureThroughTerminalJob() async throws {
+        let f = try await fixture(seconds: 3)
+        let ledger = CloudCleanupLedger(paths: f.paths)
+        let model = AppViewModel(paths: f.paths, credentialStore: IsolatedKey())
+        await model.waitForCredentialLoading()
+        for key in [\AppSettings.showNotificationWhenCompleted, \.revealInFinderWhenCompleted, \.openTextWhenCompleted] {
+            model.setSetting(key, to: false)
+        }
+        model.addFiles([f.source])
+        let id = try XCTUnwrap(model.jobs.first?.id)
+        let gemini = ScriptedGemini(["[00:00 - 00:03]\n完成稿"])
+        let release = DispatchSemaphore(value: 0)
+        let refused = RecoveryValue(true)
+        OmissionURLProtocol.handler = { request in
+            if request.httpMethod == "DELETE" {
+                if refused.value {
+                    _ = release.wait(timeout: .now() + 4)
+                    return (403, Data())
+                }
+                return (410, Data())
+            }
+            return try gemini.handle(request)
+        }
+        let backend = GoogleAIStudioBackend(urlSession: f.session, configuration: .init(apiKey: "fixture"),
+                                            cleanupLedger: ledger)
+        let engine = TranscriptionEngine(runtime: f.runtime, paths: f.paths, googleAIStudioBackend: backend)
+        let result = try await engine.run(job: f.job) { update in
+            Task { @MainActor in model.apply(update, to: id) }
+        }
+        let accepted = await model.acceptCompletedResult(result, id: id)
+        XCTAssertTrue(accepted)
+        release.signal()
+        try await TestSupport.eventually { model.jobs.first?.logLines.contains(where: { $0.contains("清理 Files API") }) == true }
+        XCTAssertEqual(model.jobs.first?.stage, .completed)
+        XCTAssertEqual(model.pendingCloudDeletionCount, 1)
+        model.apply(.stage(.failed), to: id)
+        XCTAssertEqual(model.jobs.first?.stage, .completed)
+        refused.value = false
+        await backend.retryPendingDeletions(before: .distantFuture)
+        XCTAssertTrue(ledger.entries(before: .distantFuture).isEmpty)
+    }
+
+    func testFilesExpiryAndManualForgetAreScoped() async throws {
+        let f = try await fixture(seconds: 1)
+        let model = AppViewModel(paths: f.paths, credentialStore: IsolatedKey())
+        await model.waitForCredentialLoading()
+        try await Task.sleep(for: .milliseconds(100))
+        let ledger = CloudCleanupLedger(paths: f.paths)
+        let old = Date(timeIntervalSinceNow: -49 * 3600)
+        try ledger.add(bucket: "", objectName: "files/old", createdAt: old)
+        try ledger.add(bucket: "fixture", objectName: "record_to_text_A.mp3", createdAt: old)
+        try ledger.add(bucket: "", objectName: "files/active")
+        try ledger.add(bucket: "", objectName: "files/../../unsafe")
+        model.refreshPendingCloudDeletions()
+        XCTAssertEqual(model.pendingCloudDeletionCount, 2)
+        let entry = try XCTUnwrap(model.pendingCloudDeletions.first { !$0.isStudio })
+        try model.forgetCloudDeletion(entry)
+        XCTAssertEqual(model.pendingCloudDeletions.map(\.objectName), ["files/active"])
     }
 }

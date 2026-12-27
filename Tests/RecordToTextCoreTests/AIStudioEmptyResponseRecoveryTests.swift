@@ -104,7 +104,7 @@ final class AIStudioEmptyResponseRecoveryTests: XCTestCase {
             EmptyResponseProtocol.handler = { request in
                 if request.httpMethod == "DELETE" {
                     deletes += 1
-                    XCTAssertEqual(generates, succeeds ? 2 : 4)
+                    XCTAssertEqual(generates, 2)
                     return (204, [:], Data())
                 }
                 if request.url!.path == "/upload/v1beta/files" {
@@ -132,11 +132,11 @@ final class AIStudioEmptyResponseRecoveryTests: XCTestCase {
                 XCTAssertEqual(result.metadata.retryCount, 1)
             } catch let error as CloudEmptyResponseExhausted {
                 XCTAssertFalse(succeeds)
-                XCTAssertEqual(error.sendCount, 4)
+                XCTAssertEqual(error.sendCount, 2)
             }
             XCTAssertEqual(initializes, 1)
             XCTAssertEqual(uploads, 1)
-            XCTAssertEqual(generates, succeeds ? 2 : 4)
+            XCTAssertEqual(generates, 2)
             XCTAssertEqual(deletes, 1)
             XCTAssertEqual(Set(uris).count, 1)
         }
@@ -226,15 +226,15 @@ final class AIStudioEmptyResponseRecoveryTests: XCTestCase {
             }
             if request.httpMethod == "GET" { checks += 1; return (404, [:], Data()) }
             sends += 1
-            if sends == 3 { return (404, [:], Data()) }
+            if sends == 2 { return (404, [:], Data()) }
             XCTAssertLessThanOrEqual(sends, 4)
             return (200, [:], self.empty)
         }
         do {
             _ = try await backend(session, clock: clock, files: true).transcribeDetailed(audioData: audio)
             XCTFail("Expected shared generation quota exhaustion after rebuild")
-        } catch let error as CloudEmptyResponseExhausted { XCTAssertEqual(error.sendCount, 4) }
-        XCTAssertEqual(sends, 4)
+        } catch let error as CloudEmptyResponseExhausted { XCTAssertEqual(error.sendCount, 3) }
+        XCTAssertEqual(sends, 3)
         XCTAssertEqual(initializes, 2)
         XCTAssertEqual(uploads, 2)
         XCTAssertEqual(checks, 1)

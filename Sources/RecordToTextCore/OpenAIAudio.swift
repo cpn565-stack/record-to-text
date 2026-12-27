@@ -8,6 +8,7 @@ public enum OpenAIAudio {
     }
 
     public static func sweep(_ paths: ApplicationPaths) {
+        OpenAIUpload.sweep()
         let folder = root(paths)
         let fm = FileManager.default
         guard (try? folder.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false,
@@ -50,7 +51,7 @@ public enum OpenAIAudio {
               ms <= (review ? OpenAIMode.reviewLimitMS : limit * 1000) else {
             throw OpenAIError.size
         }
-        let info = try await AudioProbeService(executableURL: ffprobe).probe(url)
+        let info = try await AudioProbeService(executableURL: ffprobe).probe(url, generatedSegment: true)
         guard bytes > 100,
               ms > 0,
               info.codecName == "mp3",
@@ -60,7 +61,7 @@ public enum OpenAIAudio {
             throw OpenAIError.invalid
         }
         try Task.checkCancellation()
-        return try Data(contentsOf: url)
+        return try Data(contentsOf: url, options: .mappedIfSafe)
     }
 
     public static func prepareReview(

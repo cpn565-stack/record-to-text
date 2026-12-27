@@ -83,7 +83,7 @@ public final class AudioProbeService {
         self.capacityProvider = capacityProvider
     }
 
-    public func probe(_ sourceURL: URL, originalExtension: String? = nil) async throws -> AudioMetadata {
+    public func probe(_ sourceURL: URL, originalExtension: String? = nil, generatedSegment: Bool = false) async throws -> AudioMetadata {
         let fileExtension = (originalExtension ?? sourceURL.pathExtension).lowercased()
         guard Self.supportedExtensions.contains(fileExtension) else {
             throw AudioServiceError.unsupportedExtension(fileExtension)
@@ -128,19 +128,20 @@ public final class AudioProbeService {
         guard let stream = decoded.streams.first else {
             throw AudioServiceError.noAudioStream
         }
-        guard
-            let durationText = decoded.format?.duration,
-            let duration = Double(durationText),
-            duration.isFinite,
-            duration > 0
-        else {
-            throw AudioServiceError.invalidProbeResponse
-        }
-
-        var measured = duration
-        if let format = decoded.format?.format_name, Self.estimatedLengthFormats.contains(format) {
+        let header = decoded.format?.duration.flatMap(Double.init).flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+        let bareStream = Self.estimatedLengthFormats.contains(decoded.format?.format_name ?? fileExtension)
+        let measured: Double
+        if header == nil || (bareStream && !generatedSegment) {
             let actual = try await packetEnd(of: sourceURL)
-            if abs(actual - duration) > Self.headerTolerance { measured = actual }
+            if let header, abs(actual - header) <= Self.headerTolerance {
+                measured = header
+            } else {
+                measured = actual
+            }
+        } else if let header {
+            measured = header
+        } else {
+            throw AudioServiceError.invalidProbeResponse
         }
 
         return AudioMetadata(
@@ -162,6 +163,9 @@ public final class AudioProbeService {
                 "-of", "csv=p=0",
                 sourceURL.path
             ],
+            // A damaged trailer may give ffprobe a nonzero status. Require
+            // actual packet evidence below even when the header looks valid.
+            requireSuccess: false,
             timeout: AudioProcessTimeouts.lengthScan,
             inactivityTimeout: AudioProcessTimeouts.probeInactivity
         )
@@ -169,8 +173,10 @@ public final class AudioProbeService {
         let ends = String(decoding: result.standardOutput.suffix(4_096), as: UTF8.self)
             .split(whereSeparator: \.isNewline).suffix(20)
             .compactMap { line -> Double? in
-                let fields = line.split(separator: ",").compactMap { Double($0) }
-                return fields.count >= 2 ? fields[0] + fields[1] : nil
+                let fields = line.split(separator: ",", omittingEmptySubsequences: false)
+                guard fields.count >= 2, let pts = Double(fields[0]), pts.isFinite,
+                      let duration = Double(fields[1]), duration.isFinite, duration > 0 else { return nil }
+                return pts + duration
             }
         guard let end = ends.max(), end.isFinite, end > 0 else {
             throw AudioServiceError.unverifiableDuration

@@ -351,10 +351,12 @@ struct GeminiCoreClient<Failure: GeminiCoreBackendError>: @unchecked Sendable {
                 let cleanupBudget = CloudSegmentBudget(limit: .seconds(15))
                 do {
                     if let failure = try await cleanupBudget.withDeadline(stage: "cleanup", operation: { await operation(cleanupSession) }) {
-                        logger?("warning", "\(warningPrefix)（\(failure.logCodeSummary)）。可在設定查看待刪清單。")
+                        logger?("cleanupWarning", "\(warningPrefix)（\(failure.logCodeSummary)）。可在設定查看待刪清單。")
+                    } else {
+                        logger?("cleanupFinished", "")
                     }
                 } catch {
-                    logger?("warning", "\(warningPrefix)（逾時）。可在設定查看待刪清單。")
+                    logger?("cleanupWarning", "\(warningPrefix)（逾時）。可在設定查看待刪清單。")
                 }
             }
             return

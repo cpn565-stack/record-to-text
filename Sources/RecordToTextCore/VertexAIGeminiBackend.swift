@@ -554,7 +554,7 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
 
     public func retryPendingDeletions(before cutoff: Date) async {
         let auth = lock.withLock { authService }
-        for entry in (cleanupLedger?.entries(before: cutoff) ?? []).prefix(25) {
+        for entry in (cleanupLedger?.entries(before: cutoff) ?? []).lazy.filter({ !$0.isStudio }).prefix(25) {
             guard !Task.isCancelled, let token = try? await auth.getAccessToken(), !Task.isCancelled else { return }
             _ = await deleteGCSObject(bucket: entry.bucket, objectName: entry.objectName,
                                       accessToken: token, authService: auth)

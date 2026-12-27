@@ -2,7 +2,7 @@
 
 會議錄音 → 台灣繁體逐字稿。
 
-0.2.2（本機開發 build 38）支援 Apple Silicon。詳見 [本版更新](CHANGELOG.md)、[第 38 版修正與驗收](docs/review-fixes-2026-12-25.md)、[第 37 版試用與回退](docs/astra-quality-acceptance-2026-12-15.md) 及 [OpenAI 服務與費用](docs/openai-contracts-2026-12-12.md)。
+0.2.2（本機開發 build 39）支援 Apple Silicon。詳見 [本版更新](CHANGELOG.md)、[第 39 版補充修正](docs/review-fixes-2026-12-27.md)、[第 38 版修正與驗收](docs/review-fixes-2026-12-25.md)、[第 37 版試用與回退](docs/astra-quality-acceptance-2026-12-15.md) 及 [OpenAI 服務與費用](docs/openai-contracts-2026-12-12.md)。
 
 匯入 M4A、MP3、WAV、AAC 或 FLAC，確認引擎、詞彙、輸出位置後手動開始。輸出為 UTF-8 TXT。歷史列可用「閱讀逐字稿」搜尋、核對原音、編輯並另存校訂副本。原稿和原音保留。
 
@@ -120,7 +120,7 @@ open /path/to/record-to-text.app
 - 可用「合併文字稿」選取多份 TXT，依分段編號排序產生新檔；原始 TXT 不會被覆寫。
 - 本機管線：`ffprobe → ffmpeg → Qwen ASR helper → OpenCC → 原子寫入 TXT`。
 - Google 管線使用 `ffprobe → ffmpeg 壓縮／分段 → Gemini API → OpenCC → 原子寫入 TXT`。
-- Google 模型選單提供 Gemini 4 系列：**Gemini 4 Neon**（`gemini-4-neon`，預設，思考強度預設高 `high`）、**Gemini 4 Hydrogen**（`gemini-4-hydrogen`，預設極高 `xhigh`）、**Gemini 4 Carbon**（`gemini-4-carbon`）與 **Gemini 4 Argon**（`gemini-4-argon`），AI Studio 與 Vertex AI 皆可選用，設定頁仍保留自訂模型 ID 輸入。Neon 與 Hydrogen 支援低／中／高／極高，Carbon 與 Argon 支援低／中／高；各模型分別記住強度並跨後端共用，重開 App 後保留。Neon 與 Hydrogen 的 Vertex Location 支援 `global`、`us`、`eu`。既有設定使用舊版 Gemini 3.x 預設時會自動遷移至 Neon。詳見 [Hydrogen 支援說明](docs/gemini-4-hydrogen-support-2026-11-13.md)。
+- Google 模型選單提供 Gemini 4 系列：**Gemini 4 Neon**（`gemini-4-neon`，預設，思考強度預設高 `high`）、**Gemini 4 Hydrogen**（`gemini-4-hydrogen`，預設高 `high`）、**Gemini 4 Carbon**（`gemini-4-carbon`）與 **Gemini 4 Argon**（`gemini-4-argon`），AI Studio 與 Vertex AI 皆可選用，設定頁仍保留自訂模型 ID 輸入。Neon 與 Hydrogen 支援低／中／高／極高，Carbon 與 Argon 支援低／中／高；各模型分別記住強度並跨後端共用，重開 App 後保留。Neon 與 Hydrogen 的 Vertex Location 支援 `global`、`us`、`eu`。既有設定使用舊版 Gemini 3.x 預設時會自動遷移至 Neon。詳見 [Hydrogen 支援說明](docs/gemini-4-hydrogen-support-2026-11-13.md)。
 - Google 與 GPT-Transcribe 每段最多 20 分鐘。Astra 深度預設每段最多 5 分鐘，另可試驗 10 或 15 分鐘。實際長度依切點調整。一般稿的時間來自切段，深度稿的講者代號只在該段有效。
 - **直接讀既有 Astra 稿**　在「最近完成」開啟「閱讀逐字稿」。核驗過的原稿預設顯示閱讀版，可切回核對版、跳到待確認的位置或逐段確認講者。要保留排版和姓名，請「另存閱讀版…」。閱讀、跳轉和另存不會送出請求。
 - 點入正文後，按 ⌥⌘R 切換檢視，按 ⌥⌘↑／↓ 前往上一處或下一處待確認，按 ⌥⌘S 核對講者，按 ⇧⌘E 開啟另存閱讀版。另存失敗時請保留視窗，依提示更換檔名或位置後再試。

@@ -19,7 +19,7 @@ public struct OutputPublicationStore: Sendable {
     }
     private func url(_ id: UUID) -> URL { directory.appendingPathComponent("\(id.uuidString).json") }
     public func prepare(job: TranscriptionJob, result: PipelineResult, text: String) throws {
-        try OutputContractValidator.validate(text: text, path: result.outputURL.path)
+        guard result.validatesPublishedText(text) else { throw LocalMergeError.noSpeechContent }
         var normalized = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
         if normalized.unicodeScalars.first?.value == 0xFEFF { normalized.removeFirst() }
         let intent = OutputPublicationIntent(jobID: job.id, sourcePath: job.sourcePath,
@@ -39,7 +39,7 @@ public struct OutputPublicationStore: Sendable {
               let output = try? Data(contentsOf: intent.result.outputURL),
               !output.isEmpty, Self.digest(output) == intent.sha256 else { return nil }
         guard let text = String(data: output, encoding: .utf8),
-              (try? OutputContractValidator.validate(text: text, path: intent.result.outputURL.path)) != nil else { return nil }
+              intent.result.validatesPublishedText(text) else { return nil }
         if let proof = intent.result.evidence {
             guard proof.outputHash == intent.sha256, proof.contract == job.snapshot.outputContract else { return nil }
             // A moved recording cannot be checked again; a different one is refused.
@@ -61,7 +61,7 @@ public struct OutputPublicationStore: Sendable {
         if intent.result.containsSkippedAudio {
             recovered.failure = JobFailure(stage: .completed,
                 userMessage: "已找回完成稿；" + (intent.result.gapMessage ?? "稿件含未完成音訊的缺口標記。"),
-                technicalDetails: "Recovered publication with audio gaps.", recoverable: intent.result.recoveryDirectory != nil,
+                technicalDetails: "Recovered publication with audio gaps.", recoverable: intent.result.recoveryDirectory != nil || intent.result.cloudDiagnostics?.omissionNotice != nil,
                 recoveryDirectory: intent.result.recoveryDirectory?.path, partialTranscriptPath: nil)
         }
         recovered.logLines.append("已核對輸出雜湊，找回上次完成但尚未保存工作紀錄的正式稿。")

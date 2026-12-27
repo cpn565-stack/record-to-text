@@ -283,12 +283,17 @@ public enum CloudResumeCheckpointLoader {
             else {
                 continue
             }
-            do {
-                _ = try OutputContractValidator.validate(text: transcript, path: transcriptURL.path,
-                    canonicalPrompt: job.snapshot.prompt, terms: job.snapshot.terms,
-                    recordingContextBlock: CloudRecordingContext.referenceBlock(job.snapshot.cloudRecordingContext))
-            } catch {
-                throw CloudResumeCheckpointError.noReusableSegments
+            if let diagnostic = record.diagnostic, let marker = diagnostic.silenceMarker {
+                guard marker == transcript, diagnostic.startSeconds == record.startSeconds,
+                      diagnostic.endSeconds == record.endSeconds else { throw CloudResumeCheckpointError.noReusableSegments }
+            } else {
+                do {
+                    _ = try OutputContractValidator.validate(text: transcript, path: transcriptURL.path,
+                        canonicalPrompt: job.snapshot.prompt, terms: job.snapshot.terms,
+                        recordingContextBlock: CloudRecordingContext.referenceBlock(job.snapshot.cloudRecordingContext))
+                } catch {
+                    throw CloudResumeCheckpointError.noReusableSegments
+                }
             }
             if job.snapshot.openAI.references?.carryTerms == true, job.snapshot.backendType == .openAI {
                 let inputs = AstraPriorSegment.inputs(ordered,before:zeroBasedIndex)

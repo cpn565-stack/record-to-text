@@ -313,7 +313,7 @@ public final class TranscriptionEngine {
         self.openCCService = OpenCCService(executableURL: runtime.opencc, runner: runner)
         self.backend = HelperASRBackend(runtime: runtime, paths: paths, runner: runner)
         self.usesCustomGoogleAIStudioBackend = googleAIStudioBackend != nil
-        self.googleAIStudioBackend = googleAIStudioBackend ?? GoogleAIStudioBackend()
+        self.googleAIStudioBackend = googleAIStudioBackend ?? GoogleAIStudioBackend(cleanupLedger: CloudCleanupLedger(paths: paths))
         self.usesCustomVertexAIBackend = vertexAIBackend != nil
         self.vertexAIBackend = vertexAIBackend ?? VertexAIGeminiBackend(authService: GCloudAuthService(runner: authRunner),
             cleanupLedger: GCSCleanupLedger(paths: paths))
@@ -517,10 +517,9 @@ public final class TranscriptionEngine {
                 for: sourceURL,
                 snapshot: job.snapshot
             )
-            try FileManager.default.createDirectory(
-                at: outputDirectory,
-                withIntermediateDirectories: true
-            )
+            if job.snapshot.outputLocationMode != .sameAsSource {
+                try FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
+            }
 
             if job.snapshot.backendType != .localQwen {
                 try probeService.validateCloudDiskSpace(
@@ -583,6 +582,10 @@ public final class TranscriptionEngine {
                 // Never report completion while that check is still pending.
                 if let persistCompletion { shouldKeepWorkingDirectory = !(await persistCompletion(result)) }
                 if !shouldKeepWorkingDirectory {
+                    if result.recoveryDirectory == nil {
+                        do { try CloudCheckpointDirectory.discard(recoveryDirectory, jobID: job.id) }
+                        catch { update(.warning(code: "cloud_checkpoint_cleanup_failed", message: "已完成輸出，復原檢查點尚未清除。")) }
+                    }
                     update(.log(level: "info", message: !result.containsSkippedAudio
                         ? "轉錄完成！已儲存至：\(result.outputURL.lastPathComponent)"
                         : result.incompleteCloudSegmentIndices.isEmpty
@@ -1195,7 +1198,7 @@ public final class TranscriptionEngine {
                     job.snapshot.outputFilenameSuffix,
                     sourceSlice: job.sourceSlice
                 ),
-                publicationJob: job,
+                publicationJob: job, update: update,
                 publicationResult: { .init(outputURL: $0, rawOutputURL: nil, duration: Date().timeIntervalSince(startedAt), containsSkippedAudio: (v2Merged?.containsGaps ?? false) || segmentManifest.segments.contains { $0.status == .completedWithGaps }, evidence: evidence) }
             )
             update(.progress(current: 100, total: 100, unit: "percent"))
@@ -1209,7 +1212,7 @@ public final class TranscriptionEngine {
                     preservedRawURL = try writeUniqueText(
                         rawText,
                         sourceURL: sourceURL,
-                        directory: outputDirectory,
+                        directory: finalOutputURL.deletingLastPathComponent(),
                         suffix: outputSuffix(
                             job.snapshot.rawFilenameSuffix,
                             sourceSlice: job.sourceSlice
@@ -2590,7 +2593,7 @@ public final class TranscriptionEngine {
                         segmentManifest.segments[segmentIndex - 1].outputPath
                 )
                 let record = segmentManifest.segments[segmentIndex - 1]
-                let checked = openAI
+                let checked = openAI || reusable.diagnostic?.verifiedSilence == true
                     ? TranscriptTimestampResult(text: reusable.transcript, review: reusable.diagnostic?.timestampReview ?? .init(disposition: .unchanged, issues: []))
                     : TranscriptTimestampValidator.validate(text: reusable.transcript,
                     startSeconds: record.startSeconds, endSeconds: record.endSeconds)
@@ -2641,6 +2644,21 @@ public final class TranscriptionEngine {
 
         let failureHistory = CloudFailureHistoryCollector(jobID: job.id, backend: job.snapshot.backendType,
             inherited: resumeCheckpoint?.failureHistory ?? job.cloudDiagnostics?.failureHistory)
+        let recovery = paths.tempRecovery.appendingPathComponent(job.id.uuidString, isDirectory: true)
+        func saveProgress() throws {
+            segmentManifest.failureHistory = failureHistory.snapshot()
+            try writeSegmentManifest(segmentManifest, to: segmentManifestURL)
+            let status = NSError(domain: "RecordToText.CloudCheckpoint", code: 0,
+                                 userInfo: [NSLocalizedDescriptionKey: "工作仍在進行，以下為已完成片段。"])
+            try writePartialTranscript(from: segmentManifestURL, error: status, to: workingDirectory)
+            do {
+                _ = try preserveCloudRecoveryData(job: job, stage: .transcribing, error: status,
+                                                  segmentManifestURL: segmentManifestURL, recoveryDirectory: recovery)
+            } catch {
+                update(.warning(code: "cloud_checkpoint_failed",
+                                message: "無法更新復原檢查點，重開機可能遺失最近完成的片段。\(error.localizedDescription)"))
+            }
+        }
         var budgets: [UUID: CloudSegmentBudget] = [:]
         var networkContexts: [UUID: CloudNetworkRecoveryContext] = [:]
         var zeroBasedIndex = 0
@@ -2756,6 +2774,34 @@ public final class TranscriptionEngine {
                     )
                 )
 
+                let silent = try await budget.withDeadline(stage: "silence") { [self] in
+                    try await SilenceDetectionService.confirmsSilence(source: sourceURL, record: record,
+                                                                      ffmpeg: runtime.ffmpeg, runner: runner)
+                }
+                if silent {
+                    var diagnostic = diagnosticCollector.snapshot(
+                        start: record.startSeconds, end: record.endSeconds, outcome: .completed,
+                        preparation: preparationStart.duration(to: .now).secondsValue, cloud: 0)
+                    diagnostic.verifiedSilence = true
+                    guard let marker = diagnostic.silenceMarker else { throw LocalMergeError.noSpeechContent }
+                    try budget.commit {
+                        try AtomicFileWriter.writeText(marker, to: transcriptURL)
+                        segmentManifest.segments[zeroBasedIndex].diagnostic = diagnostic
+                        segmentManifest.segments[zeroBasedIndex].transcriptHash = try FileIntegrity.sha256(of: transcriptURL)
+                        if carryTerms {
+                            let refs = AstraPriorSegment.inputs(segmentManifest.segments, before: zeroBasedIndex)
+                            segmentManifest.segments[zeroBasedIndex].astraPrior = refs
+                        }
+                        try segmentManifest.mark(segmentIndex: segmentIndex, status: .completed, completedEventCount: 1)
+                        try writeSegmentManifest(segmentManifest, to: segmentManifestURL)
+                    }
+                    try saveProgress()
+                    update(.log(level: "info", message: "第 \(segmentIndex) 段已在本機確認為靜音，未上傳。"))
+                    update(.progress(current: maxProgress, total: 100, unit: "percent|\(segmentIndex)|\(totalSegments)"))
+                    zeroBasedIndex += 1
+                    continue
+                }
+
                 try await budget.withDeadline(stage: "extract") { [self] in
                 if totalSegments == 1, job.sourceSlice == nil, !openAI {
                     try await ffmpegService.compressForCloud(
@@ -2785,7 +2831,7 @@ public final class TranscriptionEngine {
 
                 }
                 let preparedMetadata = try await budget.withDeadline(stage: "probe") { [self] in
-                    try await probeService.probe(audioURL)
+                    try await probeService.probe(audioURL, generatedSegment: true)
                 }
                 guard preparedMetadata.duration
                     <= segmentLimit + 1.0
@@ -2867,8 +2913,11 @@ public final class TranscriptionEngine {
                     preparation: preparationSeconds, cloud: cloudSeconds, review: checked.review)
                 if let stop = checked.review.possibleOmissionStart {
                     update(.warning(code: "possible_omission", message: "第 \(segmentIndex) 段約 \(TranscriptTimestampValidator.timestamp(stop)) 之後可能漏稿，本段音訊到 \(TranscriptTimestampValidator.timestamp(record.endSeconds))；已在稿中標示。"))
-                } else if checked.review.needsReview {
-                    update(.warning(code: "timestamp_review", message: "第 \(segmentIndex) 段的段內時間待核對；全文保留，已改標實際音訊範圍。"))
+                }
+                if checked.review.needsReview {
+                    let detail = checked.review.missingEarlierHeadings == true
+                        ? "前段或中段缺少時間標記，已保留現有標題。" : "全文保留，已改標實際音訊範圍。"
+                    update(.warning(code: "timestamp_review", message: "第 \(segmentIndex) 段的段內時間待核對，\(detail)"))
                 } else if checked.review.disposition == .boundsCorrected {
                     update(.log(level: "info", message: "第 \(segmentIndex) 段的時間標記已校正至實際音訊起訖。"))
                 }
@@ -2900,19 +2949,7 @@ public final class TranscriptionEngine {
                     update: update
                 )
 
-                let checkpointStatus = NSError(
-                    domain: "RecordToText.CloudCheckpoint",
-                    code: 0,
-                    userInfo: [
-                        NSLocalizedDescriptionKey:
-                            "工作仍在進行；此檔為已完成片段的自動檢查點。"
-                    ]
-                )
-                try writePartialTranscript(
-                    from: segmentManifestURL,
-                    error: checkpointStatus,
-                    to: workingDirectory
-                )
+                try saveProgress()
                 update(
                     .progress(
                         current: maxProgress,
@@ -3123,17 +3160,20 @@ public final class TranscriptionEngine {
             if record.status == .blockedBySafety {
                 return Self.cloudSafetyGapMarker(for: record)
             }
+            if let marker = record.diagnostic?.silenceMarker { return marker }
             return try OutputContractValidator.readTranscript(
                 at: URL(fileURLWithPath: record.outputPath),
                 canonicalPrompt: validationPrompt, terms: validationTerms,
                 recordingContextBlock: validationContext
             )
         }
-        guard mergeableSegments.contains(where: { $0.status == .completed || $0.status == .completedWithGaps }),
-              completedSegmentTexts.contains(where: TranscriptBody.containsSpeech) else { throw LocalMergeError.noSpeechContent }
+        let allSilent = !mergeableSegments.isEmpty && mergeableSegments.allSatisfy { $0.diagnostic?.silenceMarker != nil }
+        guard allSilent || completedSegmentTexts.contains(where: TranscriptBody.containsSpeech) else {
+            throw LocalMergeError.noSpeechContent
+        }
         var segmentMetadata = mergeableSegments.compactMap(\.cloudMetadata)
         let mergedText: String
-        if let finalizeTranscript {
+        if let finalizeTranscript, !allSilent {
             let finalized = await finalizeTranscript(completedSegmentTexts)
             mergedText = finalized.text
             if let summaryMetadata = finalized.summaryMetadata {
@@ -3143,7 +3183,7 @@ public final class TranscriptionEngine {
             mergedText = completedSegmentTexts.joined(separator: "\n\n")
         }
 
-        let validatedRaw = try OutputContractValidator.validate(
+        let validatedRaw = allSilent ? mergedText : try OutputContractValidator.validate(
             text: mergedText,
             path: cloudRawURL.path,
             canonicalPrompt: validationPrompt,
@@ -3175,7 +3215,7 @@ public final class TranscriptionEngine {
             destinationURL: cloudTraditionalURL,
             mode: .traditionalAwareTaiwan
         )
-        let finalTranscribedText = try OutputContractValidator.readTranscript(
+        let finalTranscribedText = allSilent ? mergedText : try OutputContractValidator.readTranscript(
             at: cloudTraditionalURL,
             canonicalPrompt: validationPrompt,
             terms: validationTerms,
@@ -3197,7 +3237,8 @@ public final class TranscriptionEngine {
         if hasGaps {
             let blockedIndices = blockedSegments.map(\.segmentIndex)
             let hasReusableTranscript = mergeableSegments.contains {
-                $0.status == .completed || $0.status == .completedWithGaps
+                ($0.status == .completed || $0.status == .completedWithGaps)
+                    && $0.diagnostic?.timestampReview?.suspectsOmission != true
             }
             if hasReusableTranscript {
                 let recoveryDirectory = paths.tempRecovery.appendingPathComponent(
@@ -3251,7 +3292,7 @@ public final class TranscriptionEngine {
                 job.snapshot.outputFilenameSuffix,
                 sourceSlice: job.sourceSlice
             ),
-            publicationJob: job,
+            publicationJob: job, update: update,
             publicationResult: { .init(outputURL: $0, rawOutputURL: nil, duration: Date().timeIntervalSince(startedAt), containsSkippedAudio: hasGaps, cloudSegmentMetadata: segmentMetadata, incompleteCloudSegmentIndices: blockedSegments.map(\.segmentIndex), recoveryDirectory: gapRecoveryDirectory, cloudDiagnostics: cloudDiagnostics, evidence: evidence) }
         )
 
@@ -3314,8 +3355,12 @@ public final class TranscriptionEngine {
         directory: URL,
         suffix: String,
         publicationJob: TranscriptionJob? = nil,
+        update: ((PipelineUpdate) -> Void)? = nil,
         publicationResult: ((URL) -> PipelineResult)? = nil
     ) throws -> URL {
+        var directory = directory
+        let besideSource = publicationJob?.snapshot.outputLocationMode == .sameAsSource
+        var redirected = false
         while true {
             let candidate = OutputNameBuilder.availableOutputURL(
                 sourceURL: sourceURL,
@@ -3326,8 +3371,24 @@ public final class TranscriptionEngine {
                 if let publicationJob, let publicationResult {
                     try OutputPublicationStore(paths: paths).prepare(job: publicationJob, result: publicationResult(candidate), text: text)
                 }
-                try AtomicFileWriter.writeTextNew(text, to: candidate)
+                try AtomicFileWriter.writeTextNew(text, to: candidate, createParent: !besideSource && publicationJob != nil)
+                if redirected {
+                    update?(.warning(code: "output_directory_moved",
+                        message: "原錄音資料夾已移動，逐字稿已另存至：\(candidate.path)"))
+                }
                 return candidate
+            } catch AtomicFileWriterError.posix(_, let code) where code == ENOENT && besideSource && !redirected {
+                guard let path = publicationJob?.snapshot.outputDirectory, !path.isEmpty else {
+                    throw CocoaError(.fileNoSuchFile)
+                }
+                let fallback = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
+                let old = directory.standardizedFileURL.path
+                guard fallback.path != old, !fallback.path.hasPrefix(old + "/") else {
+                    throw CocoaError(.fileNoSuchFile)
+                }
+                try FileManager.default.createDirectory(at: fallback, withIntermediateDirectories: true)
+                directory = fallback
+                redirected = true
             } catch AtomicFileWriterError.destinationExists {
                 continue
             }
@@ -3530,46 +3591,17 @@ extension TranscriptionEngine {
         recoveryDirectory: URL,
         resending: Set<Int> = []
     ) throws -> URL {
-        struct CloudRecoveryMetadata: Codable {
-            let schemaVersion: Int
-            let recoveryKind: String
-            let jobID: UUID
-            let sourcePath: String
-            let sourceSlice: TranscriptionSourceSlice?
-            let backendType: ASRBackendType
-            let failureStage: String
-            let createdAt: Date
-            let technicalError: String
-            let checkpointFile: String
-            let segmentsDirectory: String
-            let partialTranscriptFile: String
+        try CloudCheckpointDirectory.publish(to: recoveryDirectory, jobID: job.id) { staging in
+            try writeCloudCheckpoint(job: job, stage: stage, error: error, segmentManifestURL: segmentManifestURL,
+                                     staging: staging, final: recoveryDirectory, resending: resending)
         }
+        return recoveryDirectory
+    }
 
+    private func writeCloudCheckpoint(job: TranscriptionJob, stage: TranscriptionStage, error: Error,
+                                      segmentManifestURL: URL, staging recoveryDirectory: URL, final: URL,
+                                      resending: Set<Int>) throws {
         let fileManager = FileManager.default
-        try fileManager.createDirectory(
-            at: recoveryDirectory,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700]
-        )
-        try fileManager.setAttributes(
-            [.posixPermissions: 0o700],
-            ofItemAtPath: recoveryDirectory.path
-        )
-        let staleNormalizedAudio = recoveryDirectory.appendingPathComponent(
-            RecoveryScanner.normalizedWAVFileName
-        )
-        if fileManager.fileExists(atPath: staleNormalizedAudio.path) {
-            try fileManager.removeItem(at: staleNormalizedAudio)
-        }
-
-        // 先從工作區中的 completed segment 輸出建立人可讀的救援稿，
-        // 再由外層 defer 清除工作區，避免已付費完成的片段隨失敗消失。
-        let recoveredPartial = recoveryDirectory.appendingPathComponent(
-            RecoveryScanner.partialTranscriptFileName
-        )
-        if fileManager.fileExists(atPath: recoveredPartial.path) {
-            try fileManager.removeItem(at: recoveredPartial)
-        }
         try writePartialTranscript(
             from: segmentManifestURL,
             error: error,
@@ -3585,9 +3617,6 @@ extension TranscriptionEngine {
             RecoveryScanner.segmentsDirectoryName,
             isDirectory: true
         )
-        if fileManager.fileExists(atPath: recoveredSegments.path) {
-            try fileManager.removeItem(at: recoveredSegments)
-        }
         try fileManager.createDirectory(
             at: recoveredSegments,
             withIntermediateDirectories: true,
@@ -3620,7 +3649,7 @@ extension TranscriptionEngine {
                     startSeconds: sourceRecord.startSeconds,
                     endSeconds: sourceRecord.endSeconds,
                     audioPath: "",
-                    outputPath: recoveredTranscript.path,
+                    outputPath: final.appendingPathComponent(RecoveryScanner.segmentsDirectoryName).appendingPathComponent(transcriptName).path,
                     status: sourceRecord.status,
                     completedEventCount: sourceRecord.completedEventCount,
                     failureMessage: sourceRecord.failureMessage,
@@ -3666,16 +3695,16 @@ extension TranscriptionEngine {
         )
         try writeSegmentManifest(recoveredManifestValue, to: recoveredManifest)
 
-        let metadata = CloudRecoveryMetadata(
+        let metadata = RecoveryScanner.RecoveryMetadata(
             schemaVersion: 2,
-            recoveryKind: "cloudCheckpoint",
             jobID: job.id,
             sourcePath: job.sourcePath,
             sourceSlice: job.sourceSlice,
-            backendType: job.snapshot.backendType,
             failureStage: stage.rawValue,
             createdAt: Date(),
             technicalError: error.localizedDescription,
+            recoveryKind: "cloudCheckpoint",
+            backendType: job.snapshot.backendType,
             checkpointFile: RecoveryScanner.segmentManifestFileName,
             segmentsDirectory: RecoveryScanner.segmentsDirectoryName,
             partialTranscriptFile: RecoveryScanner.partialTranscriptFileName
@@ -3689,7 +3718,6 @@ extension TranscriptionEngine {
                 RecoveryScanner.recoveryJSONFileName
             )
         )
-        return recoveryDirectory
     }
 
     private func writePartialTranscript(

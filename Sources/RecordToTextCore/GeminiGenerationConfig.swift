@@ -14,8 +14,6 @@ public enum GeminiGenerationConfig {
 
     public static func defaultThinkingLevel(modelID: String) -> GeminiThinkingLevel {
         switch modelID {
-        case "gemini-4-hydrogen":
-            return .xhigh
         case "gemini-4-carbon":
             return .medium
         default:

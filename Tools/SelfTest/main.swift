@@ -1184,10 +1184,10 @@ tests.check(
             && aiStudioNeon.geminiThinkingLevel == .high
             && QuickTranscriptionChoice.vertexGemini4Hydrogen.matches(vertexHydrogen)
             && vertexHydrogen.vertexAIModelID == "gemini-4-hydrogen"
-            && vertexHydrogen.geminiThinkingLevel == .xhigh
+            && vertexHydrogen.geminiThinkingLevel == .high
             && QuickTranscriptionChoice.aiStudioGemini4Hydrogen.matches(aiStudioHydrogen)
             && aiStudioHydrogen.googleAIStudioModelID == "gemini-4-hydrogen"
-            && aiStudioHydrogen.geminiThinkingLevel == .xhigh
+            && aiStudioHydrogen.geminiThinkingLevel == .high
     }(),
     "Main-window quick model choices switch backend, matching Gemini 4 model, and default thinking levels"
 )

@@ -431,6 +431,9 @@ private struct SettingsContentView: View {
             ZStack {
                 Form {
                     servicePrivacySection
+                    if viewModel.pendingCloudDeletionCount > 0 {
+                        CloudDeletionSection(viewModel: viewModel)
+                    }
                     switch viewModel.settings.backendType {
                     case .googleAIStudio:
                         googleAIStudioCredentialsSection
@@ -735,19 +738,6 @@ private struct SettingsContentView: View {
             Text("留空時，音訊直接隨請求送出。填入後，每一段音訊都會先上傳到這個 Bucket，轉錄後刪除。建議在 Google Cloud 另設 1 天自動刪除。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            if viewModel.pendingCloudDeletionCount > 0 {
-                HStack {
-                    Label("有 \(viewModel.pendingCloudDeletionCount) 個暫存錄音尚未確認刪除", systemImage: "exclamationmark.triangle")
-                        .font(.callout)
-                        .foregroundStyle(AppColors.warning)
-                    Spacer()
-                    Button(viewModel.isRetryingCloudDeletions ? "刪除中…" : "重試刪除") {
-                        Task { await viewModel.retryPendingCloudDeletions() }
-                    }
-                    .disabled(viewModel.isRetryingCloudDeletions)
-                }
-            }
-
             TextField(
                 "自訂 gcloud 路徑",
                 text: $customGCloudPathDraft,
@@ -810,7 +800,7 @@ private struct SettingsContentView: View {
 
             DisclosureGroup("思考強度說明") {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("• 各模型分別記住思考強度（Neon 預設高、Carbon 預設中、Hydrogen 預設極高）；較高強度通常更耗時並消耗更多輸出 token。")
+                    Text("• 各模型分別記住思考強度（Neon 預設高、Carbon 預設中、Hydrogen 預設高）；較高強度通常更耗時並消耗更多輸出 token。")
                     Text("• 極高（xhigh）在長錄音容易耗盡單段輸出上限或觸發分段時限，建議僅用於極短音檔測試。")
                     Text("• 不自動切換至其他模型，避免同一份長錄音混用不同模型。")
                 }
@@ -1599,6 +1589,50 @@ private enum ResetChoice {
             return "一般、轉錄服務與輸出設定會回到預設值，詞庫會保留。"
         case .everything:
             return "設定與所有詞庫都會清除。既有錄音與文字檔不受影響。"
+        }
+    }
+}
+
+private struct CloudDeletionSection: View {
+    @ObservedObject var viewModel: AppViewModel
+    @State private var selection: CloudCleanupLedger.Entry?
+    @State private var failure = false
+
+    var body: some View {
+        Section("雲端暫存錄音") {
+            HStack {
+                Label("有 \(viewModel.pendingCloudDeletionCount) 個暫存錄音尚未確認刪除", systemImage: "exclamationmark.triangle")
+                    .font(.callout)
+                    .foregroundStyle(AppColors.warning)
+                Spacer()
+                Button(viewModel.isRetryingCloudDeletions ? "刪除中…" : "重試刪除") {
+                    Task { await viewModel.retryPendingCloudDeletions() }
+                }
+                .disabled(viewModel.isRetryingCloudDeletions)
+            }
+            DisclosureGroup("查看待刪清單") {
+                ForEach(viewModel.pendingCloudDeletions) { item in
+                    HStack {
+                        VStack(alignment: .leading) {
+                            Text(item.isStudio ? "Google AI Studio" : "Vertex AI · GCS")
+                            Text(item.id).font(.caption).textSelection(.enabled)
+                            Text(item.createdAt.formatted()).font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("清除紀錄…") { selection = item }
+                            .disabled(viewModel.isRetryingCloudDeletions)
+                    }
+                }
+                if failure { Text("無法更新待刪清單，請稍後重試。").foregroundStyle(AppColors.warning) }
+            }
+        }
+        .alert(item: $selection) { item in
+            Alert(title: Text("只清除這筆本機紀錄？"),
+                  message: Text("\(item.id)\n雲端檔案可能仍存在。清除後將停止自動補刪，請先向管理員確認。"),
+                  primaryButton: .destructive(Text("清除本機紀錄")) {
+                      do { try viewModel.forgetCloudDeletion(item); failure = false }
+                      catch { failure = true }
+                  }, secondaryButton: .cancel(Text("取消")))
         }
     }
 }

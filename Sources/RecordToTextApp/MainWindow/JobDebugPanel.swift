@@ -270,6 +270,10 @@ enum JobDebugClipboard {
 
         addSystemRoots(to: &replacements)
 
+        if let project = job.snapshot.vertexAIProjectID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !project.isEmpty {
+            replacements.append((project, "<vertex-project>"))
+        }
         if let rawBucket = job.snapshot.vertexAIGCSBucket?.trimmingCharacters(in: .whitespacesAndNewlines),
            !rawBucket.isEmpty
         {

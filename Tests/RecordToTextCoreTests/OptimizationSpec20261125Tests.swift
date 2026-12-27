@@ -125,7 +125,7 @@ final class OptimizationSpec20261125Tests: XCTestCase {
         for job in model.jobs.suffix(2) {
             XCTAssertEqual(job.snapshot.backendType, .vertexAI)
             XCTAssertEqual(job.snapshot.vertexAIModelID, "gemini-4-hydrogen")
-            XCTAssertEqual(job.snapshot.geminiThinkingLevel, .xhigh)
+            XCTAssertEqual(job.snapshot.geminiThinkingLevel, .high)
             XCTAssertEqual(job.snapshot.vertexAIProjectID, "proj-sync-test")
             XCTAssertEqual(job.snapshot.vertexAILocation, "eu")
         }

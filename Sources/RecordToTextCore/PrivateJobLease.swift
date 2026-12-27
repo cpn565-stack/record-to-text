@@ -105,13 +105,13 @@ public final class PrivateJobLease {
                       row.transcriptHash == digest else {
                     throw CocoaError(.fileReadCorruptFile)
                 }
-                try OutputContractValidator.validate(
-                    text: text,
-                    path: filename,
-                    canonicalPrompt: job.snapshot.prompt,
-                    terms: job.snapshot.terms,
-                    recordingContextBlock: CloudRecordingContext.referenceBlock(job.snapshot.cloudRecordingContext)
-                )
+                if row.diagnostic?.silenceMarker != text {
+                    try OutputContractValidator.validate(
+                        text: text, path: filename, canonicalPrompt: job.snapshot.prompt,
+                        terms: job.snapshot.terms,
+                        recordingContextBlock: CloudRecordingContext.referenceBlock(job.snapshot.cloudRecordingContext)
+                    )
+                }
                 try AtomicFileWriter.writeNew(data, to: target.appendingPathComponent(filename))
                 parts.append(text)
             }

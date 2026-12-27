@@ -1,19 +1,24 @@
 import Foundation
 
-/// Recordings uploaded to the user's own bucket that are not confirmed deleted.
-///
-/// An entry is written before the upload starts, so a crash, a lost connection
-/// or a rejected DELETE leaves something to act on. Nothing expires these
-/// objects on the server unless the user configured a lifecycle rule.
-public struct GCSCleanupLedger: Sendable {
-    public struct Entry: Codable, Equatable, Sendable {
+/// The original on-disk schema remains readable by build 38. An empty bucket
+/// denotes a generated Files API resource, which older GCS filters ignore.
+public struct CloudCleanupLedger: Sendable {
+    public struct Entry: Codable, Equatable, Sendable, Identifiable {
         public let bucket: String
         public let objectName: String
         public let createdAt: Date
+        public var isStudio: Bool { bucket.isEmpty }
+        public var id: String { isStudio ? objectName : "gs://\(bucket)/\(objectName)" }
+
+        fileprivate var isManaged: Bool {
+            if isStudio {
+                return (try? GoogleAIStudioBackend.validateRemoteFileName(objectName)) != nil
+            }
+            return objectName.range(of: #"^record_to_text_[A-Za-z0-9-]+\.mp3$"#, options: .regularExpression) != nil
+        }
     }
 
     static let objectPrefix = "record_to_text_"
-    // Engine, backend and settings each hold a value over the same file.
     private static let lock = NSLock()
     private let url: URL
 
@@ -21,18 +26,31 @@ public struct GCSCleanupLedger: Sendable {
         url = paths.root.appendingPathComponent("gcs-pending-deletions.json")
     }
 
-    /// `cutoff` keeps the object a running job is still using out of reach.
-    /// Only names this app generates are returned.
+    /// The cutoff excludes the running job. GCS has no default expiry.
     public func entries(before cutoff: Date) -> [Entry] {
-        Self.lock.withLock { (try? read()) ?? [] }
-            .filter { $0.createdAt < cutoff && $0.objectName.hasPrefix(Self.objectPrefix) }
+        Self.lock.withLock {
+            guard let all = try? read() else { return [] }
+            let expiry = Date().addingTimeInterval(-48 * 3600)
+            let current = all.filter { !$0.isStudio || $0.createdAt > expiry }
+            if current.count != all.count { try? write(current) }
+            return current.filter { $0.isManaged && $0.createdAt < cutoff }
+        }
     }
 
-    func add(bucket: String, objectName: String) throws {
+    func add(bucket: String, objectName: String, createdAt: Date = Date()) throws {
         try Self.lock.withLock {
-            // An unreadable list is replaced rather than blocking every upload.
-            let current = (try? read()) ?? []
-            try write(current + [Entry(bucket: bucket, objectName: objectName, createdAt: Date())])
+            let current = try read()
+            guard !current.contains(where: { $0.bucket == bucket && $0.objectName == objectName }) else { return }
+            try write(current + [Entry(bucket: bucket, objectName: objectName, createdAt: createdAt)])
+        }
+    }
+
+    /// Forget only the confirmed row. Never issues a remote request.
+    public func forget(_ entry: Entry) throws {
+        try Self.lock.withLock {
+            let current = try read()
+            guard current.contains(entry) else { return }
+            try write(current.filter { $0 != entry })
         }
     }
 
@@ -52,3 +70,5 @@ public struct GCSCleanupLedger: Sendable {
         try JSONRepository<[Entry]>(url: url).save(entries)
     }
 }
+
+public typealias GCSCleanupLedger = CloudCleanupLedger

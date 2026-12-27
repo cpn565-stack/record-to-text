@@ -133,6 +133,10 @@ private final class ProcessCapture: @unchecked Sendable {
         if destination.count > Self.maximumCapturedBytes {
             destination.removeFirst(destination.count - Self.maximumCapturedBytes)
         }
+        guard lineHandler != nil else {
+            lock.unlock()
+            return
+        }
         remainder.append(data)
         if remainder.count > Self.maximumRemainderBytes {
             remainder.removeFirst(remainder.count - Self.maximumRemainderBytes)

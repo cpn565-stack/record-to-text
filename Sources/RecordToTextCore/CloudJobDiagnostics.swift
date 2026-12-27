@@ -122,6 +122,7 @@ public struct CloudSegmentDiagnostic: Codable, Equatable, Sendable {
     /// Observed request durations; generation includes network transfer.
     public let stageTimings: [CloudStageTiming]
     public let retryReasons: [CloudRetryReason]
+    public var verifiedSilence: Bool? = nil
     public var timestampReview: TranscriptTimestampReview?
     public var failure: CloudFailureDiagnostic?
     public var generationRequestCount: Int?
