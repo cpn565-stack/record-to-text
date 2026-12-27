@@ -491,3 +491,70 @@ extension OmissionAndLengthTests {
         XCTAssertEqual(model.pendingCloudDeletions.map(\.objectName), ["files/active"])
     }
 }
+
+extension OmissionAndLengthTests {
+    func testBucketRetryUsesNewTokenForRemainingEntries() async throws {
+        let f = try await fixture(seconds: 1)
+        let ledger = CloudCleanupLedger(paths: f.paths)
+        for id in ["A", "B"] { try ledger.add(bucket: "fixture-bucket", objectName: "record_to_text_\(id).mp3") }
+        let tool = f.root.appendingPathComponent("gcloud")
+        try """
+        #!/bin/sh
+        if [ -f "\(f.root.path)/called" ]; then echo two; else touch "\(f.root.path)/called"; echo one; fi
+        """.write(to: tool, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tool.path)
+        let headers = RecoveryValue<[String]>([])
+        OmissionURLProtocol.handler = { request in
+            XCTAssertEqual(request.httpMethod, "DELETE")
+            headers.value.append(try XCTUnwrap(request.value(forHTTPHeaderField: "Authorization")))
+            return (headers.value.count == 1 ? 401 : 204, Data())
+        }
+        let backend = VertexAIGeminiBackend(authService: .init(customGCloudPath: tool.path),
+            urlSession: f.session, cleanupLedger: ledger)
+        await backend.retryPendingDeletions(before: .distantFuture)
+        XCTAssertEqual(headers.value, ["Bearer one", "Bearer two", "Bearer two"])
+        XCTAssertTrue(ledger.entries(before: .distantFuture).isEmpty)
+    }
+
+    func testHEAACPacketDurationStaysNearOriginal() async throws {
+        let f = try await fixture(seconds: 1)
+        let wav = f.root.appendingPathComponent("stereo.wav"), aac = f.root.appendingPathComponent("he.aac")
+        _ = try await ProcessRunner().run(executableURL: f.runtime.ffmpeg, arguments: [
+            "-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=530:sample_rate=44100:duration=60",
+            "-ac", "2", wav.path])
+        _ = try await ProcessRunner().run(executableURL: URL(fileURLWithPath: "/usr/bin/afconvert"),
+            arguments: ["-f", "adts", "-d", "aach", "-b", "48000", wav.path, aac.path])
+        let metadata = try await AudioProbeService(executableURL: f.runtime.ffprobe).probe(aac)
+        XCTAssertEqual(metadata.duration, 60, accuracy: 0.25)
+        XCTAssertEqual(metadata.sampleRate, 44100)
+    }
+
+    func testDebugRedactsProjectAndMixedGapLogKeepsBothWarnings() async throws {
+        let f = try await fixture(seconds: 4)
+        let model = AppViewModel(paths: f.paths, credentialStore: IsolatedKey())
+        await model.waitForCredentialLoading()
+        for key in [\AppSettings.showNotificationWhenCompleted, \.revealInFinderWhenCompleted, \.openTextWhenCompleted] {
+            model.setSetting(key, to: false)
+        }
+        model.setSetting(\.backendType, to: .vertexAI)
+        model.setSetting(\.vertexAIProjectID, to: "confidential-project" as String?)
+        model.addFiles([f.source])
+        let id = try XCTUnwrap(model.jobs.first?.id)
+        let output = f.root.appendingPathComponent("output.txt")
+        try AtomicFileWriter.writeText("完整文字", to: output)
+        let review = TranscriptTimestampReview(disposition: .unchanged, issues: [.missingIntervals], possibleOmissionStart: 30)
+        let stats = CloudJobDiagnostics(audioDurationSeconds: 120, segments: [
+            .init(startSeconds: 0, endSeconds: 60, outcome: .completed, timestampReview: review),
+            .init(startSeconds: 60, endSeconds: 120, outcome: .blocked)
+        ], postprocessingSeconds: 0)
+        let result = PipelineResult(outputURL: output, rawOutputURL: nil, duration: 1, containsSkippedAudio: true,
+                                    incompleteCloudSegmentIndices: [2], cloudDiagnostics: stats)
+        let accepted = await model.acceptCompletedResult(result, id: id)
+        XCTAssertTrue(accepted)
+        var job = try XCTUnwrap(model.jobs.first)
+        XCTAssertTrue(job.logLines.joined().contains("安全性攔截"))
+        XCTAssertTrue(job.logLines.joined().contains("可能漏稿"))
+        job.logLines.append("projects/confidential-project/locations/global")
+        XCTAssertFalse(JobDebugClipboard.dump(job).contains("confidential-project"))
+    }
+}

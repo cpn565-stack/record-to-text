@@ -162,7 +162,7 @@ public final class TranscriptionEngine {
 
     private static let sourceUnavailableWarning = PipelineUpdate.warning(
         code: "source_unavailable_at_publish",
-        message: "原始錄音已移動、改名或無法讀取，未能再次核對。逐字稿依開始時的錄音副本完成，照常輸出到原本的位置。"
+        message: "原始錄音已移動、改名或無法讀取，未能再次核對。逐字稿依開始時的錄音副本完成，已保留轉錄結果。"
     )
 
     static func cloudSafetyGapMarker(for record: AudioSegmentRecord) -> String {

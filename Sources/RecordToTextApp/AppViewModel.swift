@@ -708,11 +708,11 @@ final class AppViewModel: ObservableObject {
     }
 
     func refreshPendingCloudDeletions() {
-        pendingCloudDeletions = CloudCleanupLedger(paths: paths).entries(before: cloudDeletionCutoff)
+        pendingCloudDeletions = CloudCleanupLedger(paths: paths).entries(before: cloudDeletionCutoff, includingReleased: true)
     }
 
     func forgetCloudDeletion(_ entry: CloudCleanupLedger.Entry) throws {
-        guard !isRetryingCloudDeletions, entry.createdAt < cloudDeletionCutoff else { return }
+        guard !isRetryingCloudDeletions, entry.createdAt < cloudDeletionCutoff || entry.deletionFailed == true else { return }
         try CloudCleanupLedger(paths: paths).forget(entry)
         refreshPendingCloudDeletions()
     }
@@ -729,13 +729,13 @@ final class AppViewModel: ObservableObject {
             await GoogleAIStudioBackend(
                 urlSession: session, configuration: .init(apiKey: key),
                 cleanupLedger: CloudCleanupLedger(paths: paths)
-            ).retryPendingDeletions(before: cutoff)
+            ).retryPendingDeletions(before: cutoff, includingReleased: true)
         }
         await VertexAIGeminiBackend(
             authService: GCloudAuthService(customGCloudPath: settings.customGCloudPath),
             urlSession: session,
             cleanupLedger: GCSCleanupLedger(paths: paths)
-        ).retryPendingDeletions(before: cutoff)
+        ).retryPendingDeletions(before: cutoff, includingReleased: true)
         refreshPendingCloudDeletions()
     }
 

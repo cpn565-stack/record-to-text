@@ -121,7 +121,8 @@ enum GeminiGenerationRetry {
                     try CloudBudgetContext.validateBackoff(seconds: delay)
                     CloudDiagnosticContext.current?.retry(retry.reason)
                     let sends = max(attempt, quota.count)
-                    logger?("info", "\(serviceName) \(modelID) \(retry.message)，約 \(String(format: "%.1f", delay)) 秒後重試（已發送 \(sends)／\(policy.maximumAttempts) 次）。")
+                    let progress = retry.reason == .emptyResponse ? "空回應 \(emptyResponses)／2 次" : "已發送 \(sends)／\(policy.maximumAttempts) 次"
+                    logger?("info", "\(serviceName) \(modelID) \(retry.message)，約 \(String(format: "%.1f", delay)) 秒後重試（\(progress)）。")
                     try await CloudBudgetContext.backoff(seconds: delay)
                     attempt += 1
                 }
