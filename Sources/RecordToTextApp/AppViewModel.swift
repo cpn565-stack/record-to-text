@@ -41,6 +41,9 @@ final class AppViewModel: ObservableObject {
     @Published var returningToRow: UUID?
     @Published private(set) var jobPersistenceError: String? { didSet { refreshQueueSleep() } }
 
+    @Published var pendingCloudDeletions: [CloudCleanupLedger.Entry] = []
+    var pendingCloudDeletionCount: Int { pendingCloudDeletions.count }
+    @Published var isRetryingCloudDeletions = false
     let queueScheduler: QueueSchedulerController
     let credentialProbe: CredentialProbeController
     let openAIBatch: OpenAIBatchController
@@ -138,6 +141,8 @@ final class AppViewModel: ObservableObject {
         Task { [weak self] in
             self?.localModel.refreshSelectedModelCacheStatus()
             self?.recoveryCleanup.runRecoveryScan(presentIfNonEmpty: true)
+            await self?.waitForCredentialLoading()
+            await self?.retryPendingCloudDeletions()
         }
     }
 
@@ -267,6 +272,7 @@ final class AppViewModel: ObservableObject {
     func cancelNetworkPausedJob(_ id: UUID) { queueScheduler.cancelNetworkPausedJob(id) }
     func resumeLocalQwenJobFromCheckpoint(_ requestedID: UUID) { queueScheduler.resumeLocalQwenJobFromCheckpoint(requestedID) }
     func splitQueuedAudioFileInHalf(_ id: UUID, autoStart: Bool = true) { queueScheduler.splitQueuedAudioFileInHalf(id, autoStart: autoStart) }
+    func apply(_ update: PipelineUpdate, to jobID: UUID) { queueScheduler.apply(update, to: jobID) }
     func acceptCompletedResult(_ result: PipelineResult, id: UUID) async -> Bool { await queueScheduler.acceptCompletedResult(result, id: id) }
     func retryRecentJob(_ summary: RecentJobSummary) {
         guard !recoveryCleanup.isUnsuccessfulCleanupRunning else { return }

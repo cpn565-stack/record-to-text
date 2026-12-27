@@ -31,21 +31,21 @@ public enum GeminiSSEError: LocalizedError, Equatable, Sendable {
     public var errorDescription: String? {
         switch self {
         case .invalidUTF8:
-            return "Vertex AI 串流包含無效的 UTF-8 位元組。"
+            return "Gemini 串流包含無效的 UTF-8 位元組。"
         case .invalidEventJSON:
-            return "Vertex AI 串流事件無法解讀為有效 JSON。"
+            return "Gemini 串流事件無法解讀為有效 JSON。"
         case .incompleteEventAtEOF:
-            return "Vertex AI 串流在未結束的 SSE 事件處中斷。"
+            return "Gemini 串流在未結束的 SSE 事件處中斷。"
         case let .contradictoryFinishReason(first, second):
-            return "Vertex AI 串流回報互相矛盾的終止原因（\(first) 與 \(second)）。"
+            return "Gemini 串流回報互相矛盾的終止原因（\(first) 與 \(second)）。"
         case let .textAfterFinishReason(reason):
-            return "Vertex AI 串流在回報終止（\(reason)）後仍輸出非空文字。"
+            return "Gemini 串流在回報終止（\(reason)）後仍輸出非空文字。"
         case let .singleEventTooLarge(limitBytes):
-            return "Vertex AI 單一串流事件超過保護上限（\(limitBytes) bytes）。"
+            return "Gemini 單一串流事件超過保護上限（\(limitBytes) bytes）。"
         case let .totalResponseTooLarge(limitBytes):
-            return "Vertex AI 串流回應總量超過保護上限（\(limitBytes) bytes）。"
+            return "Gemini 串流回應總量超過保護上限（\(limitBytes) bytes）。"
         case let .publishableTextTooLarge(limitBytes):
-            return "Vertex AI 串流累積文字超過保護上限（\(limitBytes) bytes）。"
+            return "Gemini 串流累積文字超過保護上限（\(limitBytes) bytes）。"
         }
     }
 }

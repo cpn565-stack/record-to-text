@@ -99,14 +99,15 @@ public enum AtomicFileWriter {
         try writeText(text, to: destination, replaceExisting: true)
     }
 
-    public static func writeTextNew(_ text: String, to destination: URL) throws {
-        try writeText(text, to: destination, replaceExisting: false)
+    public static func writeTextNew(_ text: String, to destination: URL, createParent: Bool = true) throws {
+        try writeText(text, to: destination, replaceExisting: false, createParent: createParent)
     }
 
     private static func writeText(
         _ text: String,
         to destination: URL,
-        replaceExisting: Bool
+        replaceExisting: Bool,
+        createParent: Bool = true
     ) throws {
         var normalized = text
             .replacingOccurrences(of: "\r\n", with: "\n")
@@ -119,6 +120,6 @@ public enum AtomicFileWriter {
         guard let data = normalized.data(using: .utf8) else {
             throw CocoaError(.fileWriteInapplicableStringEncoding)
         }
-        try write(data, to: destination, replaceExisting: replaceExisting)
+        try write(data, to: destination, replaceExisting: replaceExisting, createParent: createParent)
     }
 }

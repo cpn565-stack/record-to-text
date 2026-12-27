@@ -50,20 +50,20 @@ final class GeminiThinkingPreferencesTests: XCTestCase {
         }
     }
 
-    func testHydrogenQuickChoicesDefaultToXHighOnBothBackends() throws {
+    func testHydrogenQuickChoicesDefaultToHighOnBothBackends() throws {
         let initial = AppSettings(defaultOutputDirectory: "/tmp/output")
         for choice in [QuickTranscriptionChoice.aiStudioGemini4Hydrogen, .vertexGemini4Hydrogen] {
             let settings = choice.applying(to: initial)
             let restored = try roundTrip(settings)
             XCTAssertTrue(choice.matches(restored))
             XCTAssertEqual(restored.selectedGeminiModelID, "gemini-4-hydrogen")
-            XCTAssertEqual(restored.geminiThinkingLevel, .xhigh)
+            XCTAssertEqual(restored.geminiThinkingLevel, .high)
             XCTAssertEqual(restored.defaultOutputDirectory, initial.defaultOutputDirectory)
             XCTAssertEqual(restored.vertexAIIncludeSummary, initial.vertexAIIncludeSummary)
         }
         XCTAssertTrue(GeminiModelDescriptor.presetModels.contains { $0.id == "gemini-4-hydrogen" })
-        XCTAssertEqual(GoogleAIStudioBackend.Configuration(modelID: "gemini-4-hydrogen").thinkingLevel, .xhigh)
-        XCTAssertEqual(VertexAIGeminiBackend.Configuration(modelID: "gemini-4-hydrogen").thinkingLevel, .xhigh)
+        XCTAssertEqual(GoogleAIStudioBackend.Configuration(modelID: "gemini-4-hydrogen").thinkingLevel, .high)
+        XCTAssertEqual(VertexAIGeminiBackend.Configuration(modelID: "gemini-4-hydrogen").thinkingLevel, .high)
     }
 
     func testCarbonDefaultsToMediumEvenWhenLegacyGlobalDefaultWasHigh() throws {
@@ -85,7 +85,7 @@ final class GeminiThinkingPreferencesTests: XCTestCase {
             XCTAssertEqual(settings.geminiThinkingLevel, .medium)
         }
         settings = QuickTranscriptionChoice.aiStudioGemini4Hydrogen.applying(to: settings)
-        XCTAssertEqual(settings.geminiThinkingLevel, .xhigh)
+        XCTAssertEqual(settings.geminiThinkingLevel, .high)
         settings.geminiThinkingLevel = .low
         settings = try roundTrip(settings)
         settings = QuickTranscriptionChoice.vertexGemini4Carbon.applying(to: settings)
@@ -100,7 +100,7 @@ final class GeminiThinkingPreferencesTests: XCTestCase {
                 to: AppSettings(defaultOutputDirectory: "/tmp/output"))
             settings.geminiThinkingLevel = .low
             settings = QuickTranscriptionChoice.vertexGemini4Hydrogen.applying(to: settings)
-            XCTAssertEqual(settings.geminiThinkingLevel, .xhigh)
+            XCTAssertEqual(settings.geminiThinkingLevel, .high)
             settings.geminiThinkingLevel = level
             settings = try roundTrip(settings)
             settings = QuickTranscriptionChoice.vertexGemini4Carbon.applying(to: settings)
@@ -139,9 +139,9 @@ final class GeminiThinkingPreferencesTests: XCTestCase {
             outputDirectory: "/tmp/output", keepRawTranscript: false)
         let snapshot = original.withEngineSettings(settings)
         let restored = try JSONDecoder().decode(JobSnapshot.self, from: JSONEncoder().encode(snapshot))
-        XCTAssertEqual(restored.geminiThinkingLevel, .xhigh)
+        XCTAssertEqual(restored.geminiThinkingLevel, .high)
         settings.geminiThinkingLevel = .low
-        XCTAssertEqual(settings.applyingRuntimeConfiguration(from: restored).geminiThinkingLevel, .xhigh)
+        XCTAssertEqual(settings.applyingRuntimeConfiguration(from: restored).geminiThinkingLevel, .high)
         XCTAssertEqual(settings.geminiThinkingLevel, .low)
         XCTAssertEqual(snapshot.withEngineSettings(settings).geminiThinkingLevel, .low)
 

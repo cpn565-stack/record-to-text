@@ -349,7 +349,15 @@ struct GeminiCoreClient<Failure: GeminiCoreBackendError>: @unchecked Sendable {
                     protocolClasses: protocolClasses, timeoutSeconds: 10)
                 defer { cleanupSession.finishTasksAndInvalidate() }
                 let cleanupBudget = CloudSegmentBudget(limit: .seconds(15))
-                _ = try? await cleanupBudget.withDeadline(stage: "cleanup") { await operation(cleanupSession) }
+                do {
+                    if let failure = try await cleanupBudget.withDeadline(stage: "cleanup", operation: { await operation(cleanupSession) }) {
+                        logger?("cleanupWarning", "\(warningPrefix)（\(failure.logCodeSummary)）。可在設定查看待刪清單。")
+                    } else {
+                        logger?("cleanupFinished", "")
+                    }
+                } catch {
+                    logger?("cleanupWarning", "\(warningPrefix)（逾時）。可在設定查看待刪清單。")
+                }
             }
             return
         }
@@ -378,7 +386,7 @@ struct GeminiCoreClient<Failure: GeminiCoreBackendError>: @unchecked Sendable {
             if http.statusCode == 401, let fresh = await refreshAuthOn401?(), let retried = try await send(fresh) {
                 http = retried
             }
-            if [200, 204, 404].contains(http.statusCode) { return nil }
+            if [200, 204, 404, 410].contains(http.statusCode) { return nil }
             return CloudFailureDiagnostic.http(http.statusCode, stage: .cleanup)
         } catch {
             return CloudFailureDiagnostic.classify(error, stage: .cleanup)

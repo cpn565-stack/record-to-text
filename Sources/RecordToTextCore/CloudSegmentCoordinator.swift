@@ -16,6 +16,8 @@ struct CloudPipelineRequest {
 /// safety-block handling, OpenCC conversion, turn-index persistence, and publication.
 struct CloudSegmentCoordinator {
     let paths: ApplicationPaths
+    let ffmpeg: URL
+    let runner: ProcessRunner
     let probeService: AudioProbeService
     let ffmpegService: FFmpegService
     let silenceDetectionService: any SilenceDetectionServicing
@@ -26,7 +28,7 @@ struct CloudSegmentCoordinator {
     let cloudAdaptiveMinimumChildDuration: TimeInterval
     let registerActiveNetwork: (UUID, CloudNetworkRecoveryContext?) -> Void
 
-    private struct RunState {
+    struct RunState {
         let request: CloudPipelineRequest
         let serviceDisplay: String
         let modelDisplay: String
@@ -49,7 +51,7 @@ struct CloudSegmentCoordinator {
         let resumed: Bool
     }
 
-    private struct SegmentAttempt {
+    struct SegmentAttempt {
         let record: AudioSegmentRecord
         let totalSegments: Int
         let rootID: UUID
@@ -261,6 +263,15 @@ struct CloudSegmentCoordinator {
             try? OutputPublicationStore.writeSegmentManifest(state.segmentManifest, to: state.segmentManifestURL)
         }
         do {
+            let source = state.request.sourceURL, record = attempt.record
+            let silent = try await attempt.budget.withDeadline(stage: "silence") {
+                try await SilenceDetectionService.confirmsSilence(source: source, record: record, ffmpeg: ffmpeg, runner: runner)
+            }
+            if silent {
+                try commitSilence(attempt: attempt, state: &state, update: update)
+                zeroBasedIndex += 1
+                return
+            }
             try await SilenceAwareSegmentPlanner.prepareCloudSegmentAudio(
                 record: attempt.record, totalSegments: attempt.totalSegments, baseProgress: attempt.baseProgress,
                 job: job, sourceURL: state.request.sourceURL, metadata: state.request.metadata,
@@ -310,67 +321,6 @@ struct CloudSegmentCoordinator {
                 zeroBasedIndex += 1
             }
         }
-    }
-
-    private func commitSegmentResult(
-        _ result: CloudTranscriptionResult,
-        attempt: SegmentAttempt,
-        state: inout RunState,
-        update: (PipelineUpdate) -> Void
-    ) throws {
-        let record = attempt.record
-        let segmentIndex = record.segmentIndex
-        let idx = segmentIndex - 1
-        let transcriptURL = URL(fileURLWithPath: record.outputPath)
-        try attempt.budget.checkRemaining(stage: "validate")
-        let contractText = try OutputContractValidator.validate(
-            text: result.text, path: transcriptURL.path,
-            canonicalPrompt: state.validationPrompt, terms: state.validationTerms,
-            recordingContextBlock: state.validationContext
-        )
-        let checked = state.openAI
-            ? TranscriptTimestampResult(text: contractText, review: result.timestampReview ?? .init(disposition: .unchanged, issues: []))
-            : TranscriptTimestampValidator.validate(text: contractText, startSeconds: record.startSeconds, endSeconds: record.endSeconds)
-        state.segmentManifest.segments[idx].diagnostic = attempt.diagnosticCollector.snapshot(
-            start: record.startSeconds, end: record.endSeconds, outcome: .completed,
-            preparation: attempt.preparationSeconds, cloud: attempt.cloudSeconds, review: checked.review
-        )
-        if checked.review.needsReview {
-            update(.warning(code: "timestamp_review", message: "第 \(segmentIndex) 段的段內時間待核對；全文保留，已改標實際音訊範圍。"))
-        } else if checked.review.disposition == .boundsCorrected {
-            update(.log(level: "info", message: "第 \(segmentIndex) 段的時間標記已校正至實際音訊起訖。"))
-        }
-        if !state.openAI {
-            state.speakerRoster.observe(transcript: checked.text, segmentIndex: segmentIndex, knownTerms: state.request.job.snapshot.terms)
-        }
-        try attempt.budget.commit {
-            try AtomicFileWriter.writeText(checked.text, to: transcriptURL)
-            state.segmentManifest.segments[idx].transcriptHash = try FileIntegrity.sha256(of: transcriptURL)
-            if let segmentTurns = result.astraTurns {
-                guard segmentTurns.isValid(for: checked.text) else { throw OpenAIError.invalid }
-                let turnsURL = state.segmentManifest.segments[idx].turnsPath.map { URL(fileURLWithPath: $0) }
-                    ?? state.segmentsDirectory.appendingPathComponent(String(format: "segment-%04d.turns.json", segmentIndex))
-                try OutputPublicationStore.writePrivateJSON(segmentTurns, to: turnsURL)
-                state.segmentManifest.segments[idx].turnsPath = turnsURL.path
-                state.segmentManifest.segments[idx].turnsHash = try FileIntegrity.sha256(of: turnsURL)
-            } else {
-                state.segmentManifest.segments[idx].turnsPath = nil
-                state.segmentManifest.segments[idx].turnsHash = nil
-            }
-            let absorbed = state.pendingDiscardedByRoot.removeValue(forKey: attempt.rootID)
-            state.segmentManifest.segments[idx].cloudMetadata = result.metadata.withDiscardedTruncatedEntries(absorbed)
-            state.segmentManifest.pendingDiscardedByRoot = CloudBudgetContext.encodedPendingDiscarded(state.pendingDiscardedByRoot)
-            state.segmentManifest.speakerRoster = state.speakerRoster
-            try state.segmentManifest.mark(segmentIndex: segmentIndex, status: .completed, completedEventCount: 1)
-            try OutputPublicationStore.writeSegmentManifest(state.segmentManifest, to: state.segmentManifestURL)
-        }
-        CloudFailureDiagnostic.emitCloudMetadataLog(result.metadata, segmentIndex: segmentIndex, segmentCount: attempt.totalSegments, update: update)
-        let checkpointStatus = NSError(
-            domain: "RecordToText.CloudCheckpoint", code: 0,
-            userInfo: [NSLocalizedDescriptionKey: "工作仍在進行；此檔為已完成片段的自動檢查點。"]
-        )
-        try OutputPublicationStore.writePartialTranscript(from: state.segmentManifestURL, error: checkpointStatus, to: state.request.workingDirectory)
-        update(.progress(current: attempt.maxProgress, total: 100, unit: "percent|\(segmentIndex)|\(attempt.totalSegments)"))
     }
 
     private func splitTruncatedSegment(
@@ -529,15 +479,17 @@ struct CloudSegmentCoordinator {
         let job = state.request.job
         let mergeableSegments = try state.segmentManifest.validatedSegmentsAllowingSafetyBlocks()
         let blockedSegments = mergeableSegments.filter { $0.status == .blockedBySafety }
+        let hasGaps = !blockedSegments.isEmpty || mergeableSegments.contains { $0.diagnostic?.timestampReview?.suspectsOmission == true }
         let completedSegmentTexts = try mergeableSegments.map { record -> String in
             if record.status == .blockedBySafety { return Self.cloudSafetyGapMarker(for: record) }
+            if let marker = record.diagnostic?.silenceMarker { return marker }
             return try OutputContractValidator.readTranscript(
                 at: URL(fileURLWithPath: record.outputPath), canonicalPrompt: state.validationPrompt,
                 terms: state.validationTerms, recordingContextBlock: state.validationContext
             )
         }
-        guard mergeableSegments.contains(where: { $0.status == .completed || $0.status == .completedWithGaps }),
-              completedSegmentTexts.contains(where: TranscriptBody.containsSpeech)
+        let allSilent = !mergeableSegments.isEmpty && mergeableSegments.allSatisfy { $0.diagnostic?.silenceMarker != nil }
+        guard allSilent || completedSegmentTexts.contains(where: TranscriptBody.containsSpeech)
         else { throw LocalMergeError.noSpeechContent }
 
         var segmentMetadata = mergeableSegments.compactMap(\.cloudMetadata)
@@ -566,7 +518,9 @@ struct CloudSegmentCoordinator {
             postprocessingSeconds: postprocessingStart.duration(to: .now).secondsValue,
             failureHistory: state.failureHistory.snapshot()
         )
-        _ = try await LocalSourceVerification.confirmUnchanged(sourceURL: job.sourceURL, expectedSHA256: state.verified.sha256)
+        if try await !LocalSourceVerification.confirmNotReplaced(sourceURL: job.sourceURL, expectedSHA256: state.verified.sha256) {
+            update(OutputPublicationStore.sourceUnavailableWarning)
+        }
         let evidence = TranscriptEvidence(source: state.verified, text: finalTranscribedText, job: job, duration: state.request.metadata.duration)
         try Task.checkCancellation()
         AstraTurnIndexStore(paths: paths).saveIfMatching(turnIndex, evidence: evidence, update: update)
@@ -574,11 +528,11 @@ struct CloudSegmentCoordinator {
         let finalOutputURL = try OutputPublicationStore(paths: paths).writeUniqueText(
             finalTranscribedText, sourceURL: job.sourceURL, directory: state.request.outputDirectory,
             suffix: OutputPublicationStore.outputSuffix(job.snapshot.outputFilenameSuffix, sourceSlice: job.sourceSlice),
-            publicationJob: job,
+            publicationJob: job, update: update,
             publicationResult: {
                 PipelineResult(
                     outputURL: $0, rawOutputURL: nil, duration: Date().timeIntervalSince(state.request.startedAt),
-                    containsSkippedAudio: !blockedSegments.isEmpty, cloudSegmentMetadata: segmentMetadata,
+                    containsSkippedAudio: hasGaps, cloudSegmentMetadata: segmentMetadata,
                     incompleteCloudSegmentIndices: blockedIndices, recoveryDirectory: gapRecoveryDirectory,
                     cloudDiagnostics: cloudDiagnostics, evidence: evidence
                 )
@@ -586,7 +540,7 @@ struct CloudSegmentCoordinator {
         )
         return PipelineResult(
             outputURL: finalOutputURL, rawOutputURL: nil, duration: Date().timeIntervalSince(state.request.startedAt),
-            containsSkippedAudio: !blockedSegments.isEmpty, cloudSegmentMetadata: segmentMetadata,
+            containsSkippedAudio: hasGaps, cloudSegmentMetadata: segmentMetadata,
             incompleteCloudSegmentIndices: blockedIndices, recoveryDirectory: gapRecoveryDirectory,
             cloudDiagnostics: cloudDiagnostics, evidence: evidence
         )

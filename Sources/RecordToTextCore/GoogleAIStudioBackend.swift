@@ -111,6 +111,7 @@ public final class GoogleAIStudioBackend: @unchecked Sendable {
 
     private typealias CoreClient = GeminiCoreClient<GoogleAIStudioError>
     private let core: CoreClient
+    private let cleanupLedger: CloudCleanupLedger?
     private let lock = NSLock()
     private var config: Configuration
 
@@ -120,8 +121,10 @@ public final class GoogleAIStudioBackend: @unchecked Sendable {
         networkEnvironment: CloudNetworkEnvironment = .init(),
         urlSession: URLSession = GeminiTransportHelper.makeEphemeralRetrySession(),
         configuration: Configuration = .default,
-        streamingLimits: GeminiStreamingLimits = .default
+        streamingLimits: GeminiStreamingLimits = .default,
+        cleanupLedger: CloudCleanupLedger? = nil
     ) {
+        self.cleanupLedger = cleanupLedger
         self.core = CoreClient(
             urlSession: urlSession, networkEnvironment: networkEnvironment,
             streamingLimits: streamingLimits, backendType: .googleAIStudio,
@@ -220,7 +223,9 @@ public final class GoogleAIStudioBackend: @unchecked Sendable {
             },
             isRemoteMissing: { apiKey, fileName, redactedLogger in
                 let (_, response) = try await self.remoteFileMetadata(name: fileName, apiKey: apiKey, logger: redactedLogger)
-                return [404, 410].contains(response.statusCode)
+                guard [404, 410].contains(response.statusCode) else { return false }
+                self.cleanupLedger?.remove(bucket: "", objectName: fileName)
+                return true
             },
             cleanupAudio: { apiKey, prepared, redactedLogger in
                 guard let fileName = prepared.remote else { return }
@@ -341,13 +346,18 @@ public final class GoogleAIStudioBackend: @unchecked Sendable {
             workingDirectory: workingDirectory, tempPrefix: "aistudio_audio"
         ) { uploadSourceURL, hashedData in
             let byteCount = hashedData.count
-            let expectedHash = Data(SHA256.hash(data: hashedData)).base64EncodedString()
+            let expectedHash = Data(SHA256.hash(data: hashedData))
             let requestedName = "files/" + UUID().uuidString.lowercased()
             let makeRequest = {
                 try await self.startFilesUpload(
                     apiKey: apiKey, name: requestedName, byteCount: byteCount, mimeType: mimeType, logger: logger)
             }
             let uploadRequest = try await makeRequest()
+            do {
+                try cleanupLedger?.add(bucket: "", objectName: requestedName)
+            } catch {
+                logger?("warning", "無法登記 Files API 暫存錄音，若刪除失敗將不會自動補刪。")
+            }
             let (uploadData, uploadResponse) = try await GeminiTransportHelper.budgetedUpload(
                 session: core.urlSession, request: uploadRequest, fileURL: uploadSourceURL,
                 stage: .upload, responseMode: .unaryJSON,
@@ -359,14 +369,14 @@ public final class GoogleAIStudioBackend: @unchecked Sendable {
                           let file = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                           file["name"] as? String == requestedName,
                           file["sizeBytes"] as? String == String(byteCount),
-                          file["sha256Hash"] as? String == expectedHash else { return nil }
+                          Self.matchesFileHash(file["sha256Hash"] as? String, expected: expectedHash) else { return nil }
                     return (try JSONSerialization.data(withJSONObject: ["file": file]), response)
                 },
                 restartUpload: makeRequest)
             guard let uploadHTTP = uploadResponse as? HTTPURLResponse else {
                 throw GoogleAIStudioError.invalidJSONResponse
             }
-            let finished = try await finishFilesUpload(data: uploadData, response: uploadHTTP, apiKey: apiKey, logger: logger)
+            let finished = try await finishFilesUpload(data: uploadData, response: uploadHTTP, requestedName: requestedName, apiKey: apiKey, logger: logger)
             return (finished.fileUri, finished.fileName, byteCount)
         }
     }
@@ -426,7 +436,7 @@ public final class GoogleAIStudioBackend: @unchecked Sendable {
     }
 
     private func finishFilesUpload(
-        data uploadData: Data, response uploadHTTP: HTTPURLResponse, apiKey: String, logger: CoreClient.Logger?
+        data uploadData: Data, response uploadHTTP: HTTPURLResponse, requestedName: String, apiKey: String, logger: CoreClient.Logger?
     ) async throws -> (fileUri: String, fileName: String) {
         guard uploadHTTP.statusCode == 200 else { throw CloudHTTPFailure(status: uploadHTTP.statusCode, stage: .upload) }
         guard let json = try? JSONSerialization.jsonObject(with: uploadData) as? [String: Any],
@@ -435,6 +445,14 @@ public final class GoogleAIStudioBackend: @unchecked Sendable {
             throw GoogleAIStudioError.fileUploadFailed("無法解析 Files API 回傳結構")
         }
         let fileName = try Self.validateRemoteFileName(rawFileName)
+        if fileName != requestedName {
+            do {
+                try cleanupLedger?.add(bucket: "", objectName: fileName)
+                cleanupLedger?.remove(bucket: "", objectName: requestedName)
+            } catch {
+                logger?("warning", "無法更新 Files API 暫存錄音的待刪紀錄。")
+            }
+        }
 
         do {
             guard let fileUri = fileObj["uri"] as? String else {
@@ -472,6 +490,22 @@ public final class GoogleAIStudioBackend: @unchecked Sendable {
         }
     }
 
+    static func matchesFileHash(_ encoded: String?, expected: Data) -> Bool {
+        guard expected.count == 32, let encoded, encoded.utf8.count <= 88,
+              let bytes = Data(base64Encoded: encoded) else { return false }
+        if bytes.count == 32 { return bytes == expected }
+        guard bytes.count == 64, let hex = String(data: bytes, encoding: .ascii) else { return false }
+        return hex.lowercased() == expected.map { String(format: "%02x", $0) }.joined()
+    }
+
+    public func retryPendingDeletions(before cutoff: Date) async {
+        guard let key = try? validatedAPIKey(getConfiguration().apiKey) else { return }
+        for entry in (cleanupLedger?.entries(before: cutoff) ?? []).lazy.filter(\.isStudio).prefix(25) {
+            guard !Task.isCancelled else { return }
+            _ = await deleteRemoteFile(fileName: entry.objectName, apiKey: key)
+        }
+    }
+
     private func deleteRemoteFileShielded(fileName: String, apiKey: String, logger: CoreClient.Logger?) async {
         await core.runShieldedCleanup(warningPrefix: "清理 Files API 暫存檔未完成", logger: logger) { [self] overrideSession in
             await self.deleteRemoteFile(fileName: fileName, apiKey: apiKey, session: overrideSession)
@@ -486,8 +520,10 @@ public final class GoogleAIStudioBackend: @unchecked Sendable {
               let deleteURL = URL(string: "https://generativelanguage.googleapis.com/v1beta/\(validatedName)") else {
             return CloudFailureDiagnostic(category: .invalidResponse, stage: .cleanup)
         }
-        return await core.sendDeleteCleanup(
+        let failure = await core.sendDeleteCleanup(
             overrideSession: session, url: deleteURL, authHeaderName: "x-goog-api-key", authHeaderValue: apiKey)
+        if failure == nil { cleanupLedger?.remove(bucket: "", objectName: fileName) }
+        return failure
     }
 
     func buildSystemInstruction() -> String { GeminiTranscriptPrompt.systemInstruction }

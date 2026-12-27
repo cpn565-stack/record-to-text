@@ -40,7 +40,8 @@ enum GeminiGenerationRetry {
             throw CancellationError()
         } catch {
             guard fallbackPolicy == .flashOnly,
-                  preferredModelID.contains("3.7") || preferredModelID.contains("3.8"),
+                  preferredModelID.hasPrefix("gemini-3.7") || preferredModelID.hasPrefix("gemini-3.8") ||
+                    preferredModelID.hasPrefix("gemini-4-"),
                   isRetryableServerFailure(error) else { throw error }
             let model = "gemini-3.6-flash"
             let reason = error.localizedDescription
@@ -107,7 +108,8 @@ enum GeminiGenerationRetry {
                         continue
                     }
                     guard let retry else { throw error }
-                    guard attempt < policy.maximumAttempts, quota.count < policy.maximumAttempts else {
+                    let emptyResponses = retry.reason == .emptyResponse ? quota.recordEmptyResponse() : 0
+                    guard emptyResponses < 2, attempt < policy.maximumAttempts, quota.count < policy.maximumAttempts else {
                         if retry.reason == .emptyResponse {
                             let exhausted = CloudEmptyResponseExhausted(sendCount: max(attempt, quota.count))
                             logger?("warning", exhausted.localizedDescription)

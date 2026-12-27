@@ -412,9 +412,9 @@ struct LocalQwenPipeline {
         context.currentStage.set(.writingOutput)
         update(.stage(.writingOutput))
         if let localPreparation {
-            _ = try await LocalSourceVerification.confirmUnchanged(
+            if try await !LocalSourceVerification.confirmNotReplaced(
                 sourceURL: context.sourceURL, expectedSHA256: localPreparation.sourceFacts.sha256
-            )
+            ) { update(OutputPublicationStore.sourceUnavailableWarning) }
         }
         let convertedText = try OutputContractValidator.readTranscript(at: context.convertedTranscriptURL)
         let localSource = try localPreparation.map { RecordingID($0.sourceFacts) } ?? RecordingID(checking: context.sourceURL)
@@ -424,7 +424,7 @@ struct LocalQwenPipeline {
         let finalOutputURL = try publicationStore.writeUniqueText(
             convertedText, sourceURL: context.sourceURL, directory: context.outputDirectory,
             suffix: OutputPublicationStore.outputSuffix(context.job.snapshot.outputFilenameSuffix, sourceSlice: context.job.sourceSlice),
-            publicationJob: context.job,
+            publicationJob: context.job, update: update,
             publicationResult: {
                 PipelineResult(
                     outputURL: $0, rawOutputURL: nil, duration: Date().timeIntervalSince(context.startedAt),
@@ -436,7 +436,7 @@ struct LocalQwenPipeline {
 
         let preservedRawURL = publicationStore.writePreservedRawTranscript(
             job: context.job, sourceURL: context.sourceURL, rawTranscriptURL: context.rawTranscriptURL,
-            outputDirectory: context.outputDirectory, update: update
+            outputDirectory: finalOutputURL.deletingLastPathComponent(), update: update
         )
         let completedResult = PipelineResult(
             outputURL: finalOutputURL, rawOutputURL: preservedRawURL,

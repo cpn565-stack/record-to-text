@@ -189,17 +189,19 @@ extension OpenAIClient {
             field("prompt", context)
         }
         append("--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"segment-0001.mp3\"\r\nContent-Type: audio/mpeg\r\n\r\n")
-        body.append(data)
-        append("\r\n--\(boundary)--\r\n")
+        let upload = try OpenAIUpload { file in
+            try file.write(contentsOf: body)
+            try file.write(contentsOf: data)
+            try file.write(contentsOf: Data("\r\n--\(boundary)--\r\n".utf8))
+        }
 
         var req = try request("audio/transcriptions")
         req.setValue("multipart/form-data; boundary=" + boundary, forHTTPHeaderField: "Content-Type")
-        req.httpBody = body
         let reply = try await send(
             req,
             amount: OpenAIPricing.usd(.standard, ms: range.duration),
             budget: budget,
-            limit: 4
+            limit: 4, upload: upload
         )
         guard let json = try? JSONSerialization.jsonObject(with: reply) as? [String: Any],
               json["error"] == nil || json["error"] is NSNull,

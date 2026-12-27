@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public enum HelperInactivityPolicy {
@@ -331,7 +332,9 @@ private final class PersistentASRHelperSession: @unchecked Sendable {
     private var inputPipe: Pipe?
     private var outputPipe: Pipe?
     private var errorPipe: Pipe?
+    private static let maximumLineBytes = 4 * 1024 * 1024
     private var outputBuffer = Data()
+    private var requestID: UUID?
     private var requestContinuation: CheckedContinuation<Void, Error>?
     private var stdoutLineHandler: ((String) -> Bool)?
     private var stderrLineHandler: ((String) -> Void)?
@@ -357,7 +360,9 @@ private final class PersistentASRHelperSession: @unchecked Sendable {
         stdoutLineHandler: @escaping (String) -> Bool,
         stderrLineHandler: @escaping (String) -> Void
     ) async throws {
+        try Task.checkCancellation()
         try startIfNeeded()
+        let id = UUID()
 
         let activity = HelperLivenessMonitor()
         let watchdogTask = Task { [weak self, weak activity] in
@@ -387,6 +392,7 @@ private final class PersistentASRHelperSession: @unchecked Sendable {
                     guard requestContinuation == nil else {
                         return false
                     }
+                    requestID = id
                     requestContinuation = continuation
                     self.stdoutLineHandler = { line in
                         activity.recordActivity()
@@ -412,7 +418,11 @@ private final class PersistentASRHelperSession: @unchecked Sendable {
                     return
                 }
 
-                let input: FileHandle? = lock.withLock { inputPipe?.fileHandleForWriting }
+                if Task.isCancelled {
+                    stop(request: id)
+                    return
+                }
+                let input: FileHandle? = lock.withLock { requestID == id ? inputPipe?.fileHandleForWriting : nil }
                 guard let input else {
                     finishRequest(
                         with: ASRBackendError.helperFailed(
@@ -428,25 +438,23 @@ private final class PersistentASRHelperSession: @unchecked Sendable {
                     try input.write(contentsOf: requestData)
                     try input.write(contentsOf: Data([0x0A]))
                 } catch {
-                    finishRequest(with: error)
+                    stop(request: id, error: error)
                 }
             }
         } onCancel: {
-            self.cancel()
+            self.stop(request: id)
         }
     }
 
-    func cancel() {
-        let currentProcess = lock.withLock { process }
-        guard let currentProcess, currentProcess.isRunning else {
-            return
-        }
-        ProcessTreeTermination.begin(currentProcess)
-    }
-
-    func stop() {
-        let currentProcess = lock.withLock { () -> Process? in
-            let current = process
+    func stop(request id: UUID? = nil, error: Error = CancellationError()) {
+        // Detach the continuation and all old pipe callbacks atomically. A
+        // late cancellation must never terminate a different request.
+        let (old, pending) = lock.withLock { () -> (Process?, CheckedContinuation<Void, Error>?) in
+            guard id == nil || id == requestID else { return (nil, nil) }
+            let old = process
+            let pending = requestContinuation
+            requestContinuation = nil
+            requestID = nil
             process = nil
             outputPipe?.fileHandleForReading.readabilityHandler = nil
             errorPipe?.fileHandleForReading.readabilityHandler = nil
@@ -456,13 +464,10 @@ private final class PersistentASRHelperSession: @unchecked Sendable {
             outputBuffer.removeAll()
             stdoutLineHandler = nil
             stderrLineHandler = nil
-            return current
+            return (old, pending)
         }
-        finishRequest(with: CancellationError())
-        guard let currentProcess, currentProcess.isRunning else {
-            return
-        }
-        ProcessTreeTermination.begin(currentProcess)
+        pending?.resume(throwing: error)
+        if let old, old.isRunning { ProcessTreeTermination.begin(old) }
     }
 
     private func startIfNeeded() throws {
@@ -473,6 +478,9 @@ private final class PersistentASRHelperSession: @unchecked Sendable {
 
         let process = Process()
         let inputPipe = Pipe()
+        guard fcntl(inputPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) != -1 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
         let outputPipe = Pipe()
         let errorPipe = Pipe()
         process.executableURL = runtime.python
@@ -537,10 +545,16 @@ private final class PersistentASRHelperSession: @unchecked Sendable {
             return
         }
 
+        var oversized = false
         let lines: [String] = lock.withLock {
+            guard outputPipe?.fileHandleForReading === handle else { return [] }
             outputBuffer.append(data)
             var lines: [String] = []
             while let newline = outputBuffer.firstIndex(of: 0x0A) {
+                guard newline - outputBuffer.startIndex <= Self.maximumLineBytes else {
+                    oversized = true
+                    break
+                }
                 var line = Data(outputBuffer[..<newline])
                 if line.last == 0x0D {
                     line.removeLast()
@@ -548,11 +562,19 @@ private final class PersistentASRHelperSession: @unchecked Sendable {
                 outputBuffer.removeSubrange(...newline)
                 lines.append(String(decoding: line, as: UTF8.self))
             }
+            if oversized || outputBuffer.count > Self.maximumLineBytes {
+                oversized = true
+                outputBuffer.removeAll()
+            }
             return lines
         }
 
+        if oversized {
+            stop(error: ASRBackendError.helperReported(message: "ASR Helper 單行回應超過 4 MB。", code: "invalid_jsonl"))
+            return
+        }
         for line in lines {
-            let handler = lock.withLock { stdoutLineHandler }
+            let handler = lock.withLock { outputPipe?.fileHandleForReading === handle ? stdoutLineHandler : nil }
             let shouldFinish = handler?(line) ?? false
             if shouldFinish {
                 finishRequest(with: nil)
@@ -579,6 +601,7 @@ private final class PersistentASRHelperSession: @unchecked Sendable {
     private func finishRequest(with error: Error?) {
         let continuation = lock.withLock { () -> CheckedContinuation<Void, Error>? in
             let continuation = requestContinuation
+            requestID = nil
             requestContinuation = nil
             stdoutLineHandler = nil
             stderrLineHandler = nil
@@ -691,16 +714,19 @@ public final class HelperASRBackend {
                     eventHandler: eventHandler
                 )
             } catch let error as ASRBackendError {
-                guard attempt < maximumAttempts,
-                      case .helperTimedOut = error
-                else {
-                    throw error
+                let reason: String
+                switch error {
+                case .helperTimedOut: reason = "長時間未回報"
+                case .helperReported(_, "invalid_jsonl"): reason = "回應格式異常"
+                default: throw error
                 }
                 recyclePersistentSession()
+                try Task.checkCancellation()
+                guard attempt < maximumAttempts else { throw error }
                 eventHandler(
                     HelperEvent(
                         type: "warning",
-                        message: "ASR Helper 長時間未回報，已重啟並嘗試從已完成的內部 chunk checkpoint 接續。",
+                        message: "ASR Helper \(reason)，已重啟並嘗試從已完成的內部 chunk checkpoint 接續。",
                         code: "helper_restarted_from_chunk_checkpoint",
                         recoverable: true
                     )
@@ -739,7 +765,7 @@ public final class HelperASRBackend {
             else {
                 let malformed = HelperEvent(
                     type: "error",
-                    message: ASRBackendError.malformedEvent(line).localizedDescription,
+                    message: "ASR Helper 回傳了無效的 JSONL 事件。",
                     code: "invalid_jsonl",
                     recoverable: false
                 )
@@ -812,7 +838,6 @@ public final class HelperASRBackend {
             persistentSession = nil
             return current
         }
-        oldSession?.cancel()
         oldSession?.stop()
     }
 

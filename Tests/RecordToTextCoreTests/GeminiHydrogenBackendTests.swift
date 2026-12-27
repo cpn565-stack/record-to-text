@@ -85,7 +85,7 @@ final class GeminiHydrogenBackendTests: XCTestCase {
         for vertex in [false, true] {
             for (model, supplied, expected) in [
                 ("gemini-4-neon", Optional<GeminiThinkingLevel>.none, "high"),
-                ("gemini-4-hydrogen", Optional<GeminiThinkingLevel>.none, "xhigh"),
+                ("gemini-4-hydrogen", Optional<GeminiThinkingLevel>.none, "high"),
                 ("gemini-4-carbon", Optional<GeminiThinkingLevel>.none, "medium"),
                 ("gemini-4-carbon", .some(.xhigh), "high")
             ] {
@@ -147,7 +147,7 @@ final class GeminiHydrogenBackendTests: XCTestCase {
     }
 
     func testOptionalVertexSummaryHasThinkingHeadroomAndFiltersThoughts() async throws {
-        for (model, expectedThinking) in [("gemini-4-neon", "high"), ("gemini-4-hydrogen", "xhigh")] {
+        for (model, expectedThinking) in [("gemini-4-neon", "high"), ("gemini-4-hydrogen", "high")] {
             HydrogenURLProtocol.handler = { request in
                 XCTAssertTrue(request.url!.path.hasSuffix("\(model):generateContent"))
                 let body = try contextRequestBody(request)

@@ -121,6 +121,7 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
     private typealias CoreClient = GeminiCoreClient<VertexAIError>
     private var authService: GCloudAuthService
     private let core: CoreClient
+    private let cleanupLedger: GCSCleanupLedger?
     private let lock = NSLock()
     private var config: Configuration
 
@@ -131,8 +132,10 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
         authService: GCloudAuthService = GCloudAuthService(),
         urlSession: URLSession = GeminiTransportHelper.makeEphemeralRetrySession(),
         configuration: Configuration = .default,
-        streamingLimits: GeminiStreamingLimits = .default
+        streamingLimits: GeminiStreamingLimits = .default,
+        cleanupLedger: GCSCleanupLedger? = nil
     ) {
+        self.cleanupLedger = cleanupLedger
         self.authService = authService
         self.core = CoreClient(
             urlSession: urlSession, networkEnvironment: networkEnvironment,
@@ -337,7 +340,9 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
                 let (_, response) = try await self.gcsMetadata(
                     bucket: remote.bucket, objectName: remote.objectName,
                     accessToken: context.tokenBox.value, logger: redactedLogger)
-                return [404, 410].contains(response.statusCode)
+                guard [404, 410].contains(response.statusCode) else { return false }
+                self.cleanupLedger?.remove(bucket: remote.bucket, objectName: remote.objectName)
+                return true
             },
             cleanupAudio: { context, prepared, redactedLogger in
                 guard let remote = prepared.remote else { return }
@@ -435,8 +440,13 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
         logger: CoreClient.Logger?
     ) async throws -> CoreClient.PreparedAudio<RemoteGCSObject> {
         if let bucket, !bucket.isEmpty {
-            let objectName = "record_to_text_\(UUID().uuidString).mp3"
+            let objectName = "\(GCSCleanupLedger.objectPrefix)\(UUID().uuidString).mp3"
             logger?("info", "使用設定的 GCS 儲存貯體串流上傳音訊...")
+            do {
+                try cleanupLedger?.add(bucket: bucket, objectName: objectName)
+            } catch {
+                logger?("warning", "無法登記雲端暫存錄音，若刪除失敗將不會自動補刪。")
+            }
             do {
                 let uploadedBytes = try await uploadToGCS(
                     bucket: bucket, objectName: objectName, audioData: audioData, audioFileURL: audioFileURL,
@@ -542,6 +552,15 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
         }
     }
 
+    public func retryPendingDeletions(before cutoff: Date) async {
+        let auth = lock.withLock { authService }
+        for entry in (cleanupLedger?.entries(before: cutoff) ?? []).lazy.filter({ !$0.isStudio }).prefix(25) {
+            guard !Task.isCancelled, let token = try? await auth.getAccessToken(), !Task.isCancelled else { return }
+            _ = await deleteGCSObject(bucket: entry.bucket, objectName: entry.objectName,
+                                      accessToken: token, authService: auth)
+        }
+    }
+
     internal func deleteGCSObject(
         bucket: String, objectName: String, accessToken: String,
         authService: GCloudAuthService? = nil, session: URLSession? = nil
@@ -552,7 +571,7 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
               let deleteURL = URL(string: "https://storage.googleapis.com/storage/v1/b/\(validatedBucket)/o/\(encodedName)") else {
             return CloudFailureDiagnostic(category: .invalidResponse, stage: .cleanup)
         }
-        return await core.sendDeleteCleanup(
+        let failure = await core.sendDeleteCleanup(
             overrideSession: session, url: deleteURL,
             authHeaderName: "Authorization", authHeaderValue: "Bearer \(accessToken)",
             refreshAuthOn401: authService.map { service in
@@ -562,6 +581,8 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
                     return "Bearer \(refreshed)"
                 }
             })
+        if failure == nil { cleanupLedger?.remove(bucket: bucket, objectName: objectName) }
+        return failure
     }
 
     func buildSystemInstruction() -> String { GeminiTranscriptPrompt.systemInstruction }

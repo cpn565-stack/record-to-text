@@ -19,7 +19,7 @@ public struct OutputPublicationStore: Sendable {
     }
     private func url(_ id: UUID) -> URL { directory.appendingPathComponent("\(id.uuidString).json") }
     public func prepare(job: TranscriptionJob, result: PipelineResult, text: String) throws {
-        try OutputContractValidator.validate(text: text, path: result.outputURL.path)
+        guard result.validatesPublishedText(text) else { throw LocalMergeError.noSpeechContent }
         var normalized = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
         if normalized.unicodeScalars.first?.value == 0xFEFF { normalized.removeFirst() }
         let intent = OutputPublicationIntent(jobID: job.id, sourcePath: job.sourcePath,
@@ -39,10 +39,13 @@ public struct OutputPublicationStore: Sendable {
               let output = try? Data(contentsOf: intent.result.outputURL),
               !output.isEmpty, Self.digest(output) == intent.sha256 else { return nil }
         guard let text = String(data: output, encoding: .utf8),
-              (try? OutputContractValidator.validate(text: text, path: intent.result.outputURL.path)) != nil else { return nil }
+              intent.result.validatesPublishedText(text) else { return nil }
         if let proof = intent.result.evidence {
-            guard proof.outputHash == intent.sha256, proof.contract == job.snapshot.outputContract,
-                  (try? RecordingID(checking: job.sourceURL)) == proof.source else { return nil }
+            guard proof.outputHash == intent.sha256, proof.contract == job.snapshot.outputContract else { return nil }
+            // A moved recording cannot be checked again; a different one is refused.
+            if FileManager.default.fileExists(atPath: job.sourcePath) {
+                guard (try? RecordingID(checking: job.sourceURL)) == proof.source else { return nil }
+            }
         }
         var recovered = job
         recovered.evidence = intent.result.evidence
@@ -57,8 +60,8 @@ public struct OutputPublicationStore: Sendable {
         recovered.failure = nil
         if intent.result.containsSkippedAudio {
             recovered.failure = JobFailure(stage: .completed,
-                userMessage: "已找回完成稿；稿件含未完成音訊的缺口標記。",
-                technicalDetails: "Recovered publication with audio gaps.", recoverable: intent.result.recoveryDirectory != nil,
+                userMessage: "已找回完成稿；" + (intent.result.gapMessage ?? "稿件含未完成音訊的缺口標記。"),
+                technicalDetails: "Recovered publication with audio gaps.", recoverable: intent.result.recoveryDirectory != nil || intent.result.cloudDiagnostics?.omissionNotice != nil,
                 recoveryDirectory: intent.result.recoveryDirectory?.path, partialTranscriptPath: nil)
         }
         recovered.logLines.append("已核對輸出雜湊，找回上次完成但尚未保存工作紀錄的正式稿。")
@@ -110,14 +113,23 @@ public struct OutputPublicationStore: Sendable {
         return "\(base)_第\(sourceSlice.partIndex)-\(sourceSlice.partCount)段"
     }
 
+    static let sourceUnavailableWarning = PipelineUpdate.warning(
+        code: "source_unavailable_at_publish",
+        message: "原始錄音已移動、改名或無法讀取，未能再次核對。逐字稿依開始時的錄音副本完成，已保留轉錄結果。"
+    )
+
     func writeUniqueText(
         _ text: String,
         sourceURL: URL,
         directory: URL,
         suffix: String,
         publicationJob: TranscriptionJob? = nil,
+        update: ((PipelineUpdate) -> Void)? = nil,
         publicationResult: ((URL) -> PipelineResult)? = nil
     ) throws -> URL {
+        var directory = directory
+        let besideSource = publicationJob?.snapshot.outputLocationMode == .sameAsSource
+        var redirected = false
         while true {
             let candidate = OutputNameBuilder.availableOutputURL(
                 sourceURL: sourceURL,
@@ -128,8 +140,24 @@ public struct OutputPublicationStore: Sendable {
                 if let publicationJob, let publicationResult {
                     try prepare(job: publicationJob, result: publicationResult(candidate), text: text)
                 }
-                try AtomicFileWriter.writeTextNew(text, to: candidate)
+                try AtomicFileWriter.writeTextNew(text, to: candidate, createParent: !besideSource && publicationJob != nil)
+                if redirected {
+                    update?(.warning(code: "output_directory_moved",
+                        message: "原錄音資料夾已移動，逐字稿已另存至：\(candidate.path)"))
+                }
                 return candidate
+            } catch AtomicFileWriterError.posix(_, let code) where code == ENOENT && besideSource && !redirected {
+                guard let path = publicationJob?.snapshot.outputDirectory, !path.isEmpty else {
+                    throw CocoaError(.fileNoSuchFile)
+                }
+                let fallback = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
+                let old = directory.standardizedFileURL.path
+                guard fallback.path != old, !fallback.path.hasPrefix(old + "/") else {
+                    throw CocoaError(.fileNoSuchFile)
+                }
+                try FileManager.default.createDirectory(at: fallback, withIntermediateDirectories: true)
+                directory = fallback
+                redirected = true
             } catch AtomicFileWriterError.destinationExists {
                 continue
             }
@@ -202,23 +230,20 @@ public struct OutputPublicationStore: Sendable {
         stage: TranscriptionStage,
         error: Error,
         segmentManifestURL: URL,
-        recoveryDirectory: URL
+        recoveryDirectory: URL,
+        resending: Set<Int> = []
     ) throws -> URL {
+        try CloudCheckpointDirectory.publish(to: recoveryDirectory, jobID: job.id) { staging in
+            try writeCloudCheckpoint(job: job, stage: stage, error: error, segmentManifestURL: segmentManifestURL,
+                                     staging: staging, final: recoveryDirectory, resending: resending)
+        }
+        return recoveryDirectory
+    }
+
+    private static func writeCloudCheckpoint(job: TranscriptionJob, stage: TranscriptionStage, error: Error,
+                                      segmentManifestURL: URL, staging recoveryDirectory: URL, final: URL,
+                                      resending: Set<Int>) throws {
         let fileManager = FileManager.default
-        try fileManager.createDirectory(
-            at: recoveryDirectory,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700]
-        )
-        try fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: recoveryDirectory.path)
-        let staleNormalized = recoveryDirectory.appendingPathComponent(RecoveryScanner.normalizedWAVFileName)
-        if fileManager.fileExists(atPath: staleNormalized.path) {
-            try fileManager.removeItem(at: staleNormalized)
-        }
-        let recoveredPartial = recoveryDirectory.appendingPathComponent(RecoveryScanner.partialTranscriptFileName)
-        if fileManager.fileExists(atPath: recoveredPartial.path) {
-            try fileManager.removeItem(at: recoveredPartial)
-        }
         try writePartialTranscript(from: segmentManifestURL, error: error, to: recoveryDirectory)
 
         let sourceManifest = try JSONDecoder().decode(
@@ -229,19 +254,21 @@ public struct OutputPublicationStore: Sendable {
             RecoveryScanner.segmentsDirectoryName,
             isDirectory: true
         )
-        if fileManager.fileExists(atPath: recoveredSegments.path) {
-            try fileManager.removeItem(at: recoveredSegments)
-        }
         try fileManager.createDirectory(
             at: recoveredSegments,
             withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700]
         )
-        let recoveredRecords = try copyRecoveredCloudSegments(
+        var recoveredRecords = try copyRecoveredCloudSegments(
             from: sourceManifest,
-            to: recoveredSegments,
+            to: recoveredSegments, final: final.appendingPathComponent(RecoveryScanner.segmentsDirectoryName),
             fileManager: fileManager
         )
+        for i in recoveredRecords.indices where resending.contains(recoveredRecords[i].segmentIndex) {
+            recoveredRecords[i].status = .failed
+            recoveredRecords[i].completedEventCount = 0
+            recoveredRecords[i].failureMessage = "可能漏稿"
+        }
         var recoveredManifest = AudioSegmentManifest(
             schemaVersion: sourceManifest.schemaVersion,
             jobID: sourceManifest.jobID,
@@ -262,12 +289,11 @@ public struct OutputPublicationStore: Sendable {
             to: recoveryDirectory.appendingPathComponent(RecoveryScanner.segmentManifestFileName)
         )
         try writeCloudRecoveryMetadata(job: job, stage: stage, error: error, to: recoveryDirectory)
-        return recoveryDirectory
     }
 
     private static func copyRecoveredCloudSegments(
         from sourceManifest: AudioSegmentManifest,
-        to recoveredSegments: URL,
+        to recoveredSegments: URL, final: URL,
         fileManager: FileManager
     ) throws -> [AudioSegmentRecord] {
         // Recovery keeps only completed text; MP3 segments are excluded so
@@ -292,7 +318,7 @@ public struct OutputPublicationStore: Sendable {
                     )
                     try fileManager.copyItem(at: sourceTurns, to: recoveredTurns)
                     try? fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: recoveredTurns.path)
-                    recoveredTurnsPath = recoveredTurns.path
+                    recoveredTurnsPath = final.appendingPathComponent(recoveredTurns.lastPathComponent).path
                     recoveredTurnsHash = sourceTurnsHash
                 }
             }
@@ -302,7 +328,7 @@ public struct OutputPublicationStore: Sendable {
                 startSeconds: sourceRecord.startSeconds,
                 endSeconds: sourceRecord.endSeconds,
                 audioPath: "",
-                outputPath: recoveredTranscript.path,
+                outputPath: final.appendingPathComponent(recoveredTranscript.lastPathComponent).path,
                 status: sourceRecord.status,
                 completedEventCount: sourceRecord.completedEventCount,
                 failureMessage: sourceRecord.failureMessage,
@@ -396,15 +422,17 @@ public struct OutputPublicationStore: Sendable {
         paths: ApplicationPaths,
         update: (PipelineUpdate) -> Void
     ) -> URL? {
-        guard !blockedSegments.isEmpty,
-              mergeableSegments.contains(where: { $0.status == .completed || $0.status == .completedWithGaps })
+        let omissions = mergeableSegments.filter { $0.diagnostic?.timestampReview?.suspectsOmission == true }.map(\.segmentIndex)
+        guard !blockedSegments.isEmpty || !omissions.isEmpty,
+              mergeableSegments.contains(where: { ($0.status == .completed || $0.status == .completedWithGaps)
+                  && $0.diagnostic?.timestampReview?.suspectsOmission != true })
         else { return nil }
         let recoveryDirectory = paths.tempRecovery.appendingPathComponent(job.id.uuidString, isDirectory: true)
         do {
             return try preserveCloudRecoveryData(
                 job: job, stage: .transcribing,
-                error: CloudSafetyGapSummaryError(segmentIndices: blockedSegments.map(\.segmentIndex)),
-                segmentManifestURL: segmentManifestURL, recoveryDirectory: recoveryDirectory
+                error: CloudGapSummaryError(blockedIndices: blockedSegments.map(\.segmentIndex), omissionIndices: omissions),
+                segmentManifestURL: segmentManifestURL, recoveryDirectory: recoveryDirectory, resending: Set(omissions)
             )
         } catch {
             update(.warning(
@@ -413,5 +441,18 @@ public struct OutputPublicationStore: Sendable {
             ))
             return nil
         }
+    }
+}
+
+private struct CloudGapSummaryError: LocalizedError {
+    let blockedIndices: [Int]
+    let omissionIndices: [Int]
+
+    var errorDescription: String? {
+        func labels(_ indices: [Int]) -> String { indices.map(String.init).joined(separator: "、") }
+        var parts: [String] = []
+        if !blockedIndices.isEmpty { parts.append("第 \(labels(blockedIndices)) 段遭 Google 內容安全政策攔截") }
+        if !omissionIndices.isEmpty { parts.append("第 \(labels(omissionIndices)) 段可能漏稿") }
+        return parts.joined(separator: "；") + "；其餘片段已繼續完成。"
     }
 }

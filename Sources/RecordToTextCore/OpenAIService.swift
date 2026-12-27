@@ -107,7 +107,7 @@ public enum OpenAIPricing {
 }
 
 public actor OpenAIAllowance {
-    private var spent: Decimal = 0
+    private(set) var spent: Decimal = 0
     private var counts: [UUID: Int] = [:]
     public let cap: Decimal?
 
@@ -123,6 +123,12 @@ public actor OpenAIAllowance {
         }
         counts[root, default: 0] += 1
         spent += amount
+    }
+
+    /// Monetary reservations and attempt limits are separate. Refunding
+    /// a rejection must never authorize an extra send for an adaptive root.
+    fileprivate func settle(reserved: Decimal, actual: Decimal) {
+        spent += actual - reserved
     }
 }
 
@@ -150,6 +156,16 @@ struct OpenAIResultUnknown: LocalizedError, Sendable {
 
 public protocol OpenAITransport: Sendable {
     func send(_ request: URLRequest) async throws -> OpenAIReply
+    func upload(_ request: URLRequest, fromFile url: URL) async throws -> OpenAIReply
+}
+
+public extension OpenAITransport {
+    // Preserve the request contract for injected transports.
+    func upload(_ request: URLRequest, fromFile url: URL) async throws -> OpenAIReply {
+        var copy = request
+        copy.httpBody = try Data(contentsOf: url, options: .mappedIfSafe)
+        return try await send(copy)
+    }
 }
 
 public final class OfficialTransport: NSObject, OpenAITransport, URLSessionTaskDelegate, @unchecked Sendable {
@@ -423,6 +439,14 @@ public final class OfficialTransport: NSObject, OpenAITransport, URLSessionTaskD
     }
 
     public func send(_ request: URLRequest) async throws -> OpenAIReply {
+        try await perform(request, file: nil)
+    }
+
+    public func upload(_ request: URLRequest, fromFile url: URL) async throws -> OpenAIReply {
+        try await perform(request, file: url)
+    }
+
+    private func perform(_ request: URLRequest, file: URL?) async throws -> OpenAIReply {
         guard Self.allowed(request) else {
             throw OpenAIError.authorization
         }
@@ -431,7 +455,7 @@ public final class OfficialTransport: NSObject, OpenAITransport, URLSessionTaskD
         let started = ContinuousClock.now
         let diagnostics = CloudDiagnosticContext.current
         let isStreaming = request.value(forHTTPHeaderField: "Accept") == "text/event-stream"
-        let task = session.dataTask(with: request)
+        let task: URLSessionDataTask = file.map { session.uploadTask(with: request, fromFile: $0) } ?? session.dataTask(with: request)
         let taskDelegate = DataTaskDelegate(
             expectedURL: request.url,
             isStreamingRequest: isStreaming,
@@ -498,7 +522,8 @@ public struct OpenAIClient: Sendable {
         }
     }
 
-    func send(_ source: URLRequest, amount: Decimal, budget: CloudSegmentBudget, limit: Int) async throws -> Data {
+    func send(_ source: URLRequest, amount: Decimal, budget: CloudSegmentBudget, limit: Int,
+              upload: OpenAIUpload? = nil, astra: AstraRequest? = nil) async throws -> Data {
         for attempt in 0..<limit {
             try Task.checkCancellation()
             var req = source
@@ -507,9 +532,13 @@ public struct OpenAIClient: Sendable {
             req.timeoutInterval = try budget.timeout(limit == 1 ? 180 : 900, stage: stage.rawValue)
             if req.httpMethod == "POST" {
                 try await authorizePost()
+                try Task.checkCancellation()
                 try await allowance.reserve(root: budget.rootSegmentID, amount: amount, limit: limit)
+                if Task.isCancelled {
+                    await allowance.settle(reserved: amount, actual: 0)
+                    throw CancellationError()
+                }
             }
-            try Task.checkCancellation()
             let diagnostics = CloudDiagnosticContext.current
             let attemptID = diagnostics?.requestStarted(stage: stage, responseMode: streaming ? .openAISSE : .unaryJSON)
             let began = ContinuousClock.now
@@ -517,9 +546,14 @@ public struct OpenAIClient: Sendable {
             do {
                 let fixed = req
                 response = try await budget.withDeadline(stage: stage.rawValue) {
-                    try await transport.send(fixed)
+                    if let upload { return try await transport.upload(fixed, fromFile: upload.url) }
+                    return try await transport.send(fixed)
                 }
             } catch {
+                // A timeout or broken stream after POST may still be billed.
+                if stage == .generation, error as? OpenAIError == .authorization {
+                    await allowance.settle(reserved: amount, actual: 0)
+                }
                 try Task.checkCancellation()
                 diagnostics?.updateCurrentAttempt(
                     attemptID: attemptID,
@@ -529,6 +563,14 @@ public struct OpenAIClient: Sendable {
                 if let uncertain = error as? OpenAIResultUnknown { throw uncertain }
                 guard stage == .generation else { throw OpenAIError.unknown }
                 throw OpenAIResultUnknown(diagnostic: .classify(error, stage: stage))
+            }
+            if stage == .generation {
+                if (400...499).contains(response.status), response.status != 408 {
+                    await allowance.settle(reserved: amount, actual: 0)
+                } else if (200...299).contains(response.status), response.body.count <= 4_194_304,
+                          let astra, let actual = astra.reportedCost(response.body) {
+                    await allowance.settle(reserved: amount, actual: actual)
+                }
             }
             try Task.checkCancellation()
             diagnostics?.updateCurrentAttempt(

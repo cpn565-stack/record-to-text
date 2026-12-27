@@ -176,6 +176,9 @@ public enum TranscriptMerger {
         finalizeTranscript: (([String]) async -> (text: String, summaryMetadata: CloudTranscriptionMetadata?))?,
         update: (PipelineUpdate) -> Void
     ) async throws -> (text: String, turnIndex: AstraTurnIndex?) {
+        if !mergeableSegments.isEmpty && mergeableSegments.allSatisfy({ $0.diagnostic?.silenceMarker != nil }) {
+            return (completedSegmentTexts.joined(separator: "\n\n"), nil)
+        }
         let astraTurnSegments = (isAstraDeep && finalizeTranscript == nil && blockedSegments.isEmpty)
             ? try AstraTurns.loadAllSegmentTurns(segments: mergeableSegments, texts: completedSegmentTexts) : nil
         let cloudRawURL = workingDirectory.appendingPathComponent("cloud-merged-raw.txt")

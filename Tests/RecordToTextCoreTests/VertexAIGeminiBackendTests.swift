@@ -113,8 +113,8 @@ final class VertexAIGeminiBackendTests: XCTestCase {
         do {
             _ = try await backend.transcribe(audioData: Data("audio".utf8))
             XCTFail("Empty transcript accepted")
-        } catch let error as CloudEmptyResponseExhausted { XCTAssertEqual(error.sendCount, 4) }
-        XCTAssertEqual(requests, GeminiTransportHelper.RetryPolicy.maximumAttempts)
+        } catch let error as CloudEmptyResponseExhausted { XCTAssertEqual(error.sendCount, 2) }
+        XCTAssertEqual(requests, 2)
     }
 
     func testSafetyAndUnknownFinishReasonsNeverRetryEmptyContent() async throws {

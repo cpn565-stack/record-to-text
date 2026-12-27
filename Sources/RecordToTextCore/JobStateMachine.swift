@@ -67,6 +67,10 @@ public enum JobStateMachine {
         _ update: PipelineUpdate,
         to job: inout TranscriptionJob
     ) -> JobPersistenceCoordinator.Urgency? {
+        if case let .log("cleanupWarning", message) = update, !message.isEmpty {
+            appendLog("警告：" + message, to: &job)
+            return .critical
+        }
         guard !job.stage.isTerminal else { return nil }
         switch update {
         case let .serviceRecovery(recovery):
@@ -120,6 +124,9 @@ public enum JobStateMachine {
         if !result.incompleteCloudSegmentIndices.isEmpty {
             let labels = result.incompleteCloudSegmentIndices.map(String.init).joined(separator: "、")
             job.logLines.append("完成，但第 \(labels) 段遭 Google 安全性攔截；其餘片段已完成。耗時 \(duration)。")
+            if let notice = result.cloudDiagnostics?.omissionNotice { job.logLines.append(notice) }
+        } else if result.containsSkippedAudio, let notice = result.cloudDiagnostics?.omissionNotice {
+            job.logLines.append("完成，但\(notice)耗時 \(duration)。")
         } else if result.containsSkippedAudio {
             job.logLines.append("完成，但有音訊片段因 token 上限跳過；請查看逐字稿中的缺口標記。耗時 \(duration)。")
         } else {
@@ -134,7 +141,7 @@ public enum JobStateMachine {
         for result: PipelineResult,
         fileManager: FileManager
     ) -> JobFailure? {
-        if !result.incompleteCloudSegmentIndices.isEmpty {
+        if !result.incompleteCloudSegmentIndices.isEmpty || (result.containsSkippedAudio && result.cloudDiagnostics?.omissionNotice != nil) {
             let labels = result.incompleteCloudSegmentIndices.map(String.init).joined(separator: "、")
             let recoveryPath = result.recoveryDirectory?.path
             let partialPath = result.recoveryDirectory.flatMap { directory -> String? in
@@ -143,9 +150,9 @@ public enum JobStateMachine {
             }
             return JobFailure(
                 stage: .completed,
-                userMessage: "其餘片段已完成；第 \(labels) 段遭 Google 內容安全政策攔截，已在逐字稿標出缺口。",
-                technicalDetails: "Google safety-blocked segments: \(labels)",
-                recoverable: recoveryPath != nil,
+                userMessage: result.gapMessage ?? "",
+                technicalDetails: labels.isEmpty ? "Transcript headings stop before the audio does." : "Google safety-blocked segments: \(labels)",
+                recoverable: recoveryPath != nil || result.cloudDiagnostics?.omissionNotice != nil,
                 recoveryDirectory: recoveryPath,
                 partialTranscriptPath: partialPath
             )
@@ -320,8 +327,9 @@ public enum JobStateMachine {
 
     public static func verifyCompletedEvidence(_ result: PipelineResult) -> Bool {
         guard let proof = result.evidence else { return true }
-        return (try? FileIntegrity.sha256(of: result.outputURL)) == proof.outputHash
-            && (try? OutputContractValidator.readTranscript(at: result.outputURL)) != nil
+        guard (try? FileIntegrity.sha256(of: result.outputURL)) == proof.outputHash,
+              let text = try? String(contentsOf: result.outputURL, encoding: .utf8) else { return false }
+        return result.validatesPublishedText(text)
     }
 
     public static func buildSplitJobs(

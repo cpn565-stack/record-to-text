@@ -160,7 +160,7 @@ public struct GeminiModelDescriptor: Identifiable, Hashable, Sendable {
         GeminiModelDescriptor(
             id: "gemini-4-hydrogen",
             displayName: "Gemini 4 Hydrogen",
-            note: "支援音訊轉錄與低／中／高／極高思考強度，預設極高。較高強度可能增加耗時及 token 用量，不保證逐字稿更準；費用以 Google 帳單為準。"
+            note: "支援音訊轉錄與低／中／高／極高思考強度，預設高。較高強度可能增加耗時及 token 用量，不保證逐字稿更準；費用以 Google 帳單為準。"
         ),
         GeminiModelDescriptor(
             id: "gemini-4-carbon",
@@ -1102,7 +1102,8 @@ public struct TranscriptionJob: Codable, Equatable, Identifiable, Sendable {
 
     public var hasPendingGapRecovery: Bool {
         stage == .completed && resolvedOutputCompleteness == .hasGaps
-            && failure?.recoverable == true && failure?.recoveryDirectory != nil
+            && failure?.recoverable == true
+            && (failure?.recoveryDirectory != nil || cloudDiagnostics?.omissionNotice != nil)
     }
 
     public init(
@@ -1504,6 +1505,20 @@ public struct PipelineResult: Codable, Equatable, Sendable {
         self.incompleteCloudSegmentIndices = incompleteCloudSegmentIndices
         self.recoveryDirectory = recoveryDirectory
         self.cloudDiagnostics = cloudDiagnostics
+    }
+}
+
+public extension PipelineResult {
+    /// What the published transcript is missing or may be missing.
+    var gapMessage: String? {
+        guard containsSkippedAudio else { return nil }
+        var parts: [String] = []
+        if !incompleteCloudSegmentIndices.isEmpty {
+            let labels = incompleteCloudSegmentIndices.map(String.init).joined(separator: "、")
+            parts.append("其餘片段已完成；第 \(labels) 段遭 Google 內容安全政策攔截，已在逐字稿標出缺口。")
+        }
+        if let omission = cloudDiagnostics?.omissionNotice { parts.append(omission) }
+        return parts.isEmpty ? "稿件含因 token 上限跳過的音訊；請查看逐字稿中的缺口標記。" : parts.joined()
     }
 }
 

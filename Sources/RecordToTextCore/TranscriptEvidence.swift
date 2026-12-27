@@ -107,7 +107,7 @@ public struct CheckpointOrigin: Codable, Equatable, Sendable {
 public enum TranscriptBody {
     // Inspect a copy. A plain date, number or spoken time is content.
     private static let furniture: NSRegularExpression? = try? NSRegularExpression(
-        pattern: #"(?i)^\s*(?:[\[【]\s*\d+:\d\d(?::\d\d)?(?:[.,]\d+)?\s*[-–—~至]\s*\d+:\d\d(?::\d\d)?(?:[.,]\d+)?\s*[\]】]|[\[【](?:第\s*\d+/\d+\s*段未完成｜[^】]+|此處約缺少[^】]+|時間標記提示：[^\]]+|靜音|無語音|缺口|聽不清楚|分段時間)[\]】]|(?:講者|說話者|发言人|發言人|Speaker|S)\s*[A-Za-z0-9甲乙丙丁一二三四]*\s*[:：]|無人說話[。.]?$|未偵測到可辨識語音[。.]?$)\s*"#
+        pattern: #"(?i)^\s*(?:[\[【]\s*\d+:\d\d(?::\d\d)?(?:[.,]\d+)?\s*[-–—~至]\s*\d+:\d\d(?::\d\d)?(?:[.,]\d+)?\s*[\]】]|[\[【](?:第\s*\d+/\d+\s*段未完成｜[^】]+|此處約缺少[^】]+|時間標記提示：[^\]]+|漏稿提示：[^\]]+|靜音|無語音|缺口|聽不清楚|分段時間)[\]】]|(?:講者|說話者|发言人|發言人|Speaker|S)\s*[A-Za-z0-9甲乙丙丁一二三四]*\s*[:：]|無人說話[。.]?$|未偵測到可辨識語音[。.]?$)\s*"#
     )
 
     public static func containsSpeech(_ text: String) -> Bool {

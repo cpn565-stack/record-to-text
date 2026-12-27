@@ -120,6 +120,17 @@ struct AstraRequest: Sendable {
     var inputEstimate: Int { params.count + instructions.utf8.count + format.utf8.count + 256 }
     var reservation: Decimal { OpenAIPricing.usd(.deep, ms: ms, input: inputEstimate, output: maxOutput) }
 
+    func reportedCost(_ data: Data) -> Decimal? {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let usage = AstraResponses.usage(json),
+              let input = usage.promptTokenCount, let output = usage.candidatesTokenCount else { return nil }
+        // Audio is priced by duration. Reasoning is already included in output.
+        let details = (json["usage"] as? [String: Any])?["input_tokens_details"] as? [String: Any]
+        let audio = details?["audio_tokens"] as? Int ?? 0
+        guard (0...input).contains(audio) else { return nil }
+        return OpenAIPricing.usd(.deep, ms: ms, input: input - audio, output: output)
+    }
+
     init(
         _ purpose: Purpose,
         ms: Int,
@@ -181,19 +192,17 @@ extension OpenAIClient {
         let body = try Self.buildResponsesRequestBody(
             audio: audio,
             prefix: prefix,
-            encodedAudioLength: encodedAudioLength,
             specRequest: specRequest,
             formatSpec: spec
         )
         var req = try request("responses")
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-        req.httpBody = body
 
         let data = try await send(
             req,
             amount: specRequest.reservation,
             budget: budget,
-            limit: specRequest.purpose == .transcription ? 4 : 1
+            limit: specRequest.purpose == .transcription ? 4 : 1, upload: body, astra: specRequest
         )
         try Task.checkCancellation()
 
@@ -221,10 +230,9 @@ extension OpenAIClient {
     private static func buildResponsesRequestBody(
         audio: Data,
         prefix: String,
-        encodedAudioLength: Int,
         specRequest: AstraRequest,
         formatSpec: [String: Any]
-    ) throws -> Data {
+    ) throws -> OpenAIUpload {
         let token = "__RTT_AUDIO_\(UUID().uuidString)__"
         let content: [[String: Any]] = [
             ["type": "input_audio", "audio_url": token],
@@ -246,18 +254,17 @@ extension OpenAIClient {
             throw OpenAIError.invalid
         }
 
-        var body = Data()
-        body.reserveCapacity(shell.count - tokenData.count + prefix.utf8.count + encodedAudioLength)
-        body.append(shell[shell.startIndex..<tokenRange.lowerBound])
-        body.append(contentsOf: prefix.utf8)
-
-        var offset = audio.startIndex
-        while offset < audio.endIndex {
-            let end = min(offset + audioBase64ChunkSize, audio.endIndex)
-            body.append(audio[offset..<end].base64EncodedData())
-            offset = end
+        return try OpenAIUpload { file in
+            try file.write(contentsOf: shell[..<tokenRange.lowerBound])
+            try file.write(contentsOf: Data(prefix.utf8))
+            var offset = audio.startIndex
+            while offset < audio.endIndex {
+                try Task.checkCancellation()
+                let end = min(offset + audioBase64ChunkSize, audio.endIndex)
+                try file.write(contentsOf: audio[offset..<end].base64EncodedData())
+                offset = end
+            }
+            try file.write(contentsOf: shell[tokenRange.upperBound...])
         }
-        body.append(shell[tokenRange.upperBound..<shell.endIndex])
-        return body
     }
 }

@@ -27,7 +27,7 @@ final class AppGeminiThinkingTests: XCTestCase {
         XCTAssertEqual(model.jobs.first?.snapshot.geminiThinkingLevel, .xhigh)
 
         model.selectQuickTranscriptionChoice(.aiStudioGemini4Hydrogen)
-        XCTAssertEqual(model.jobs.first?.snapshot.geminiThinkingLevel, .xhigh)
+        XCTAssertEqual(model.jobs.first?.snapshot.geminiThinkingLevel, .high)
         model.setSetting(\.geminiThinkingLevel, to: .medium)
         XCTAssertEqual(model.jobs.first?.snapshot.geminiThinkingLevel, .medium)
 

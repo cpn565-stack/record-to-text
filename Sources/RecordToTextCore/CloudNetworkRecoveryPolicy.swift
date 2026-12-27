@@ -355,6 +355,10 @@ final class CloudRequestAttempts: @unchecked Sendable {
     private let lock = NSLock()
     let stage: CloudDiagnosticStage
     private var sent = 0
+    private var emptyResponses = 0
+    func recordEmptyResponse() -> Int {
+        lock.withLock { emptyResponses += 1; return emptyResponses }
+    }
     init(stage: CloudDiagnosticStage = .generation) { self.stage = stage }
     var count: Int { lock.withLock { sent } }
     func claim() throws {

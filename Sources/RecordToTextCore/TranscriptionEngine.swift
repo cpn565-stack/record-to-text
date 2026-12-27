@@ -168,9 +168,9 @@ public final class TranscriptionEngine {
         self.openCCService = OpenCCService(executableURL: runtime.opencc, runner: runner)
         self.backend = HelperASRBackend(runtime: runtime, paths: paths, runner: runner)
         self.usesCustomGoogleAIStudioBackend = googleAIStudioBackend != nil
-        self.googleAIStudioBackend = googleAIStudioBackend ?? GoogleAIStudioBackend()
+        self.googleAIStudioBackend = googleAIStudioBackend ?? GoogleAIStudioBackend(cleanupLedger: CloudCleanupLedger(paths: paths))
         self.usesCustomVertexAIBackend = vertexAIBackend != nil
-        self.vertexAIBackend = vertexAIBackend ?? VertexAIGeminiBackend(authService: GCloudAuthService(runner: authRunner))
+        self.vertexAIBackend = vertexAIBackend ?? VertexAIGeminiBackend(authService: GCloudAuthService(runner: authRunner), cleanupLedger: CloudCleanupLedger(paths: paths))
         self.sleepPrevention = sleepPrevention
         self.maximumASRSegmentDuration = maximumASRSegmentDuration
         self.cloudAdaptiveMinimumChildDuration = cloudAdaptiveMinimumChildDuration
@@ -230,7 +230,7 @@ public final class TranscriptionEngine {
 
     private var cloudCoordinator: CloudSegmentCoordinator {
         CloudSegmentCoordinator(
-            paths: paths,
+            paths: paths, ffmpeg: runtime.ffmpeg, runner: runner,
             probeService: probeService,
             ffmpegService: ffmpegService,
             silenceDetectionService: silenceDetectionService,
@@ -321,7 +321,11 @@ public final class TranscriptionEngine {
                 )
                 if let persistCompletion { shouldKeepWorkingDirectory = !(await persistCompletion(result)) }
                 if !shouldKeepWorkingDirectory {
-                    update(.log(level: "info", message: result.incompleteCloudSegmentIndices.isEmpty
+                    if result.recoveryDirectory == nil {
+                        do { try CloudCheckpointDirectory.discard(recoveryDirectory, jobID: job.id) }
+                        catch { update(.warning(code: "cloud_checkpoint_cleanup_failed", message: "已完成輸出，復原檢查點尚未清除。")) }
+                    }
+                    update(.log(level: "info", message: !result.containsSkippedAudio
                         ? "轉錄完成！已儲存至：\(result.outputURL.lastPathComponent)"
                         : "其餘片段已完成，未完成片段已在稿件中標記。已儲存至：\(result.outputURL.lastPathComponent)"))
                     update(.stage(.completed))
@@ -447,7 +451,9 @@ public final class TranscriptionEngine {
             )))
         }
         let outputDirectory = try OutputPublicationStore.resolvedOutputDirectory(for: sourceURL, snapshot: job.snapshot)
-        try fileManager.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
+        if job.snapshot.outputLocationMode != .sameAsSource {
+            try fileManager.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
+        }
         if isCloud {
             try probeService.validateCloudDiskSpace(for: metadata, temporaryDirectory: workingDirectory, outputDirectory: outputDirectory)
         }

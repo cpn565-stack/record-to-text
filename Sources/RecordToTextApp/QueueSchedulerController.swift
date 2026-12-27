@@ -474,6 +474,7 @@ final class QueueSchedulerController: ObservableObject {
             catch { host.setJobPersistenceError(error.localizedDescription) }
         }
         activeJobID = nil
+        host.refreshPendingCloudDeletions()
     }
 
     private func handleRunJobError(_ error: Error, id: UUID, openAI: OpenAIExecution?) {
@@ -541,7 +542,10 @@ final class QueueSchedulerController: ObservableObject {
         }
     }
 
-    private func apply(_ update: PipelineUpdate, to jobID: UUID) {
+    func apply(_ update: PipelineUpdate, to jobID: UUID) {
+        if case let .log(level, _) = update, level == "cleanupWarning" || level == "cleanupFinished" {
+            host?.refreshPendingCloudDeletions()
+        }
         if let urgency = mutateJob(jobID, { JobStateMachine.applyUpdate(update, to: &$0) }).flatMap({ $0 }) {
             host?.persistJobs(urgency: urgency)
         }

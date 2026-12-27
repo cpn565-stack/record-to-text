@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import SwiftUI
 import UserNotifications
 
@@ -89,6 +90,11 @@ final class RecordToTextAppDelegate: NSObject, NSApplicationDelegate, UNUserNoti
 @main
 @MainActor
 struct RecordToTextApp: App {
+    init() {
+        // A helper can exit between checking the pipe and writing a request.
+        signal(SIGPIPE, SIG_IGN)
+    }
+
     @NSApplicationDelegateAdaptor(RecordToTextAppDelegate.self)
     private var appDelegate
 

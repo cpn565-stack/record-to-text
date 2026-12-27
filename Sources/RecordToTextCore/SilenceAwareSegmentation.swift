@@ -327,7 +327,7 @@ public enum SilenceAwareSegmentPlanner {
             }
         }
         let preparedMetadata = try await budget.withDeadline(stage: "probe") {
-            try await probeService.probe(audioURL)
+            try await probeService.probe(audioURL, generatedSegment: true)
         }
         guard preparedMetadata.duration <= segmentLimit + 1.0 else {
             throw AudioSegmentationError.segmentOutputTooLong(

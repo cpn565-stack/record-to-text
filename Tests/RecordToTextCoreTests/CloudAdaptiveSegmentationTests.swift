@@ -209,13 +209,13 @@ final class CloudAdaptiveSegmentationTests: XCTestCase {
             configuration: .init(apiKey: "fixture", modelID: "gemini-4-hydrogen"))
         let result = try await backend.transcribeDetailed(audioData: Data("audio".utf8))
         XCTAssertEqual(result.text, "完整逐字稿")
-        XCTAssertEqual(result.metadata.thinkingLevel, .xhigh)
+        XCTAssertEqual(result.metadata.thinkingLevel, .high)
         let request = try XCTUnwrap(transport.recordedGenerateRequests.first)
         XCTAssertEqual(request.url?.path, "/v1beta/models/gemini-4-hydrogen:generateContent")
         let body = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any])
         let generation = try XCTUnwrap(body["generationConfig"] as? [String: Any])
         XCTAssertEqual(generation["maxOutputTokens"] as? Int, 65_536)
-        XCTAssertEqual((generation["thinkingConfig"] as? [String: String])?["thinkingLevel"], "xhigh")
+        XCTAssertEqual((generation["thinkingConfig"] as? [String: String])?["thinkingLevel"], "high")
         let content = try XCTUnwrap((body["contents"] as? [[String: Any]])?.first)
         let parts = try XCTUnwrap(content["parts"] as? [[String: Any]])
         XCTAssertNotNil(parts.first?["fileData"])
@@ -369,10 +369,10 @@ final class CloudAdaptiveSegmentationTests: XCTestCase {
         } catch let error as PipelineExecutionError {
             let segment = try XCTUnwrap(error.underlying as? CloudSegmentExecutionError)
             XCTAssertEqual(segment.segmentIndex, 2)
-            XCTAssertEqual((segment.underlying as? CloudEmptyResponseExhausted)?.sendCount, 4)
+            XCTAssertEqual((segment.underlying as? CloudEmptyResponseExhausted)?.sendCount, 2)
             XCTAssertEqual(error.failureDiagnostic?.category, .emptyResponse)
             XCTAssertEqual(error.failureDiagnostic?.finishReason, "STOP")
-            XCTAssertTrue(error.localizedDescription.contains("4 次發送上限"))
+            XCTAssertTrue(error.localizedDescription.contains("2 次發送上限"))
             XCTAssertTrue(error.localizedDescription.contains("最後一次"))
             XCTAssertNil(error.networkRecovery)
             XCTAssertNil(error.serviceRecovery)
@@ -383,7 +383,7 @@ final class CloudAdaptiveSegmentationTests: XCTestCase {
                 technicalDetails: "synthetic empty STOP", recoverable: true,
                 recoveryDirectory: error.recoveryDirectory?.path)
         }
-        XCTAssertEqual(initial.recordedGenerateRequests.count, 5, "One successful send plus four empty sends")
+        XCTAssertEqual(initial.recordedGenerateRequests.count, 3, "One successful send plus two empty sends")
         XCTAssertEqual(initial.createdFiles.count, 2, "Retries reuse the second segment's uploaded audio")
         XCTAssertTrue(initial.recordedGenerateRequests.allSatisfy {
             $0.url?.path.hasSuffix("gemini-3.8-flash:generateContent") == true
@@ -396,12 +396,12 @@ final class CloudAdaptiveSegmentationTests: XCTestCase {
         let manifest = try JSONDecoder().decode(AudioSegmentManifest.self, from: Data(contentsOf: manifestURL))
         XCTAssertEqual(manifest.segments.map(\.status), [.completed, .failed, .planned])
         XCTAssertEqual(manifest.segments.map(\.completedEventCount), [1, 0, 0])
-        XCTAssertEqual(manifest.segments[1].diagnostic?.generationRequestCount, 4)
+        XCTAssertEqual(manifest.segments[1].diagnostic?.generationRequestCount, 2)
         XCTAssertEqual(manifest.segments[1].diagnostic?.attempts?.filter { $0.stage == .generation }.map(\.finishReason),
-                       Array(repeating: "STOP", count: 4))
+                       Array(repeating: "STOP", count: 2))
         let originalHistory = try XCTUnwrap(manifest.failureHistory)
-        XCTAssertEqual(originalHistory.generationRequestCount, 5)
-        XCTAssertEqual(originalHistory.events.filter { $0.recoveryStopReason == nil }.count, 4)
+        XCTAssertEqual(originalHistory.generationRequestCount, 3)
+        XCTAssertEqual(originalHistory.events.filter { $0.recoveryStopReason == nil }.count, 2)
         XCTAssertEqual(originalHistory.events.filter { $0.recoveryStopReason == .attemptsExhausted }.count, 1)
         XCTAssertTrue(originalHistory.events.allSatisfy { $0.finishReason == "STOP" && $0.segmentIndex == 2 })
         let roundTripped = try JSONDecoder().decode(AudioSegmentManifest.self, from: JSONEncoder().encode(manifest))
@@ -432,7 +432,7 @@ final class CloudAdaptiveSegmentationTests: XCTestCase {
         XCTAssertTrue(diagnostics.segments.allSatisfy { $0.outcome == .completed && $0.failure == nil })
         let resumedHistory = try XCTUnwrap(diagnostics.failureHistory)
         XCTAssertEqual(resumedHistory.events, originalHistory.events, "Resuming must not recreate or retimestamp past failures")
-        XCTAssertEqual(resumedHistory.generationRequestCount, 7, "Reused output adds no generation sends")
+        XCTAssertEqual(resumedHistory.generationRequestCount, 5, "Reused output adds no generation sends")
         XCTAssertTrue(diagnostics.debugSummary.contains("費用為估算，失敗或重試請求可能未完整列入。"))
         XCTAssertEqual(result.cloudSegmentMetadata.map(\.retryCount), [0, 0, 0],
                        "Historical failed sends must not become new successful retries")
@@ -1010,7 +1010,8 @@ final class CloudAdaptiveSegmentationTests: XCTestCase {
         if !completionDurable { try FileManager.default.removeItem(at: workingDirectory) }
 
         let recoveryJobDirectory = paths.tempRecovery.appendingPathComponent(job.id.uuidString)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: recoveryJobDirectory.path))
+        XCTAssertEqual(FileManager.default.fileExists(atPath: recoveryJobDirectory.path), !completionDurable,
+                       "Keep paid progress until the publication receipt is durable")
     }
 
     func testAdaptiveSegmentationChildFailureFailsClosedWithoutFinalTranscript() async throws {

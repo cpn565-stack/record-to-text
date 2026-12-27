@@ -195,6 +195,31 @@ public enum LocalSourceVerification {
         )
     }
 
+    /// Publication check. The transcript was made from a verified private
+    /// snapshot, so an original that was moved or cannot be read does not make it
+    /// wrong. Only an original with different bytes does.
+    ///
+    /// Returns `false` when the original could not be read again.
+    public static func confirmNotReplaced(
+        sourceURL: URL,
+        expectedSHA256: String,
+        fileManager: FileManager = .default
+    ) async throws -> Bool {
+        do {
+            _ = try await confirmUnchanged(
+                sourceURL: sourceURL, expectedSHA256: expectedSHA256, fileManager: fileManager
+            )
+            return true
+        } catch let error as LocalSourceVerificationError {
+            throw error
+        } catch {
+            // A cancelled read must stop the job, not pass as an unreadable file.
+            if error is CancellationError { throw error }
+            try Task.checkCancellation()
+            return false
+        }
+    }
+
     private static func byteCount(of url: URL, fileManager: FileManager) throws -> Int64 {
         let attributes = try fileManager.attributesOfItem(atPath: url.path)
         return (attributes[.size] as? NSNumber)?.int64Value ?? 0

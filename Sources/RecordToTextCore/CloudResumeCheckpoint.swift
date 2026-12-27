@@ -199,7 +199,7 @@ public enum CloudResumeCheckpointLoader {
         }
         guard abs(manifest.sourceDurationSeconds - sourceDuration) <= 0.001 else {
             throw CloudResumeCheckpointError.incompatibleRecovery(
-                "來源長度已改變"
+                "來源長度與檢查點不同，舊檢查點可能沒有涵蓋整份錄音，請另建工作從頭轉錄"
             )
         }
         // Build 33 recorded 15-minute segments. New long plans also have a
@@ -286,12 +286,17 @@ public enum CloudResumeCheckpointLoader {
             else {
                 continue
             }
-            do {
-                _ = try OutputContractValidator.validate(text: transcript, path: transcriptURL.path,
-                    canonicalPrompt: job.snapshot.prompt, terms: job.snapshot.terms,
-                    recordingContextBlock: CloudRecordingContext.referenceBlock(job.snapshot.cloudRecordingContext))
-            } catch {
-                throw CloudResumeCheckpointError.noReusableSegments
+            if let diagnostic = record.diagnostic, let marker = diagnostic.silenceMarker {
+                guard marker == transcript, diagnostic.startSeconds == record.startSeconds,
+                      diagnostic.endSeconds == record.endSeconds else { throw CloudResumeCheckpointError.noReusableSegments }
+            } else {
+                do {
+                    _ = try OutputContractValidator.validate(text: transcript, path: transcriptURL.path,
+                        canonicalPrompt: job.snapshot.prompt, terms: job.snapshot.terms,
+                        recordingContextBlock: CloudRecordingContext.referenceBlock(job.snapshot.cloudRecordingContext))
+                } catch {
+                    throw CloudResumeCheckpointError.noReusableSegments
+                }
             }
             if job.snapshot.openAI.references?.carryTerms == true, job.snapshot.backendType == .openAI {
                 let inputs = AstraPriorSegment.inputs(ordered,before:zeroBasedIndex)
@@ -487,7 +492,7 @@ public enum CloudResumeCheckpointLoader {
             let idx = segmentIndex - 1
             let record = manifest.segments[idx]
             let destination = URL(fileURLWithPath: record.outputPath)
-            let checked = openAI
+            let checked = openAI || reusable.diagnostic?.verifiedSilence == true
                 ? TranscriptTimestampResult(text: reusable.transcript, review: reusable.diagnostic?.timestampReview ?? .init(disposition: .unchanged, issues: []))
                 : TranscriptTimestampValidator.validate(text: reusable.transcript, startSeconds: record.startSeconds, endSeconds: record.endSeconds)
             try AtomicFileWriter.writeText(checked.text, to: destination)
@@ -506,7 +511,7 @@ public enum CloudResumeCheckpointLoader {
                 startSeconds: record.startSeconds, endSeconds: record.endSeconds, outcome: .completed
             )
             diagnostic.reusedFromCheckpoint = true
-            if checked.review.needsReview || diagnostic.timestampReview == nil { diagnostic.timestampReview = checked.review }
+            if checked.review.needsReview || checked.review.suspectsOmission || diagnostic.timestampReview == nil { diagnostic.timestampReview = checked.review }
             manifest.segments[idx].diagnostic = diagnostic
             manifest.segments[idx].status = reusable.status
             manifest.segments[idx].completedEventCount = 1
@@ -544,14 +549,5 @@ public enum CloudResumeCheckpointLoader {
         }
         update(.progress(current: maxProgress, total: 100, unit: "percent|\(segmentIndex)|\(totalSegments)"))
         return true
-    }
-}
-
-struct CloudSafetyGapSummaryError: LocalizedError {
-    let segmentIndices: [Int]
-
-    var errorDescription: String? {
-        let labels = segmentIndices.map(String.init).joined(separator: "、")
-        return "第 \(labels) 段遭 Google 內容安全政策攔截；其餘片段已繼續完成。"
     }
 }
