@@ -498,9 +498,9 @@ public final class GoogleAIStudioBackend: @unchecked Sendable {
         return hex.lowercased() == expected.map { String(format: "%02x", $0) }.joined()
     }
 
-    public func retryPendingDeletions(before cutoff: Date) async {
+    public func retryPendingDeletions(before cutoff: Date, includingReleased: Bool = false) async {
         guard let key = try? validatedAPIKey(getConfiguration().apiKey) else { return }
-        for entry in (cleanupLedger?.entries(before: cutoff) ?? []).lazy.filter(\.isStudio).prefix(25) {
+        for entry in (cleanupLedger?.entries(before: cutoff, includingReleased: includingReleased) ?? []).lazy.filter(\.isStudio).prefix(25) {
             guard !Task.isCancelled else { return }
             _ = await deleteRemoteFile(fileName: entry.objectName, apiKey: key)
         }
@@ -523,6 +523,7 @@ public final class GoogleAIStudioBackend: @unchecked Sendable {
         let failure = await core.sendDeleteCleanup(
             overrideSession: session, url: deleteURL, authHeaderName: "x-goog-api-key", authHeaderValue: apiKey)
         if failure == nil { cleanupLedger?.remove(bucket: "", objectName: fileName) }
+        else { cleanupLedger?.markFailed(bucket: "", objectName: fileName) }
         return failure
     }
 

@@ -42,7 +42,7 @@ public enum CloudFallbackPolicy: String, Codable, CaseIterable, Sendable {
         case .disabled:
             return "不自動切換模型（推薦）"
         case .flashOnly:
-            return "3.8 / 3.7 忙碌時允許改用 3.6 Flash"
+            return "Gemini 4、3.8、3.7 忙碌時允許改用 3.6 Flash"
         }
     }
 }

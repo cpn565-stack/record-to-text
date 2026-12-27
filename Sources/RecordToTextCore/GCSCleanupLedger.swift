@@ -7,6 +7,9 @@ public struct CloudCleanupLedger: Sendable {
         public let bucket: String
         public let objectName: String
         public let createdAt: Date
+        // A failed DELETE has released the upload even if a later segment of
+        // the same job is still running. Older ledgers lack this field.
+        public internal(set) var deletionFailed: Bool? = nil
         public var isStudio: Bool { bucket.isEmpty }
         public var id: String { isStudio ? objectName : "gs://\(bucket)/\(objectName)" }
 
@@ -27,13 +30,13 @@ public struct CloudCleanupLedger: Sendable {
     }
 
     /// The cutoff excludes the running job. GCS has no default expiry.
-    public func entries(before cutoff: Date) -> [Entry] {
+    public func entries(before cutoff: Date, includingReleased: Bool = false) -> [Entry] {
         Self.lock.withLock {
             guard let all = try? read() else { return [] }
             let expiry = Date().addingTimeInterval(-48 * 3600)
             let current = all.filter { !$0.isStudio || $0.createdAt > expiry }
             if current.count != all.count { try? write(current) }
-            return current.filter { $0.isManaged && $0.createdAt < cutoff }
+            return current.filter { $0.isManaged && ($0.createdAt < cutoff || ($0.deletionFailed == true && includingReleased)) }
         }
     }
 
@@ -51,6 +54,16 @@ public struct CloudCleanupLedger: Sendable {
             let current = try read()
             guard current.contains(entry) else { return }
             try write(current.filter { $0 != entry })
+        }
+    }
+
+    func markFailed(bucket: String, objectName: String) {
+        Self.lock.withLock {
+            guard var entries = try? read(),
+                  let index = entries.firstIndex(where: { $0.bucket == bucket && $0.objectName == objectName }),
+                  entries[index].deletionFailed != true else { return }
+            entries[index].deletionFailed = true
+            try? write(entries)
         }
     }
 

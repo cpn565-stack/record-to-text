@@ -200,7 +200,7 @@ private final class CloudSilenceDetectorSpy: SilenceDetectionServicing, @uncheck
 }
 
 final class CloudAdaptiveSegmentationTests: XCTestCase {
-    func testHydrogenFilesRequestsUseXHighByDefaultAndCleanUpUploads() async throws {
+    func testHydrogenFilesRequestsUseHighByDefaultAndCleanUpUploads() async throws {
         let transport = MockAIStudioTransport(responses: [.success((finishReason: "STOP", text: "完整逐字稿"))])
         MockAdaptiveCloudURLProtocol.handler = { try transport.handle(request: $0) }
         let session = GeminiTransportHelper.makeEphemeralRetrySession(protocolClasses: [MockAdaptiveCloudURLProtocol.self])

@@ -552,9 +552,9 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
         }
     }
 
-    public func retryPendingDeletions(before cutoff: Date) async {
+    public func retryPendingDeletions(before cutoff: Date, includingReleased: Bool = false) async {
         let auth = lock.withLock { authService }
-        for entry in (cleanupLedger?.entries(before: cutoff) ?? []).lazy.filter({ !$0.isStudio }).prefix(25) {
+        for entry in (cleanupLedger?.entries(before: cutoff, includingReleased: includingReleased) ?? []).lazy.filter({ !$0.isStudio }).prefix(25) {
             guard !Task.isCancelled, let token = try? await auth.getAccessToken(), !Task.isCancelled else { return }
             _ = await deleteGCSObject(bucket: entry.bucket, objectName: entry.objectName,
                                       accessToken: token, authService: auth)
@@ -582,6 +582,7 @@ public final class VertexAIGeminiBackend: @unchecked Sendable {
                 }
             })
         if failure == nil { cleanupLedger?.remove(bucket: bucket, objectName: objectName) }
+        else { cleanupLedger?.markFailed(bucket: bucket, objectName: objectName) }
         return failure
     }
 
