@@ -2506,8 +2506,15 @@ final class AppViewModel: ObservableObject {
         var local = settings
         local.backendType = .openAI
         // Clip review never performs the full transcript's OpenCC conversion.
-        let data = try await OpenAIAudio.prepareReview(source: source, identity: identity, clip: clip,
-            ffmpeg: audioTool(.ffmpeg, settings: local), ffprobe: audioTool(.ffprobe, settings: local), paths: paths)
+        let data = try await OpenAIAudio.prepareReview(
+            source: source,
+            identity: identity,
+            clip: clip,
+            ffmpeg: audioTool(.ffmpeg, settings: local),
+            ffprobe: audioTool(.ffprobe, settings: local),
+            paths: paths,
+            verifiedAttributeSignature: session.verifiedAudioSignature
+        )
         try await Task.detached { try doc.verify() }.value
         try check()
         let client = OpenAIClient(key: key, transport: openAITransport, allowance: .init(options.budgetUSD))

@@ -2,7 +2,17 @@ import CryptoKit
 import Foundation
 
 public enum FileIntegrity {
+    private static let observerLock = NSLock()
+    private static var sha256Observer: (@Sendable (URL) -> Void)?
+
+    static func setSHA256Observer(_ observer: (@Sendable (URL) -> Void)?) {
+        observerLock.withLock { sha256Observer = observer }
+    }
+
     public static func sha256(of url: URL) throws -> String {
+        let observer = observerLock.withLock { sha256Observer }
+        observer?(url)
+
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
 

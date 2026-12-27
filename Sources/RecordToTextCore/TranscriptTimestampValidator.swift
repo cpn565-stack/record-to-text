@@ -39,13 +39,15 @@ public enum TranscriptTimestampValidator {
     /// A shorter gap stays a timing question: the last heading often closes at
     /// the final utterance instead of the end of the audio.
     public static let omissionThresholdSeconds = 30.0
-    private static let omissionMarker = try! NSRegularExpression(
+    private static let omissionMarker = try? NSRegularExpression(
         pattern: #"^\s*\[漏稿提示：約 (\d{1,6}:\d{2}) 之後可能漏稿，[^\]]*\]\s*$"#
     )
-    private static let marker = try! NSRegularExpression(
+    private static let marker = try? NSRegularExpression(
         pattern: #"^\s*\[(\d{1,6}:\d{2}(?::\d{2})?)\s*[-–—－]\s*(\d{1,6}:\d{2}(?::\d{2})?)\]\s*$"#
     )
-    private static let markerLike = try! NSRegularExpression(pattern: #"^\s*\[\d[^\]]*[:：][^\]]*[-–—－][^\]]*\]\s*$"#)
+    private static let markerLike = try? NSRegularExpression(
+        pattern: #"^\s*\[\d[^\]]*[:：][^\]]*[-–—－][^\]]*\]\s*$"#
+    )
 
     public static func timestamp(_ seconds: Double) -> String {
         let value = Int(max(0, seconds).rounded(.down))
@@ -82,12 +84,12 @@ public enum TranscriptTimestampValidator {
             if line.trimmingCharacters(in: .whitespacesAndNewlines) == reviewNotice {
                 headingLines.insert(index)
                 flag(.missingIntervals)
-            } else if let match = omissionMarker.firstMatch(in: line, range: nsRange) {
+            } else if let match = omissionMarker?.firstMatch(in: line, range: nsRange) {
                 // Written by an earlier pass over the same text, for example
                 // before a checkpoint was reused.
                 omissionLines.insert(index)
                 recordedOmission = Range(match.range(at: 1), in: line).flatMap { seconds(String(line[$0])) }
-            } else if let match = marker.firstMatch(in: line, range: nsRange) {
+            } else if let match = marker?.firstMatch(in: line, range: nsRange) {
                 headingLines.insert(index)
                 guard let a = Range(match.range(at: 1), in: line),
                       let b = Range(match.range(at: 2), in: line),
@@ -96,7 +98,7 @@ public enum TranscriptTimestampValidator {
                     continue
                 }
                 headings.append((index, from, to))
-            } else if markerLike.firstMatch(in: line, range: nsRange) != nil {
+            } else if markerLike?.firstMatch(in: line, range: nsRange) != nil {
                 headingLines.insert(index)
                 flag(.malformedMarker)
             }

@@ -70,6 +70,6 @@ else
   "${PROJECT_DIR}/scripts/build-app.sh"
 fi
 
-git diff --check
+git --no-pager diff --check
 
 print "✅ 全部驗證通過！"

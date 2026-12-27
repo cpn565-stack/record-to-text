@@ -146,7 +146,7 @@ public enum OpenCCOrthographyGuard {
         "線", "軌", "海", "山", "站", "關"
     ]
 
-    private static let isZhiRegex = try! NSRegularExpression(pattern: "是隻(.)", options: [])
+    private static let isZhiRegex = try? NSRegularExpression(pattern: "是隻(.)", options: [])
 
     /// Repairs deterministic OpenCC `s2tw` greedy tokenization errors while preserving legitimate `一隻貓` and `一齣好戲`.
     public static func repairGreedyMisconversions(_ text: String) -> String {
@@ -157,9 +157,9 @@ public enum OpenCCOrthographyGuard {
             output = output.replacingOccurrences(of: wrong, with: right)
         }
 
-        if output.contains("是隻") {
+        if output.contains("是隻"), let regex = isZhiRegex {
             let nsString = output as NSString
-            let matches = isZhiRegex.matches(
+            let matches = regex.matches(
                 in: output,
                 options: [],
                 range: NSRange(location: 0, length: nsString.length)

@@ -60,11 +60,19 @@ public enum LocalSourceIdentityError: LocalizedError, Equatable {
 /// instead of hashing a truncated prefix.
 public enum LocalContentHasher {
     public static let batchByteCount = 1_048_576
+    private static let observerLock = NSLock()
+    private static var sha256Observer: (@Sendable (URL) -> Void)?
+
+    static func setSHA256Observer(_ observer: (@Sendable (URL) -> Void)?) {
+        observerLock.withLock { sha256Observer = observer }
+    }
 
     public static func sha256(
         of url: URL,
         fileManager: FileManager = .default
     ) async throws -> String {
+        let observer = observerLock.withLock { sha256Observer }
+        observer?(url)
         try Task.checkCancellation()
         try requireReadableFile(url, fileManager: fileManager)
         return try await hashDetached { signal in
