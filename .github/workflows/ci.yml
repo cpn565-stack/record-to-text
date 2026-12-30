@@ -1,8 +1,3 @@
-你貼的是修改前的原版，跟我讀到的一樣，所以你已經在對的檔案了。現在做這幾步：
-
-在編輯框裡按 Cmd+A 全選，再按 Delete。
-把下面整段複製貼上。
-點右上角 Commit changes…，再點一次 Commit changes。
 name: CI
 
 on:
