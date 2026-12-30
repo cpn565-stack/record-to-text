@@ -1,3 +1,8 @@
+你貼的是修改前的原版，跟我讀到的一樣，所以你已經在對的檔案了。現在做這幾步：
+
+在編輯框裡按 Cmd+A 全選，再按 Delete。
+把下面整段複製貼上。
+點右上角 Commit changes…，再點一次 Commit changes。
 name: CI
 
 on:
@@ -10,6 +15,12 @@ on:
 
 permissions:
   contents: read
+
+# A new push to the same PR cancels the older run still going.
+# Runs on main and manual runs are never cancelled.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   macos:
@@ -32,12 +43,16 @@ jobs:
           SKIP_APP_BUNDLE: "1"
         run: scripts/run-checks.sh
 
+      # Packaging, bundle verification and the artifact now run only on
+      # main pushes and manual runs, not on every PR push.
       - name: Build development delivery artifact
+        if: github.event_name != 'pull_request'
         env:
           BUILD_NUMBER: ${{ github.run_number }}
         run: scripts/package-development.sh
 
       - name: Verify functional App bundle contents
+        if: github.event_name != 'pull_request'
         env:
           ALLOW_UNSIGNED: "1"
           CHECK_APP_SIZE: "1"
@@ -51,6 +66,7 @@ jobs:
             "dist/record-to-text-${MARKETING_VERSION}-development.dmg"
 
       - name: Upload development App artifact
+        if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@v4
         with:
           name: record-to-text-macos-${{ github.sha }}
@@ -58,4 +74,4 @@ jobs:
             dist/record-to-text-*-development.dmg
             dist/record-to-text-*-development.dmg.sha256
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 3
